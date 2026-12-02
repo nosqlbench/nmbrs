@@ -58,6 +58,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::time_unit::{TimeUnit, duration_nanos_per_unit};
+
 use nmbrs_metrics::reporters::sqlite::{SqliteReporter, derive_name_and_format};
 use nmbrs_runtime::runner::report_config_from_summary;
 use nmbrs_workload::model::SummaryConfig;
@@ -433,7 +435,7 @@ fn render_metricsql_table(
         .map(|(idx, (_name, expr))| {
             // Durations and moments have their own scales; percentages are
             // already human-sized and a `K` on a percent column reads as an error.
-            if timestamp_columns[idx] || is_time_domain_query(expr) {
+            if timestamp_columns[idx] || duration_nanos_per_unit(expr).is_some() {
                 return None;
             }
             // Seconds-domain columns get their own scale below.
@@ -466,15 +468,15 @@ fn render_metricsql_table(
             if timestamp_columns[idx] {
                 return None;
             }
-            if !is_time_domain_query(expr) {
-                return None;
-            }
+            // The unit the column's values are stored in decides how they
+            // scale; assuming nanoseconds mislabels a `_seconds` metric.
+            let nanos_per_unit = duration_nanos_per_unit(expr)?;
             // Gather the max-abs cell value across rows.
             let max_abs = by_group
                 .values()
                 .filter_map(|row| row[idx])
                 .fold(0.0_f64, |m, v| m.max(v.abs()));
-            Some(TimeUnit::for_max_nanos(max_abs))
+            Some(TimeUnit::for_column(nanos_per_unit, max_abs))
         })
         .collect();
 
@@ -632,20 +634,6 @@ fn render_metricsql_table(
         console: crate::report::markdown_table(&header, &rows, label_cols),
         markdown: crate::report::markdown_table_gfm(&header, &rows, label_cols),
     })
-}
-
-/// Display unit for a time-domain column. nmbrs internal
-/// metrics are nanoseconds (per project memory
-/// "Nanos Standard"); the formatter picks a single
-/// human-readable unit per *column* so cells stay aligned
-/// and the unit shows up in the heading once.
-#[derive(Copy, Clone, Debug)]
-struct TimeUnit {
-    /// `s` / `ms` / `µs` / `ns`.
-    symbol: &'static str,
-    /// What to divide nanoseconds by to produce the
-    /// displayed value.
-    divisor: f64,
 }
 
 /// Column scale for a value already expressed in SECONDS.
@@ -812,44 +800,6 @@ impl SiScale {
     }
 }
 
-impl TimeUnit {
-    fn for_max_nanos(max_abs: f64) -> Self {
-        if max_abs >= 1e9 {
-            Self {
-                symbol: "s",
-                divisor: 1e9,
-            }
-        } else if max_abs >= 1e6 {
-            Self {
-                symbol: "ms",
-                divisor: 1e6,
-            }
-        } else if max_abs >= 1e3 {
-            Self {
-                symbol: "µs",
-                divisor: 1e3,
-            }
-        } else {
-            Self {
-                symbol: "ns",
-                divisor: 1.0,
-            }
-        }
-    }
-}
-
-/// Heuristic: does this metricsql query target a time-domain
-/// metric whose values are stored as nanoseconds?
-///
-/// We can't reach into the metric registry from the table
-/// renderer, but the OpenMetrics naming convention and
-/// nmbrs's own metric-name vocabulary make this an easy
-/// substring match. Both internal-time names (containing
-/// `latency`, `servicetime`, `duration`, `elapsed`) and the
-/// suffix conventions (`_ns`, `_seconds`, `_ms`, `_us`,
-/// `_µs`) are recognised. False positives (a hypothetical
-/// `latency_count` of dimensionless integers) would just
-/// re-scale a small column harmlessly.
 /// Whether a column's value is a MOMENT rather than a quantity.
 ///
 /// `tfirst_over_time` / `tlast_over_time` return Unix seconds, so the duration
@@ -916,106 +866,9 @@ fn strip_outer_parens(mut s: &str) -> &str {
     s
 }
 
-fn is_time_domain_query(expr: &str) -> bool {
-    let lower = expr.to_ascii_lowercase();
-    const NAME_HINTS: &[&str] = &[
-        "latency",
-        "servicetime",
-        "service_time",
-        "duration",
-        "elapsed",
-        "responsetime",
-        "response_time",
-    ];
-    if NAME_HINTS.iter().any(|h| lower.contains(h)) {
-        return true;
-    }
-    // Suffix conventions. Look at every metric-shaped
-    // token (alphanumeric + underscores) for the suffix.
-    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-        for suffix in ["_ns", "_seconds", "_ms", "_us"] {
-            if tok.ends_with(suffix) {
-                return true;
-            }
-        }
-        // SRD-91 outcome instruments: the `result_*` summaries record
-        // op service time in NANOSECONDS, so their stat columns
-        // (`result_success_p99`, `_mean`, …) are durations by
-        // contract. Without this, those columns fell through to the
-        // generic SI scaler and rendered as tera-nanosecond
-        // absurdities ("3.026 (T)" for a 50-minute p99). Bare
-        // `result_success` (a count) and `_rate` (per-second) don't
-        // match — only the stat suffixes.
-        if let Some(stat) = tok
-            .strip_prefix("result_")
-            .and_then(|t| t.rsplit('_').next())
-        {
-            let is_pct = stat.len() >= 2
-                && stat.starts_with('p')
-                && stat[1..].chars().all(|c| c.is_ascii_digit());
-            if is_pct || matches!(stat, "mean" | "min" | "max" | "stddev" | "sum") {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod time_unit_tests {
     use super::*;
-
-    #[test]
-    fn time_unit_for_max_nanos_picks_natural_scale() {
-        assert_eq!(TimeUnit::for_max_nanos(2_500_000_000.0).symbol, "s");
-        assert_eq!(TimeUnit::for_max_nanos(338_422_551.0).symbol, "ms");
-        assert_eq!(TimeUnit::for_max_nanos(951_290.0).symbol, "µs");
-        assert_eq!(TimeUnit::for_max_nanos(750.0).symbol, "ns");
-        assert_eq!(TimeUnit::for_max_nanos(0.0).symbol, "ns");
-    }
-
-    #[test]
-    fn is_time_domain_query_recognises_the_canonical_names() {
-        assert!(is_time_domain_query(
-            "avg(cycles_servicetime_mean) by (profile)"
-        ));
-        assert!(is_time_domain_query("avg(latency_p99) by (profile)"));
-        assert!(is_time_domain_query("avg(some_metric_ns)"));
-        assert!(is_time_domain_query(
-            "rate(http_request_duration_seconds[5m])"
-        ));
-        assert!(
-            is_time_domain_query("AVG(LATENCY_MEAN)"),
-            "case-insensitive"
-        );
-    }
-
-    #[test]
-    fn outcome_instrument_stats_are_durations() {
-        // SRD-91: result_* summary stats are nanoseconds by contract.
-        assert!(is_time_domain_query(
-            "max(max_over_time(result_success_p99{phase=\"x\"}[30d])) by (phase)"
-        ));
-        assert!(is_time_domain_query("avg(result_failure_mean)"));
-        // The bare counter and the per-second rate are NOT durations.
-        assert!(!is_time_domain_query(
-            "max(last_over_time(result_success[30d]))"
-        ));
-        assert!(!is_time_domain_query(
-            "avg(avg_over_time(result_success_rate[30d]))"
-        ));
-        // recall_* stats are ratios, not times.
-        assert!(!is_time_domain_query(
-            "avg(avg_over_time(recall_p50[30d])) by (r)"
-        ));
-    }
-
-    #[test]
-    fn is_time_domain_query_rejects_dimensionless() {
-        assert!(!is_time_domain_query("avg(recall_mean) by (profile)"));
-        assert!(!is_time_domain_query("count(rows_total)"));
-        assert!(!is_time_domain_query("max(connection_errors)"));
-    }
 
     #[test]
     fn moment_classifiers_see_through_whole_expression_parens() {

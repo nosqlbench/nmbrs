@@ -43,6 +43,7 @@ mod report_scratch;
 mod run;
 mod session_cmd;
 mod summary;
+mod time_unit;
 mod watch_trigger;
 #[allow(dead_code)]
 mod web_push;
