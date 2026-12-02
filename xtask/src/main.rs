@@ -242,6 +242,10 @@ fn gate(root: &Path, tree: Tree, depth: Depth) -> bool {
                     command.arg("--no-verify");
                 }
                 Depth::Full => {
+                    if let Err(e) = discard_packed_member_builds(root) {
+                        eprintln!("\nthe release gate failed at: {}: {e}", check.name);
+                        return false;
+                    }
                     command
                         .arg("--target-dir")
                         .arg(root.join(PACKAGING_TARGET_DIR));
@@ -354,6 +358,63 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
 /// the rest of the cache referring to crates that are no longer there
 /// (`can't find crate for …` on the next ordinary build).
 const PACKAGING_TARGET_DIR: &str = "target/packaging-gate";
+
+/// Remove what an earlier packaging check built of this workspace's own
+/// crates, so this one builds them from the packages it has just made.
+///
+/// The check compiles each packed crate against the other packed crates
+/// as registry dependencies, and cargo takes a registry crate of a given
+/// version to be immutable: once `nmbrs-workload 0.5.0` is built in
+/// [`PACKAGING_TARGET_DIR`], it is not rebuilt however its source has
+/// changed since. Between releases the version does not move while the
+/// source does, so a crate that uses something new in a sibling would be
+/// checked against the sibling as it was at the first check after the
+/// last version bump, and fail on a field that exists.
+///
+/// Third-party dependencies are left: their versions do identify them.
+/// A member is recognised by the directory cargo keeps for it, which is
+/// named for the package.
+fn discard_packed_member_builds(root: &Path) -> Result<(), String> {
+    let builds = root.join(PACKAGING_TARGET_DIR).join("debug").join("build");
+    if !builds.is_dir() {
+        return Ok(());
+    }
+    for name in member_package_names(root)? {
+        let built = builds.join(&name);
+        if built.is_dir() {
+            std::fs::remove_dir_all(&built)
+                .map_err(|e| format!("could not remove {}: {e}", built.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The package name of every crate under `crates/`, read from the first
+/// `name = "…"` line of its manifest, which is the `[package]` table's.
+fn member_package_names(root: &Path) -> Result<Vec<String>, String> {
+    let crates = root.join("crates");
+    let entries = std::fs::read_dir(&crates)
+        .map_err(|e| format!("could not list {}: {e}", crates.display()))?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let manifest = entry
+            .map_err(|e| format!("could not list {}: {e}", crates.display()))?
+            .path()
+            .join("Cargo.toml");
+        if !manifest.is_file() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&manifest)
+            .map_err(|e| format!("could not read {}: {e}", manifest.display()))?;
+        let name = text
+            .lines()
+            .find_map(|line| line.strip_prefix("name = \""))
+            .and_then(|rest| rest.split('"').next())
+            .ok_or_else(|| format!("no package name in {}", manifest.display()))?;
+        names.push(name.to_string());
+    }
+    Ok(names)
+}
 
 /// Cargo's home directory with every symlink resolved, or `None` when it
 /// cannot be found, in which case cargo is left to find its own.
