@@ -7,6 +7,14 @@
 //! reciprocal rank, and average precision. All operate on sorted,
 //! deduplicated `i64` slices representing ground truth (relevant)
 //! and actual result indices.
+//!
+//! A ground-truth row may hold fewer than `k` neighbors: a predicate
+//! can admit fewer rows than that (SRD-115 §4.5). Which entries of a
+//! row are neighbors is the dataset layer's to say, so a workload
+//! binds `expected:` to a row's live neighbors
+//! (`*_live_indices_at`) and this module scores what it is given:
+//! [`recall_attainable`] divides by the neighbors that exist. Nothing
+//! here interprets a padding value.
 
 use std::collections::HashSet;
 
@@ -39,6 +47,23 @@ pub fn recall(relevant: &[i64], actual: &[i64], k: usize) -> f64 {
         return 0.0;
     }
     intersection_count(relevant, actual) as f64 / k as f64
+}
+
+/// Attainable recall@k: the share of the neighbors that exist which
+/// were found, `|relevant ∩ actual| / min(k, |relevant|)`.
+///
+/// `relevant` is the row's live neighbors as the dataset layer
+/// delivers them, so its length is the row's live depth.
+/// Where [`recall`] divides by `k` and so reads low on a row that has
+/// fewer than `k` neighbors to find, this divides by the number there
+/// are. Returns `None` when there are none: a row with no neighbors
+/// has no attainable recall, and a zero would be read as a miss.
+pub fn recall_attainable(relevant: &[i64], actual: &[i64], k: usize) -> Option<f64> {
+    let depth = k.min(relevant.len());
+    if depth == 0 {
+        return None;
+    }
+    Some(intersection_count(relevant, actual) as f64 / depth as f64)
 }
 
 /// Precision@k: fraction of the returned results that are relevant.
@@ -153,10 +178,25 @@ pub fn truncate_and_sort(items: &[i64], k: usize) -> Vec<i64> {
     v
 }
 
+/// How many rows an op that declared a retrieval window of `r` must
+/// return.
+///
+/// Exactly `r`, unless the op also declared how many rows its
+/// predicate admits: a target cannot return more rows than qualify, so
+/// then it is `min(r, admitted)`.
+pub fn required_rows(r: usize, admitted: Option<u64>) -> usize {
+    match admitted {
+        Some(n) => r.min(usize::try_from(n).unwrap_or(usize::MAX)),
+        None => r,
+    }
+}
+
 /// Which relevancy function to compute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelevancyFn {
     Recall,
+    /// Recall against the neighbors that exist ([`recall_attainable`]).
+    RecallAttainable,
     Precision,
     F1,
     ReciprocalRank,
@@ -169,6 +209,7 @@ impl RelevancyFn {
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "recall" => Some(Self::Recall),
+            "recall_attainable" => Some(Self::RecallAttainable),
             "precision" => Some(Self::Precision),
             "f1" => Some(Self::F1),
             "reciprocal_rank" | "reciprocalrank" | "mrr" => Some(Self::ReciprocalRank),
@@ -182,6 +223,7 @@ impl RelevancyFn {
     pub fn metric_name(&self) -> &'static str {
         match self {
             Self::Recall => "recall",
+            Self::RecallAttainable => "recall_attainable",
             Self::Precision => "precision",
             Self::F1 => "f1",
             Self::ReciprocalRank => "reciprocal_rank",
@@ -190,7 +232,9 @@ impl RelevancyFn {
         }
     }
 
-    /// Compute this function's score.
+    /// Compute this function's score, or `None` when the row gives
+    /// this function nothing to score (attainable recall on a row with
+    /// no neighbors).
     ///
     /// For recall, precision, and F1: `relevant` and `actual` should be
     /// sorted slices (pre-truncated to k). For reciprocal_rank and
@@ -201,14 +245,15 @@ impl RelevancyFn {
         actual_sorted: &[i64],
         actual_ordered: &[i64],
         k: usize,
-    ) -> f64 {
+    ) -> Option<f64> {
         match self {
-            Self::Recall => recall(relevant_sorted, actual_sorted, k),
-            Self::Precision => precision(relevant_sorted, actual_sorted),
-            Self::F1 => f1(relevant_sorted, actual_sorted, k),
-            Self::ReciprocalRank => reciprocal_rank(relevant_sorted, actual_ordered),
-            Self::AveragePrecision => average_precision(relevant_sorted, actual_ordered),
-            Self::Ndcg => ndcg(relevant_sorted, actual_ordered),
+            Self::Recall => Some(recall(relevant_sorted, actual_sorted, k)),
+            Self::RecallAttainable => recall_attainable(relevant_sorted, actual_sorted, k),
+            Self::Precision => Some(precision(relevant_sorted, actual_sorted)),
+            Self::F1 => Some(f1(relevant_sorted, actual_sorted, k)),
+            Self::ReciprocalRank => Some(reciprocal_rank(relevant_sorted, actual_ordered)),
+            Self::AveragePrecision => Some(average_precision(relevant_sorted, actual_ordered)),
+            Self::Ndcg => Some(ndcg(relevant_sorted, actual_ordered)),
         }
     }
 }
@@ -501,13 +546,56 @@ mod tests {
         let actual_sorted = vec![1, 2, 3, 6, 7];
         let actual_ordered = vec![1, 6, 2, 7, 3];
 
-        let r = RelevancyFn::Recall.compute(&relevant, &actual_sorted, &actual_ordered, 5);
-        assert!((r - 0.6).abs() < 1e-10);
+        let score = |f: RelevancyFn| {
+            f.compute(&relevant, &actual_sorted, &actual_ordered, 5)
+                .expect("a row with neighbors scores under every function")
+        };
+        assert!((score(RelevancyFn::Recall) - 0.6).abs() < 1e-10);
+        assert!((score(RelevancyFn::Precision) - 0.6).abs() < 1e-10);
+        // first item in actual_ordered is relevant
+        assert!((score(RelevancyFn::ReciprocalRank) - 1.0).abs() < 1e-10);
+        assert!((score(RelevancyFn::RecallAttainable) - 0.6).abs() < 1e-10);
+    }
 
-        let p = RelevancyFn::Precision.compute(&relevant, &actual_sorted, &actual_ordered, 5);
-        assert!((p - 0.6).abs() < 1e-10);
+    #[test]
+    fn attainable_recall_divides_by_the_neighbors_that_exist() {
+        // A row at depth 5 with three live neighbors.
+        let relevant = vec![4, 7, 9];
+        // Everything there was to find, found: strict recall reads
+        // 3/5 by construction, attainable recall reads 1.
+        let found_all = vec![4, 7, 9];
+        assert!((recall(&relevant, &found_all, 5) - 0.6).abs() < 1e-10);
+        assert_eq!(recall_attainable(&relevant, &found_all, 5), Some(1.0));
+        // Two of the three.
+        let found_two = vec![4, 9, 100];
+        let got = recall_attainable(&relevant, &found_two, 5).unwrap();
+        assert!((got - 2.0 / 3.0).abs() < 1e-10);
+        // A full row: the two definitions agree.
+        let full = vec![1, 2, 3, 4, 5];
+        assert_eq!(
+            recall_attainable(&full, &[1, 2, 3], 5),
+            Some(recall(&full, &[1, 2, 3], 5))
+        );
+    }
 
-        let rr = RelevancyFn::ReciprocalRank.compute(&relevant, &actual_sorted, &actual_ordered, 5);
-        assert!((rr - 1.0).abs() < 1e-10); // first item in actual_ordered is relevant
+    #[test]
+    fn attainable_recall_has_no_score_for_an_empty_row() {
+        let relevant: Vec<i64> = Vec::new();
+        assert_eq!(recall_attainable(&relevant, &[], 3), None);
+        assert_eq!(recall_attainable(&relevant, &[5], 3), None);
+        assert_eq!(recall_attainable(&[1, 2], &[1], 0), None);
+        assert_eq!(
+            RelevancyFn::RecallAttainable.compute(&relevant, &[], &[], 3),
+            None
+        );
+    }
+
+    #[test]
+    fn required_rows_is_capped_by_what_the_predicate_admits() {
+        assert_eq!(required_rows(100, None), 100);
+        assert_eq!(required_rows(100, Some(1_000)), 100);
+        assert_eq!(required_rows(100, Some(100)), 100);
+        assert_eq!(required_rows(100, Some(37)), 37);
+        assert_eq!(required_rows(100, Some(0)), 0);
     }
 }

@@ -2275,6 +2275,7 @@ fn normalize_op_entry(
                 condition: None,
                 delay: None,
                 metrics: HashMap::new(),
+                cell: std::collections::BTreeMap::new(),
                 result: None,
                 wrappers: None,
                 captures: Vec::new(),
@@ -2402,6 +2403,7 @@ fn normalize_op_object(
         "stop-timers",
         "verify",
         "relevancy",
+        "admission",
         "strict",
         "poll",
         "poll_interval_ms",
@@ -2674,6 +2676,7 @@ fn normalize_op_object(
 
     let metrics = parse_metrics_field(map.get("metrics"), &name, &mut op_bindings)
         .map_err(|e| format!("op '{name}' metrics: {e}"))?;
+    let cell = parse_cell_map(map.get("cell")).map_err(|e| format!("op '{name}' {e}"))?;
     let traverse = parse_traverse_field(map.get("traverse"), &name)?;
     let result = parse_result_field(map.get("result"), &name)
         .map_err(|e| format!("op '{name}' result: {e}"))?;
@@ -2810,6 +2813,7 @@ fn normalize_op_object(
         condition,
         delay,
         metrics,
+        cell,
         result,
         wrappers: None,
         captures,
@@ -3080,29 +3084,75 @@ fn validate_cell_dimensions(
             )
         }
     };
-    let check = |site: &str, metric: &str, spec: &MetricSpec| -> Result<(), String> {
-        for dim in spec.cell.keys() {
-            if !dimensions.contains_key(dim) {
-                return Err(format!(
-                    "phase '{phase_name}' {site} metric '{metric}': cell \
+    let check =
+        |site: &str, cell: &std::collections::BTreeMap<String, String>| -> Result<(), String> {
+            for dim in cell.keys() {
+                if !dimensions.contains_key(dim) {
+                    return Err(format!(
+                        "phase '{phase_name}' {site}: cell \
                      dimension '{dim}' is not declared. A dimension is a label \
                      name owned by exactly one tier, so declare it on the phase \
-                     ({dim}: str) before placing a metric in it — {}",
-                    declared()
-                ));
+                     ({dim}: str) before placing a measurement in it — {}",
+                        declared()
+                    ));
+                }
             }
-        }
-        Ok(())
-    };
+            Ok(())
+        };
     for (name, spec) in phase_metrics {
-        check("phase-level", name, spec)?;
+        check(&format!("phase-level metric '{name}'"), &spec.cell)?;
     }
     for op in ops {
         for (name, spec) in &op.metrics {
-            check(&format!("op '{}'", op.name), name, spec)?;
+            check(&format!("op '{}' metric '{name}'", op.name), &spec.cell)?;
         }
+        check(&format!("op '{}'", op.name), &op.cell)?;
     }
     Ok(())
+}
+
+/// Parse a `cell:` placement: `<dimension>: <polydat expression>`.
+///
+/// One grammar for a metric's `cell:` and an op's. Each expression is
+/// reified by scope synthesis as a typed kernel binding, so a
+/// coordinate is compiled and checkable rather than a string assembled
+/// at runtime. The error starts at `cell`; the caller names the site.
+fn parse_cell_map(
+    val: Option<&JVal>,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut cell = std::collections::BTreeMap::new();
+    match val {
+        None => {}
+        Some(JVal::Object(dims)) => {
+            if dims.is_empty() {
+                return Err("cell: empty. Omit `cell:` entirely, or name at least one \
+                     dimension."
+                    .to_string());
+            }
+            for (dim, expr) in dims {
+                let expr = expr.as_str().ok_or_else(|| {
+                    format!("cell '{dim}': expected a polydat expression string, got {expr:?}")
+                })?;
+                if expr.trim().is_empty() {
+                    return Err(format!("cell '{dim}': empty expression"));
+                }
+                if !is_valid_ident(dim) {
+                    return Err(format!(
+                        "cell '{dim}': a dimension name becomes a metric label, so it \
+                         must be a valid identifier (alphanumerics + underscore, not \
+                         starting with a digit)"
+                    ));
+                }
+                cell.insert(dim.clone(), expr.trim().to_string());
+            }
+        }
+        Some(other) => {
+            return Err(format!(
+                "cell: expected a mapping of <dimension>: <expression>, got {other:?}"
+            ));
+        }
+    }
+    Ok(cell)
 }
 
 fn parse_dimensions_field(
@@ -3326,49 +3376,8 @@ fn parse_metric_spec_value(v: &JVal, key: &str) -> Result<crate::model::MetricSp
                     ));
                 }
             };
-            // `cell:` — dimensional placement. Each entry is
-            // `<dimension>: <polydat expression>`; the expression is
-            // reified by scope synthesis as a typed kernel binding, so a
-            // coordinate is compiled and checkable rather than a string
-            // assembled at runtime.
-            let mut cell = std::collections::BTreeMap::new();
-            match map.get("cell") {
-                None => {}
-                Some(JVal::Object(dims)) => {
-                    if dims.is_empty() {
-                        return Err(format!(
-                            "metric '{key}' cell: empty. Omit `cell:` entirely, \
-                             or name at least one dimension."
-                        ));
-                    }
-                    for (dim, expr) in dims {
-                        let expr = expr.as_str().ok_or_else(|| {
-                            format!(
-                                "metric '{key}' cell '{dim}': expected a polydat \
-                             expression string, got {expr:?}"
-                            )
-                        })?;
-                        if expr.trim().is_empty() {
-                            return Err(format!("metric '{key}' cell '{dim}': empty expression"));
-                        }
-                        if !is_valid_ident(dim) {
-                            return Err(format!(
-                                "metric '{key}' cell '{dim}': a dimension name \
-                                 becomes a metric label, so it must be a valid \
-                                 identifier (alphanumerics + underscore, not \
-                                 starting with a digit)"
-                            ));
-                        }
-                        cell.insert(dim.clone(), expr.trim().to_string());
-                    }
-                }
-                Some(other) => {
-                    return Err(format!(
-                        "metric '{key}' cell: expected a mapping of \
-                     <dimension>: <expression>, got {other:?}"
-                    ));
-                }
-            }
+            let cell =
+                parse_cell_map(map.get("cell")).map_err(|e| format!("metric '{key}' {e}"))?;
             Ok(MetricSpec {
                 value,
                 family,

@@ -2745,7 +2745,7 @@ mod describe_wrappers_tests {
             .lines()
             .find(|l| l.starts_with("validate"))
             .expect("validate row missing");
-        for f in ["verify", "relevancy", "strict"] {
+        for f in ["verify", "relevancy", "admission", "strict"] {
             assert!(
                 validate_line.contains(f),
                 "validate row missing owned field `{f}`: {validate_line}"

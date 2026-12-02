@@ -23,21 +23,45 @@
 //!   factory walks the registered `DriverImpl`s for `cql` and
 //!   instantiates one based on the user's `cqldriver=…`
 //!   selector (or default rank).
+//! - [`batch_rows`] — the rule that a batched op's per-cycle values
+//!   are computed in the scope it runs in, refused at construction
+//!   otherwise.
 //! - [`bind_scalar`] — the strict integer / float / boolean
 //!   conversion both engines' prepared binders use: an exact value
 //!   or an error, never a truncated or zeroed one.
+//! - [`fragment`] — the CQL dialect over dataset structure: a
+//!   predicate form as `WHERE` conditions, a record layout as column
+//!   definitions, and the one table from a dataset bind type to a CQL
+//!   type and bound value (SRD-115). [`fragment_collections`] does
+//!   the same for a record field that holds a list, a set or a map.
+//! - [`fragment_plan`] — a prepared op with fragment bind points,
+//!   planned once: one statement per form, and where each parameter
+//!   comes from. [`fragment_op`] holds the rules for such an op that
+//!   every engine applies.
+//! - [`statement_text`] — a statement's text from the workload's
+//!   template: phase-constant placeholders written in, per-cycle ones
+//!   marked, the one way for every engine.
 //!
 //! Pure Rust, no driver dependencies. Always compiled
 //! regardless of which driver features are enabled.
 
+pub mod batch_rows;
 pub mod bind_scalar;
 pub mod config;
+pub mod fragment;
+pub mod fragment_collections;
+pub mod fragment_op;
+pub mod fragment_plan;
+mod fragment_points;
+pub mod fragment_sources;
+pub mod fragment_syntax;
 pub mod nodes;
 pub mod op_modifier;
 pub mod opmode;
 pub mod resolver;
 pub mod session_handle;
 pub mod size_estimator;
+pub mod statement_text;
 pub mod status;
 
 pub use config::{CqlConfig, CqlConsistency};
@@ -52,16 +76,19 @@ pub use status::default_status_metrics;
 /// NOT retryable: retrying them only burns the `retries:` budget and delays
 /// the real failure.
 ///
-/// Engine-agnostic: matches the RAW driver error text of either engine
-/// (case-insensitively), evaluated BEFORE the statement text is appended, so a
-/// statement that happens to contain one of these words can't cause a
-/// false-positive. Consumed at each engine's `cql_error` execute site to set
+/// For the cassandra-cpp engine, whose driver reports an error as a code
+/// name and a message: matches that RAW text (case-insensitively), evaluated
+/// BEFORE the statement text is appended, so a statement that happens to
+/// contain one of these words can't cause a false-positive. The scylla engine
+/// reads the same classes from its driver's typed error instead
+/// (`scylla::errors::is_transient`), since that driver's wording differs.
+/// Consumed at the engine's `cql_error` execute sites to set
 /// [`nmbrs_runtime::adapter::AdapterError::retryable`], which the runtime's
 /// `RetryDispenser` honours.
 pub fn cql_error_is_retryable(raw: &str) -> bool {
     let u = raw.to_ascii_uppercase();
     u.contains("TIMED_OUT")      // cassandra `LIB_REQUEST_TIMED_OUT`
-        || u.contains("TIMEOUT")     // scylla RequestTimeout / server READ_/WRITE_TIMEOUT
+        || u.contains("TIMEOUT")     // server READ_TIMEOUT / WRITE_TIMEOUT
         || u.contains("OVERLOAD")    // OVERLOADED
         || u.contains("UNAVAILABLE") // not enough replicas — a retry may find them
 }

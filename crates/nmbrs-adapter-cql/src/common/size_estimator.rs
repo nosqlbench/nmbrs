@@ -24,6 +24,7 @@
 //! error crossing the reject line (SRD-103 §8).
 
 use polydat::ast::Value;
+use polydat::dataset_value::DatasetValue;
 
 /// Length prefix CQL writes before a variable-length cell (`[int]`
 /// length header) on the wire, in bytes.
@@ -71,6 +72,27 @@ pub fn estimate_value_size(v: &Value) -> u64 {
         // handled for exhaustiveness): a small conservative constant,
         // never panic.
         Value::Ext(_) | Value::Handle(_) => VAR_PREFIX + UNKNOWN_SCALAR,
+        // A fragment binds the values its record holds, so its width
+        // is its record's: the stored bytes are those values with a
+        // little framing, which is the estimate. A record that cannot
+        // be read is sized as unknown here and reported where it is
+        // bound.
+        Value::Dataset(DatasetValue::Record(fragment)) => fragment
+            .forms
+            .records
+            .record_bytes(fragment.ordinal)
+            .map_or(VAR_PREFIX + UNKNOWN_SCALAR, |record| record.len() as u64),
+        Value::Dataset(DatasetValue::Predicate(fragment)) => fragment
+            .forms
+            .predicates
+            .record_bytes(fragment.ordinal)
+            .map_or(VAR_PREFIX + UNKNOWN_SCALAR, |record| record.len() as u64),
+        // Forms and admitted rows are structure, never bound.
+        Value::Dataset(
+            DatasetValue::PredicateForms(_)
+            | DatasetValue::RecordForms(_)
+            | DatasetValue::AdmittedRows(_),
+        ) => 0,
         // Unset sentinel — contributes no wire bytes (never appears
         // in a real bound row).
         Value::None => 0,

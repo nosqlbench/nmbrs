@@ -17,22 +17,32 @@ use crate::wrapper_registry::{WrapperName, WrapperRegistration, WrapperSubject};
 /// SRD-32a wrapper name.
 pub const NAME: WrapperName = WrapperName::new("metrics");
 
-/// Trigger: op declares a non-empty `metrics:` map.
+/// Trigger: op declares a non-empty `metrics:` map, or places its own
+/// measurements in a cell (`cell:`), whose service time this wrapper
+/// records.
 fn triggers(s: WrapperSubject) -> bool {
     let Some(template) = s.op() else {
         return false;
     };
-    !template.metrics.is_empty()
+    !template.metrics.is_empty() || !template.cell.is_empty()
 }
 
 fn describe_assignment(s: WrapperSubject) -> Option<String> {
     let template = s.op()?;
-    if template.metrics.is_empty() {
+    let mut parts = Vec::new();
+    if !template.metrics.is_empty() {
+        let mut names: Vec<&str> = template.metrics.keys().map(|s| s.as_str()).collect();
+        names.sort();
+        parts.push(format!("emits {}", names.join(", ")));
+    }
+    if !template.cell.is_empty() {
+        let dims: Vec<&str> = template.cell.keys().map(|s| s.as_str()).collect();
+        parts.push(format!("places service time by {}", dims.join(", ")));
+    }
+    if parts.is_empty() {
         return None;
     }
-    let mut names: Vec<&str> = template.metrics.keys().map(|s| s.as_str()).collect();
-    names.sort();
-    Some(format!("metrics: emits {}", names.join(", ")))
+    Some(format!("metrics: {}", parts.join("; ")))
 }
 
 /// `metrics` must sit outside every other non-dryrun wrapper —
@@ -115,6 +125,9 @@ pub struct MetricsDispenser {
     /// name keeps per-cycle dispatch deterministic for tests and
     /// makes any per-cycle warning sequence reproducible.
     slots: Arc<Vec<MetricSlot>>,
+    /// The op's own cells, when it declares `cell:`. Each executed
+    /// cycle's service time is recorded in the cycle's cell.
+    op_cells: Option<Arc<crate::op_cells::OpCells>>,
 }
 
 /// Lenient per-iteration GAUGE publication for poll drains: the
@@ -286,7 +299,8 @@ impl MetricsDispenser {
         component_arc: &Arc<std::sync::RwLock<nmbrs_metrics::component::Component>>,
         fx: &mut crate::fixture::ScopeFixture,
     ) -> Result<Arc<dyn OpDispenser>, String> {
-        Self::wrap_with_slots(inner, metrics, component, component_arc, fx).map(|w| w.dispenser)
+        Self::wrap_with_slots(inner, metrics, component, component_arc, None, fx)
+            .map(|w| w.dispenser)
     }
 
     /// As [`Self::wrap`], additionally returning the compiled slot
@@ -302,9 +316,12 @@ impl MetricsDispenser {
         // THIS identity, so the parent comes from the registration site rather
         // than from anything ambient.
         component_arc: &Arc<std::sync::RwLock<nmbrs_metrics::component::Component>>,
+        // The op's own cells, when it declares `cell:`: this wrapper
+        // records each cycle's service time there.
+        op_cells: Option<Arc<crate::op_cells::OpCells>>,
         fx: &mut crate::fixture::ScopeFixture,
     ) -> Result<MetricsWrap, String> {
-        if metrics.is_empty() {
+        if metrics.is_empty() && op_cells.is_none() {
             return Ok(MetricsWrap {
                 dispenser: inner,
                 slots: None,
@@ -432,6 +449,7 @@ impl MetricsDispenser {
             dispenser: Arc::new(Self {
                 inner,
                 slots: slots.clone(),
+                op_cells,
             }),
             slots: Some(slots),
         })
@@ -451,38 +469,13 @@ impl CellPlacement {
         family: &str,
         cycle: u64,
     ) -> Result<MetricInstrument, ExecutionError> {
-        let mut coord = nmbrs_metrics::labels::Labels::default();
-        for (dim, wire) in &self.dims {
-            let Some(value) = wires.get(wire) else {
-                return Err(ExecutionError::Op(crate::adapter::AdapterError {
-                    error_name: "metric_cell_unresolved".into(),
-                    message: format!(
-                        "metric '{family}' on cycle {cycle}: coordinate binding \
-                         '{wire}' for dimension '{dim}' did not resolve through \
-                         ctx.wires — this is a wiring bug between scope \
-                         synthesis and the metrics wrapper"
-                    ),
-                    retryable: false,
-                }));
-            };
-            // A label value is a string. Anything else would key cells on
-            // formatting rather than on identity, so it is refused here rather
-            // than stringified behind the author's back.
-            let polydat::ast::Value::Str(text) = &value else {
-                return Err(ExecutionError::Op(crate::adapter::AdapterError {
-                    error_name: "metric_cell_not_a_string".into(),
-                    message: format!(
-                        "metric '{family}' cell '{dim}' on cycle {cycle}: \
-                         coordinate resolved to a non-string {disc:?}. A \
-                         dimension's values are label values, which are \
-                         strings — convert the expression explicitly.",
-                        disc = std::mem::discriminant(&value)
-                    ),
-                    retryable: false,
-                }));
-            };
-            coord = coord.with(dim.clone(), text.to_string());
-        }
+        let coord = crate::op_cells::read_coordinate(
+            &self.dims,
+            wires,
+            "metric",
+            &format!("metric '{family}'"),
+            cycle,
+        )?;
 
         let key = coord.to_prometheus();
         {
@@ -572,7 +565,25 @@ impl OpDispenser for MetricsDispenser {
         Box<dyn std::future::Future<Output = Result<OpResult, ExecutionError>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let result = self.inner.execute(cycle, ctx).await?;
+            let started = self.op_cells.as_ref().map(|_| std::time::Instant::now());
+            let outcome = self.inner.execute(cycle, ctx).await;
+            // Service time lands in the op's cell for every executed
+            // cycle, failed ones included, as the activity's own
+            // service time does. A failed cycle whose coordinate cannot
+            // be read keeps its own error.
+            if let (Some(cells), Some(started)) = (&self.op_cells, started) {
+                let nanos = started.elapsed().as_nanos() as u64;
+                match &outcome {
+                    Ok(result) if result.skipped => {}
+                    Ok(_) => cells.resolve(ctx.wires, cycle)?.record_service_time(nanos),
+                    Err(_) => {
+                        if let Ok(cell) = cells.resolve(ctx.wires, cycle) {
+                            cell.record_service_time(nanos);
+                        }
+                    }
+                }
+            }
+            let result = outcome?;
             // Skipped ops produce no measurement — SRD-40b §5.2 /
             // §6 pipeline only fires on a successfully-executed op.
             if result.skipped {
@@ -926,6 +937,7 @@ mod tests {
         let typed = Arc::new(MetricsDispenser {
             inner,
             slots: Arc::new(slots),
+            op_cells: None,
         });
 
         let plan = fx.seal();

@@ -1658,41 +1658,49 @@ pub fn build_op_template_scope_kernel(
     // name a wire that must be visible on this op-template kernel;
     // numeric / integer-literal values aren't wire references and
     // pass through.
-    if let Some(rel) = op.params.get("relevancy").and_then(|v| v.as_object()) {
-        for key in &["actual", "expected", "k", "r"] {
-            let Some(val) = rel.get(*key).and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let trimmed = val
-                .trim()
-                .trim_start_matches('{')
-                .trim_end_matches('}')
-                .trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            // Skip numeric literals — `k: 10` is a constant, not a
-            // wire ref.
-            if trimmed.parse::<i64>().is_ok() {
-                continue;
-            }
-            // Bare-identifier check matches the validator's
-            // `is_bare_ident` rule.
-            let bare = trimmed
+    // The admission block names wires the same way (SRD-115 §4.8).
+    let evaluation_wire_refs = [
+        (
+            "relevancy",
+            &["actual", "expected", "k", "r", "admitted"][..],
+        ),
+        (crate::admission::PARAM, crate::admission::WIRE_KEYS),
+    ];
+    for (rel, key) in evaluation_wire_refs.iter().flat_map(|(block, keys)| {
+        let rel = op.params.get(*block).and_then(|v| v.as_object());
+        keys.iter().filter_map(move |key| rel.map(|rel| (rel, key)))
+    }) {
+        let Some(val) = rel.get(*key).and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let trimmed = val
+            .trim()
+            .trim_start_matches('{')
+            .trim_end_matches('}')
+            .trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Skip numeric literals — `k: 10` is a constant, not a
+        // wire ref.
+        if trimmed.parse::<i64>().is_ok() {
+            continue;
+        }
+        // Bare-identifier check matches the validator's
+        // `is_bare_ident` rule.
+        let bare = trimmed
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphabetic() || c == '_')
+            .unwrap_or(false)
+            && trimmed
                 .chars()
-                .next()
-                .map(|c| c.is_ascii_alphabetic() || c == '_')
-                .unwrap_or(false)
-                && trimmed
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if !bare {
-                continue;
-            }
-            if !body_locally_declared.contains(trimmed) && !referenced.iter().any(|r| r == trimmed)
-            {
-                referenced.push(trimmed.to_string());
-            }
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !bare {
+            continue;
+        }
+        if !body_locally_declared.contains(trimmed) && !referenced.iter().any(|r| r == trimmed) {
+            referenced.push(trimmed.to_string());
         }
     }
 
@@ -1954,6 +1962,12 @@ pub fn build_op_template_scope_kernel(
             }
         }
     }
+    // The op's own placement (`cell:` on the op): one coordinate binding per
+    // dimension, compiled as a metric's coordinates are.
+    for (dim, expr) in &op.cell {
+        let cell_binding = synthesize_op_cell_binding_name(dim);
+        result_source.push_str(&format!("{cell_binding} := {expr}\n"));
+    }
     // Poll predicate. `poll.until:` lowers to the SAME binding name the
     // phase-level poll uses (`condition::UNTIL_BINDING`), in the op's own
     // kernel — so the poll wrapper reads one wire and never asks which kind of
@@ -2120,6 +2134,15 @@ pub fn synthesize_metric_binding_name(metric_name: &str) -> String {
 /// internal.
 pub fn synthesize_cell_binding_name(metric_name: &str, dimension: &str) -> String {
     format!("__cell_{metric_name}__{dimension}")
+}
+
+/// The kernel wire an OP's cell coordinate is lowered to, per dimension:
+/// the placement of the op's own measurements (`cell:` on the op), as
+/// [`synthesize_cell_binding_name`] is for one declared metric's.
+///
+/// A prefix of its own, so no metric name can produce the same wire.
+pub fn synthesize_op_cell_binding_name(dimension: &str) -> String {
+    format!("__opcell_{dimension}")
 }
 
 /// The phase-kernel wire an **inline objective expression** is lowered to

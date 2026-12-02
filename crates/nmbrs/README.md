@@ -45,9 +45,12 @@ cargo install nmbrs
 ```
 
 The default build uses only pure-Rust dependencies and needs no C/C++
-toolchain. Vector-search datasets are inspected and audited with the
-bundled `vectordata/inventory` and `vectordata/audit` workloads
-(`nmbrs run workload=vectordata/audit dataset=<name>`).
+toolchain. A vector-search dataset is inspected with the bundled
+`vectordata/inventory` workload
+(`nmbrs run workload=vectordata/inventory dataset=<name>`). Whether a
+dataset is consistent with itself is verified by the dataset toolkit
+that produced it (`veks pipeline verify partition-profiles` for a
+label-partitioned dataset), not by nmbrs.
 
 Enable shell completion (bash; `nmbrs completions --shell <bash|zsh|fish|elvish|powershell>`
 prints the script for a specific shell):

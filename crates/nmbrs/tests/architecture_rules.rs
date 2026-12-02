@@ -341,6 +341,7 @@ fn d5_public_surface() {
                 "describe",
                 "wrapper_registrations",
                 "relevancy",
+                "admission",
                 "fiber_pool",
                 "daemon_pool",
                 "readout_context",

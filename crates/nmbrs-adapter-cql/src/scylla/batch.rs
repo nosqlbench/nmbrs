@@ -34,6 +34,7 @@ use scylla::statement::{
     prepared::PreparedStatement,
 };
 
+use super::fragments::FragmentStatements;
 use super::{ScyllaResultBody, binders, format_cql_error, op_error};
 use crate::common::size_estimator;
 
@@ -107,6 +108,11 @@ pub(super) struct ScyllaBatchDispenser {
     /// upserts. Gates the transient-error retry classification. See
     /// `cql_statement_retry_safe`.
     retry_safe: bool,
+    /// The statement of a batched op with fragment bind points
+    /// (SRD-115 §4.3): one, since a batch binds one statement. When
+    /// present each row's values are gathered through its plan, from
+    /// the row's own pulled values, and `prepared` is unused.
+    fragments: Option<FragmentStatements>,
 }
 
 impl ScyllaBatchDispenser {
@@ -123,6 +129,7 @@ impl ScyllaBatchDispenser {
         consistency: Consistency,
         modifiers: nmbrs_runtime::op_modifier::ModifierChain<Batch>,
         retry_safe: bool,
+        fragments: Option<FragmentStatements>,
     ) -> Self {
         Self {
             session,
@@ -138,6 +145,7 @@ impl ScyllaBatchDispenser {
             batch_writes: AtomicU64::new(0),
             modifiers,
             retry_safe,
+            fragments,
             canonical_kernel,
         }
     }
@@ -153,14 +161,38 @@ impl ScyllaBatchDispenser {
         &self,
         row_value_sets: &[Vec<Value>],
     ) -> Result<Option<Box<dyn ResultBody>>, ExecutionError> {
-        let col_specs = self.prepared.get_variable_col_specs();
+        let bind_error = |e: String| op_error("bind_error", e, false);
+        // An op with fragments gathers each row through its plan; the
+        // gathered rows own the record-borne cells the driver's rows
+        // borrow, so they outlive the call below.
+        let gathered = match &self.fragments {
+            Some(statements) => {
+                let mut gathered = Vec::with_capacity(row_value_sets.len());
+                for values in row_value_sets {
+                    let wires =
+                        crate::common::fragment_op::RowWires::present(&self.bind_names, values);
+                    gathered.push(statements.gather(&wires).map_err(bind_error)?);
+                }
+                gathered
+            }
+            None => Vec::new(),
+        };
         let mut rows: Vec<Vec<binders::NmbrsCell<'_>>> = Vec::with_capacity(row_value_sets.len());
-        for values in row_value_sets {
-            rows.push(
-                binders::build_row(col_specs, values)
-                    .map_err(|e| op_error("bind_error", e, false))?,
-            );
-        }
+        let prepared = match &self.fragments {
+            Some(statements) => {
+                for row in &gathered {
+                    rows.push(statements.row(row).map_err(bind_error)?);
+                }
+                statements.first()
+            }
+            None => {
+                let col_specs = self.prepared.get_variable_col_specs();
+                for values in row_value_sets {
+                    rows.push(binders::build_row(col_specs, values).map_err(bind_error)?);
+                }
+                self.prepared.clone()
+            }
+        };
         let row_count = rows.len();
 
         let mut batch = Batch::new(self.batch_type);
@@ -168,7 +200,7 @@ impl ScyllaBatchDispenser {
         // SRD 73 aspects govern the batch itself — uniform with statements.
         self.modifiers.apply(&mut batch);
         for _ in 0..row_count {
-            batch.append_statement((*self.prepared).clone());
+            batch.append_statement((*prepared).clone());
         }
 
         let result = self.session.batch(&batch, rows).await.map_err(|e| {
@@ -180,7 +212,7 @@ impl ScyllaBatchDispenser {
                 ),
                 // Retryable = the batch's derived retry-safety (inner
                 // statements, computed once at init) AND error transience.
-                self.retry_safe && crate::common::cql_error_is_retryable(&e.to_string()),
+                self.retry_safe && super::errors::is_transient(&e),
             )
         })?;
 

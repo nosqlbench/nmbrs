@@ -214,7 +214,7 @@ with the `inventory::submit!` blocks in `wrappers/*.rs` and
 | `poll` | `poll` | `poll:` set | `traverse` | — | — |
 | `if` | `if` | `if:` set | — | — | — |
 | `result` | (none — reads `result:` wires) | always (no-op when empty) | `traverse` | — | — |
-| `metrics` | (none) | op declares `metrics:` | — | (inner wrappers) | — |
+| `metrics` | (none) | op declares `metrics:` or `cell:` | — | (inner wrappers) | — |
 | `memo` | `memo` | `memo:` set | `traverse` | — | — |
 | `rate` | `rate` | `rate:` set | — | — | — |
 | `while` | `while` | `while:` set | — | — | — |

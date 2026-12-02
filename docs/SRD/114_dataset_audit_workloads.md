@@ -1,9 +1,17 @@
 # SRD-114 — Dataset audit workloads: the audit tools as workload composition
 
-**Status:** shipped. `vectordata/inventory` and `vectordata/audit`
-(every check in §2.A) are bundled, the vector suite carries the
-`recall_audit` scenario (§3.3), and the audit binaries and `nmbrs diag
-query-labels` are gone.
+**Status:** shipped. `vectordata/inventory` is bundled, the vector
+suite carries the `recall_audit` scenario (§3.3), and the audit
+binaries and `nmbrs diag query-labels` are gone.
+**Retired (2026-12-01):** `vectordata/audit` and its defect-variant
+test are removed from nmbrs. Every check of §2.A is now the dataset
+toolkit's (`veks pipeline verify partition-profiles`, vectordata
+5.0.0), under the same check names (SRD-115 D-8): verifying that a
+dataset is consistent with itself is a normative calculation about the
+dataset, which nmbrs does not make. §3.2 below is kept as the record
+of what the workload checked. `vectordata/inventory` and the
+`recall_audit` scenario stay, covered by
+`crates/nmbrs/tests/vectordata_label_workloads.rs`.
 **Owner:** nmbrs (bundled workloads), polydat (dataset nodes)
 **Cross-refs:** SRD-33 (relevancy evaluation), SRD-53 (vectordata access),
 SRD-83 (stop conditions), SRD-85 (bundled catalog), SRD-108/109 (the
@@ -25,10 +33,11 @@ relevancy-evaluation, stop-condition, and report machinery.
   query-labels`, the last dataset reader that bypassed polydat, is
   retired into the audit too (§6), and with it the `diag` command.
   `vectordata-audit` was kept until the workload covered every check
-  it made (§2.A); the workload's acceptance spec is
-  `crates/nmbrs/tests/vectordata_audit_workload.rs`, which generates a
-  consistent fixture dataset plus one variant per defect class, each
-  of which must fail the check named for it.
+  it made (§2.A); the workload's acceptance spec was a test that
+  generated a consistent fixture dataset plus one variant per defect
+  class, each of which had to fail the check named for it. That
+  fixture is the dataset toolkit's acceptance test now, with the
+  checks.
 
 Every dataset read a workload makes goes through polydat, and nmbrs
 links `vectordata` only through polydat, so there is one `vectordata`
@@ -63,8 +72,8 @@ read as shared.
    row for that query, except where the two broke a tie at the depth
    boundary differently. Two correct ground truths may: base vectors
    equidistant with the k-th neighbor are each a valid k-th neighbor
-   (on the local sift1m, query 5323's 100th neighbor is one of two at
-   squared distance 84117). The removed tool demanded exact sets and
+   (on one labeled dataset, a query's 100th neighbor is one of two at
+   the same squared distance). The removed tool demanded exact sets and
    would have reported that as a defect.
 5. Payload identity: `label_N.base_vectors[l]` equals
    `default.base_vectors[global(l)]`, and likewise for query vectors
@@ -97,10 +106,10 @@ oracle profiles by comprehension) printing base/query/neighbor counts,
 dimensionality, and the distance function. Its parameters are
 `dataset` and `oracles_prefix`, the two the vector suite declares, so
 one `dataset=` works in both. Covered by
-`the_inventory_summarises_every_profile` over the audit test's
-fixture.
+`the_inventory_summarises_every_profile` over a generated
+label-partitioned dataset.
 
-### 3.2 `vectordata/audit` — shipped
+### 3.2 `vectordata/audit` — retired into the dataset toolkit
 
 Each check is a named assertion binding (`is_positive(...)`); the
 first that fails stops the run with a non-zero exit naming the check,

@@ -69,6 +69,9 @@
 pub mod activity;
 pub mod adapter;
 pub(crate) mod adapters;
+/// SRD-115 §4.8 — the admission check: every row a predicated search
+/// returns must be a row its predicate admits.
+pub(crate) mod admission;
 pub mod bindings;
 pub mod checkpoint;
 /// SRD-92 / ExecUnification Step 5a — the unified child-stream contract
@@ -93,6 +96,7 @@ pub mod fixture;
 pub mod lifecycle;
 pub mod log_sink;
 pub mod observer;
+pub mod op_cells;
 pub mod op_modifier;
 pub mod opseq;
 /// SRD-86 — the optimizer service boundary: the `Optimizer`/`Objective`

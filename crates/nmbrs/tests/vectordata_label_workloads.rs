@@ -1,8 +1,8 @@
 // Copyright 2024-2026 Jonathan Shook
 // SPDX-License-Identifier: Apache-2.0
 
-//! The `vectordata/audit` and `vectordata/inventory` workloads over
-//! generated label-partitioned datasets.
+//! The `vectordata/inventory` workload and the vector suite's
+//! `recall_audit` scenario over generated label-partitioned datasets.
 //!
 //! Each test writes a tiny filtered-kNN dataset in the on-disk format
 //! the `vectordata` crate reads: a `default` profile holding every base
@@ -11,13 +11,12 @@
 //! (its nearest base vectors among those whose metadata value is its
 //! predicate, as global ordinals); and one `label_NN` profile per
 //! value, holding that value's base vectors, its queries, and their
-//! ground truth as label-local ordinals, with every tie broken the
-//! other way from the filtered ground truth. A label profile's queries are
+//! ground truth as label-local ordinals. A label profile's queries are
 //! those carrying its value ([`Layout::Partitioned`]) or every query
-//! ([`Layout::Shared`], as `veks` partitions without predicates). The
-//! consistent dataset of either layout must pass the audit; each
-//! corrupted variant carries one defect of a class the audit exists to
-//! catch, and must fail naming it.
+//! ([`Layout::Shared`], as `veks` partitions without predicates).
+//!
+//! Whether such a dataset is consistent is the dataset toolkit's to
+//! verify (SRD-115 D-8); these tests only read one.
 //!
 //! The vectordata client reads its catalog list from `catalogs.yaml`
 //! under `$VECTORDATA_HOME`, so each run gets a directory of its own
@@ -32,11 +31,7 @@ use std::process::Command;
 const METADATA: [u8; 8] = [0, 1, 2, 0, 1, 0, 2, 1];
 /// The predicate value of each query.
 const PREDICATES: [u8; 6] = [1, 0, 2, 0, 1, 1];
-/// The first coordinate of each query. The last, `4.0`, is the
-/// nearest-neighbor tie the audit must tolerate: among the base vectors
-/// valued `1` (`x` = 1, 4, 7), 4 is nearest and 1 and 7 tie for the
-/// last place at depth [`K`], so the filtered and the label ground
-/// truth each name one of them.
+/// The first coordinate of each query.
 const QUERY_X: [f32; 6] = [1.3, 4.6, 2.2, 0.8, 6.1, 4.0];
 /// Ground-truth depth: every value has at least this many base vectors.
 const K: usize = 2;
@@ -120,34 +115,6 @@ enum Layout {
     Shared,
 }
 
-/// One defect the audit must catch, or none.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Defect {
-    None,
-    /// A query carries a predicate no base vector has.
-    PredicateWithoutMetadata,
-    /// The filtered ground truth names a base ordinal past the end.
-    FilteredGtOutOfRange,
-    /// A label profile lost one of its base vectors.
-    LabelBaseRowMissing,
-    /// A label profile lost one of its queries.
-    LabelQueryRowMissing,
-    /// A label profile's ground truth names a local ordinal past the end.
-    LabelGtOutOfRange,
-    /// A label ground-truth row names one base vector twice.
-    LabelGtRepeated,
-    /// A label profile's ground truth is shallower than the filtered
-    /// ground truth of the queries it stands for.
-    LabelGtShallow,
-    /// A label ground-truth entry names an in-range base vector that is
-    /// not in its query's filtered ground truth.
-    LabelGtMistranslated,
-    /// A label base vector differs from the base vector it stands for.
-    LabelBaseVectorAltered,
-    /// A label query differs from the query it stands for.
-    LabelQueryVectorAltered,
-}
-
 /// A dataset's files: `(profile, file name, bytes)`.
 struct Dataset {
     files: Vec<(String, &'static str, Vec<u8>)>,
@@ -163,11 +130,8 @@ struct Profile {
     base_count: usize,
 }
 
-fn dataset(layout: Layout, defect: Defect) -> Dataset {
-    let mut predicates = PREDICATES.to_vec();
-    if defect == Defect::PredicateWithoutMetadata {
-        predicates[2] = 9;
-    }
+fn dataset(layout: Layout) -> Dataset {
+    let predicates = PREDICATES.to_vec();
     let n_base = METADATA.len();
     let n_query = predicates.len();
 
@@ -175,7 +139,7 @@ fn dataset(layout: Layout, defect: Defect) -> Dataset {
     // and the filtered ground truth in global ordinals.
     let base: Vec<Vec<f32>> = (0..n_base).map(base_vector).collect();
     let queries: Vec<Vec<f32>> = (0..n_query).map(query_vector).collect();
-    let mut filtered: Vec<Vec<i32>> = (0..n_query)
+    let filtered: Vec<Vec<i32>> = (0..n_query)
         .map(|q| {
             let r = ranked(q, TieBreak::LowerOrdinal, |i| METADATA[i] == PREDICATES[q]);
             r[..K].to_vec()
@@ -190,9 +154,6 @@ fn dataset(layout: Layout, defect: Defect) -> Dataset {
                 .collect()
         })
         .collect();
-    if defect == Defect::FilteredGtOutOfRange {
-        filtered[1][1] = n_base as i32;
-    }
     let neighbors: Vec<Vec<i32>> = (0..n_query)
         .map(|q| ranked(q, TieBreak::LowerOrdinal, |_| true)[..K].to_vec())
         .collect();
@@ -227,11 +188,7 @@ fn dataset(layout: Layout, defect: Defect) -> Dataset {
             "metadata_content.u8",
             METADATA.to_vec(),
         ),
-        (
-            "default".to_string(),
-            "metadata_predicates.u8",
-            predicates.clone(),
-        ),
+        ("default".to_string(), "metadata_predicates.u8", predicates),
     ];
     let mut profiles = vec![Profile {
         name: "default".to_string(),
@@ -258,17 +215,16 @@ fn dataset(layout: Layout, defect: Defect) -> Dataset {
     for v in labels() {
         let profile = format!("label_{v:02}");
         let globals = ordinals_of(&METADATA, v);
-        let mut label_base: Vec<Vec<f32>> =
-            globals.iter().map(|&g| base_vector(g as usize)).collect();
+        let label_base: Vec<Vec<f32>> = globals.iter().map(|&g| base_vector(g as usize)).collect();
         let q_globals = match layout {
             Layout::Partitioned => ordinals_of(&PREDICATES, v),
             Layout::Shared => (0..PREDICATES.len() as i32).collect(),
         };
-        let mut label_queries: Vec<Vec<f32>> = q_globals
+        let label_queries: Vec<Vec<f32>> = q_globals
             .iter()
             .map(|&g| query_vector(g as usize))
             .collect();
-        let mut label_gt: Vec<Vec<i32>> = q_globals
+        let label_gt: Vec<Vec<i32>> = q_globals
             .iter()
             .map(|&qg| {
                 ranked(qg as usize, TieBreak::HigherOrdinal, |i| METADATA[i] == v)[..K]
@@ -277,34 +233,6 @@ fn dataset(layout: Layout, defect: Defect) -> Dataset {
                     .collect()
             })
             .collect();
-        match defect {
-            Defect::LabelBaseRowMissing if v == 1 => {
-                label_base.pop();
-            }
-            Defect::LabelQueryRowMissing if v == 0 => {
-                label_queries.pop();
-            }
-            Defect::LabelGtOutOfRange if v == 2 => label_gt[0][0] = label_base.len() as i32,
-            Defect::LabelGtRepeated if v == 0 => label_gt[0][1] = label_gt[0][0],
-            Defect::LabelGtShallow if v == 1 => {
-                for row in &mut label_gt {
-                    row.truncate(K - 1);
-                }
-            }
-            Defect::LabelGtMistranslated if v == 1 => {
-                // The one local ordinal this row leaves out: in range,
-                // distinct, and not among the query's nearest. It lands
-                // in the last slot, at the depth boundary, so the
-                // audit's tie tolerance must not admit it.
-                let missing = (0..label_base.len() as i32)
-                    .find(|l| !label_gt[0].contains(l))
-                    .expect("a label with more base vectors than K");
-                label_gt[0][1] = missing;
-            }
-            Defect::LabelBaseVectorAltered if v == 0 => label_base[1][1] = 0.5,
-            Defect::LabelQueryVectorAltered if v == 2 => label_queries[0][1] += 0.5,
-            _ => {}
-        }
         let base_count = label_base.len();
         files.push((
             profile.clone(),
@@ -353,18 +281,18 @@ fn profiles_yaml(profiles: &[Profile]) -> String {
 }
 
 /// A `$VECTORDATA_HOME` holding one catalog with `name` built in
-/// `layout` with `defect`, removed on drop.
+/// `layout`, removed on drop.
 struct Home {
     dir: PathBuf,
 }
 
 impl Home {
-    fn new(name: &str, layout: Layout, defect: Defect) -> Self {
+    fn new(name: &str, layout: Layout) -> Self {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("vectordata-audit-{name}-{}", std::process::id()));
+            .join(format!("vectordata-label-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let root = dir.join("catalog").join(name);
-        let ds = dataset(layout, defect);
+        let ds = dataset(layout);
         for (profile, file, bytes) in &ds.files {
             let p = root.join(profile);
             std::fs::create_dir_all(&p).expect("create profile dir");
@@ -389,11 +317,6 @@ impl Home {
         std::fs::write(dir.join("catalogs.yaml"), format!("fixture: '{catalog}'\n"))
             .expect("write catalogs.yaml");
         Self { dir }
-    }
-
-    /// Run the audit workload over `dataset`; `(success, stdout+stderr)`.
-    fn audit(&self, dataset: &str) -> (bool, String) {
-        self.run("vectordata/audit", dataset, &[])
     }
 
     /// Write the skeleton implementation of `blueprint` to `file` in the
@@ -449,106 +372,11 @@ impl Drop for Home {
     }
 }
 
-/// The fixture really carries a boundary tie broken both ways: the
-/// filtered and the label ground truth of the tie query name different
-/// base vectors in their last slot, at the same distance.
-#[test]
-fn the_fixture_breaks_a_boundary_tie_both_ways() {
-    let q = QUERY_X.len() - 1;
-    let admit = |i: usize| METADATA[i] == PREDICATES[q];
-    let filtered = &ranked(q, TieBreak::LowerOrdinal, admit)[..K];
-    let label = &ranked(q, TieBreak::HigherOrdinal, admit)[..K];
-    assert_ne!(filtered[K - 1], label[K - 1]);
-    let d = |i: i32| squared_l2(&base_vector(i as usize), &query_vector(q));
-    assert_eq!(d(filtered[K - 1]), d(label[K - 1]));
-}
-
-#[test]
-fn a_consistent_dataset_passes() {
-    let home = Home::new("labeled", Layout::Partitioned, Defect::None);
-    let (ok, out) = home.audit("labeled");
-    assert!(ok, "the consistent dataset failed the audit:\n{out}");
-}
-
-/// Label profiles sharing the whole query set are read through the
-/// base query ordinal, and pass when consistent.
-#[test]
-fn a_consistent_shared_query_dataset_passes() {
-    let home = Home::new("shared", Layout::Shared, Defect::None);
-    let (ok, out) = home.audit("shared");
-    assert!(
-        ok,
-        "the consistent shared-query dataset failed the audit:\n{out}"
-    );
-}
-
-/// The defects a shared-query partition can carry fail their checks:
-/// a lost query, ground truth translated through the wrong ordinal,
-/// and a query that is not the base query at its ordinal.
-#[test]
-fn each_shared_query_defect_fails_its_check() {
-    for (defect, check) in [
-        (
-            Defect::LabelQueryRowMissing,
-            "label_query_rows_match_predicates",
-        ),
-        (Defect::LabelGtMistranslated, "label_gt_matches_filtered_gt"),
-        (
-            Defect::LabelQueryVectorAltered,
-            "label_query_payload_matches",
-        ),
-    ] {
-        let name = format!("shared_{defect:?}").to_lowercase();
-        let home = Home::new(&name, Layout::Shared, defect);
-        let (ok, out) = home.audit(&name);
-        assert!(!ok, "shared {defect:?} passed the audit:\n{out}");
-        assert!(
-            out.contains(check),
-            "shared {defect:?} did not fail `{check}`:\n{out}"
-        );
-    }
-}
-
-/// Each defect fails the audit, naming the check that caught it.
-#[test]
-fn each_defect_fails_its_check() {
-    for (defect, check) in [
-        (Defect::PredicateWithoutMetadata, "predicate_has_metadata"),
-        (Defect::FilteredGtOutOfRange, "filtered_gt_in_range"),
-        (
-            Defect::LabelBaseRowMissing,
-            "label_base_rows_match_metadata",
-        ),
-        (
-            Defect::LabelQueryRowMissing,
-            "label_query_rows_match_predicates",
-        ),
-        (Defect::LabelGtOutOfRange, "label_gt_in_range"),
-        (Defect::LabelGtRepeated, "label_gt_distinct"),
-        (Defect::LabelGtShallow, "label_gt_depth_matches_filtered_gt"),
-        (Defect::LabelGtMistranslated, "label_gt_matches_filtered_gt"),
-        (Defect::LabelBaseVectorAltered, "label_base_payload_matches"),
-        (
-            Defect::LabelQueryVectorAltered,
-            "label_query_payload_matches",
-        ),
-    ] {
-        let name = format!("{defect:?}").to_lowercase();
-        let home = Home::new(&name, Layout::Partitioned, defect);
-        let (ok, out) = home.audit(&name);
-        assert!(!ok, "{defect:?} passed the audit:\n{out}");
-        assert!(
-            out.contains(check),
-            "{defect:?} did not fail `{check}`:\n{out}"
-        );
-    }
-}
-
 /// The inventory lists every profile with its facets, then summarises
 /// the default profile and each label profile from the catalog.
 #[test]
 fn the_inventory_summarises_every_profile() {
-    let home = Home::new("inventoried", Layout::Partitioned, Defect::None);
+    let home = Home::new("inventoried", Layout::Partitioned);
     let (ok, out) = home.run("vectordata/inventory", "inventoried", &[]);
     assert!(ok, "the inventory failed:\n{out}");
     for profile in ["default", "label_00", "label_01", "label_02"] {
@@ -579,7 +407,7 @@ fn the_inventory_summarises_every_profile() {
 fn the_recall_audit_scenario_walks_both_layouts() {
     for layout in [Layout::Partitioned, Layout::Shared] {
         let name = format!("recall_audit_{layout:?}").to_lowercase();
-        let home = Home::new(&name, layout, Defect::None);
+        let home = Home::new(&name, layout);
         home.blueprint_template("vector_suite_blueprint", "impl.yaml");
         let (ok, out) = home.run(
             "impl.yaml",

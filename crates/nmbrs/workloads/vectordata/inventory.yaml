@@ -1,7 +1,8 @@
 #!/usr/bin/env nmbrs
 # vectordata/inventory.yaml — everything the catalog knows about a
-# dataset, printed profile by profile: the manifest step that precedes
-# `vectordata/audit`.
+# dataset, printed profile by profile. What the dataset holds; whether
+# it is consistent is the dataset toolkit's to verify
+# (`veks pipeline verify partition-profiles`).
 #
 # Usage:
 #   nmbrs run workload=vectordata/inventory dataset=<name>
@@ -66,4 +67,4 @@ phases:
       summary:
         stmt: "{dataset}:{profile} base={bases} queries={queries} neighbors_per_query={neighbors} dim={dim} distance={distance}"
 
-#@ requires dataset (a vectordata catalog; covered by crates/nmbrs/tests/vectordata_audit_workload.rs)
+#@ requires dataset (a vectordata catalog; covered by crates/nmbrs/tests/vectordata_label_workloads.rs)

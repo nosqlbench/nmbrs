@@ -19,7 +19,7 @@ nmbrs-metrics = { workspace = true, features = ["victoriametrics", "sqlite"] }
 nmbrs-rate = { workspace = true }
 nmbrs-errorhandler = { workspace = true }
 nmbrs-workload = { workspace = true }
-polydat = { version = "0.10.0", features = ["vectordata"] }
+polydat = { version = "0.12.0", features = ["vectordata"] }
 futures = "0.3"
 inventory = "0.3.24"
 serde = { version = "1", features = ["derive"] }

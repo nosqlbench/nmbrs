@@ -17,6 +17,10 @@
 mod batch;
 mod binder_meta;
 mod binders;
+mod errors;
+mod fragments;
+#[cfg(test)]
+mod fragments_live;
 mod op_modifier;
 mod prepared;
 mod raw;
@@ -180,9 +184,11 @@ impl DriverAdapter for ScyllaCqlAdapter {
             // itself) into `fields.values`; only the named bind points
             // belong on the wire, in the order they appeared in the
             // statement text.
-            let bind_names = nmbrs_workload::bindpoints::referenced_bindings(&stmt_text)?;
-            let prepared_text =
-                nmbrs_workload::bindpoints::replace_bind_points_with_markers(&stmt_text)?;
+            let (prepared_text, bind_names) =
+                crate::common::statement_text::resolve_structural_and_mark_remaining(
+                    &stmt_text,
+                    |name| crate::common::statement_text::structural_value(&*parent, name),
+                )?;
             // Workload-author lvalue assertions per bind-point: a
             // `{name:*}` or `{name:<polydat-type>}` suffix in the
             // statement text overrides the cluster-side parameter
@@ -195,7 +201,11 @@ impl DriverAdapter for ScyllaCqlAdapter {
                 extract_bind_points(&stmt_text)?
                     .into_iter()
                     .filter_map(|bp| match bp {
-                        BindPoint::Reference { lvalue_spec, .. } => Some(lvalue_spec),
+                        // A placeholder written into the text holds
+                        // no parameter, so its assertion has no slot.
+                        BindPoint::Reference {
+                            name, lvalue_spec, ..
+                        } => bind_names.contains(&name).then_some(lvalue_spec),
                         BindPoint::InlineDefinition(_) => None,
                     })
                     .collect()
@@ -223,6 +233,65 @@ impl DriverAdapter for ScyllaCqlAdapter {
                 op_modifier::ScyllaModifierFactory<scylla::statement::prepared::PreparedStatement>,
             >(&*parent, op_label)?;
 
+            if mode == OpMode::Batch {
+                crate::common::batch_rows::require_rows_follow_the_cursor(
+                    &template.name,
+                    &*parent,
+                    &bind_names,
+                )?;
+            }
+            // SRD-115 §4.3 — a `fragment` wire at a bind point is
+            // spliced, not bound: its syntax differs by form, so the
+            // op is one prepared statement per form, all prepared
+            // here, before any cycle.
+            let fragment_wires = crate::common::fragment_op::fragment_wires(&*parent, &bind_names);
+            let fragment_statements = if fragment_wires.is_empty() {
+                None
+            } else {
+                let op = &template.name;
+                let plan = crate::common::fragment_op::plan(
+                    &crate::common::fragment_op::OpShape {
+                        op,
+                        text_field: (mode == OpMode::Raw).then_some(stmt_field),
+                        batched: mode == OpMode::Batch,
+                        statement: &stmt_text,
+                        bind_names: &bind_names,
+                        lvalue_specs: &lvalue_specs,
+                    },
+                    &*parent,
+                    &fragment_wires,
+                )?;
+                let statements =
+                    fragments::FragmentStatements::prepare(&self.session, op, plan, |prep| {
+                        prep.set_consistency(self.consistency);
+                        modifiers_for_prepared.apply(prep);
+                    })
+                    .await?;
+                let slots = statements.wire_slots(&bind_names, &lvalue_specs);
+                if !slots.is_empty() {
+                    let binder = polydat::binder::Binder::Positional {
+                        field: stmt_field.to_string(),
+                        slots,
+                    };
+                    nmbrs_runtime::adapter::verify_binders(&[binder], &*parent)?;
+                }
+                let described = statements.plan().describe();
+                nmbrs_runtime::diag!(
+                    nmbrs_runtime::observer::LogLevel::Info,
+                    "scylla op '{op}': {} prepared statement(s) for fragment `{}`",
+                    described.len(),
+                    fragment_wires.join(", "),
+                );
+                for line in &described {
+                    nmbrs_runtime::diag!(
+                        nmbrs_runtime::observer::LogLevel::Info,
+                        "  {}",
+                        truncate_stmt(line),
+                    );
+                }
+                Some(statements)
+            };
+
             match mode {
                 OpMode::Raw => Ok(Box::new(raw::ScyllaRawDispenser::new(
                     parent.clone(),
@@ -237,46 +306,56 @@ impl DriverAdapter for ScyllaCqlAdapter {
                     // dispenser-init compulsion. Both prepared-mode and
                     // batch-mode use the same inner prepared statement,
                     // so they share this preparation step.
-                    let mut prep =
-                        self.session
-                            .prepare(prepared_text.clone())
-                            .await
-                            .map_err(|e| {
-                                format!("scylla prepare '{}': {e}", truncate_stmt(&prepared_text),)
-                            })?;
-                    prep.set_consistency(self.consistency);
-                    // SRD 73: layer the per-op universal-field overrides
-                    // before Arc-wrapping (PreparedStatement mutation is
-                    // single-owner before sharing).
-                    modifiers_for_prepared.apply(&mut prep);
+                    let (prepared_arc, prepared_text, fragment_statements) =
+                        match fragment_statements {
+                            Some(statements) => (
+                                statements.first(),
+                                statements.plan().describe().join(" | "),
+                                Some(statements),
+                            ),
+                            None => {
+                                let mut prep =
+                                    self.session.prepare(prepared_text.clone()).await.map_err(
+                                        |e| {
+                                            format!(
+                                                "scylla prepare '{}': {e}",
+                                                truncate_stmt(&prepared_text),
+                                            )
+                                        },
+                                    )?;
+                                prep.set_consistency(self.consistency);
+                                // SRD 73: layer the per-op universal-field overrides
+                                // before Arc-wrapping (PreparedStatement mutation is
+                                // single-owner before sharing).
+                                modifiers_for_prepared.apply(&mut prep);
 
-                    // Build the typed binder from the prepared statement's
-                    // variable col-specs. Wire references come from the
-                    // `bind_names` list (one per `?` placeholder, in order).
-                    //
-                    // Any slot whose CQL type doesn't have a precise
-                    // polydat mapping yet falls back to `Str` and gets
-                    // a WARN so the operator can see exactly which
-                    // positions lost typed verification — surfacing
-                    // the long-tail CQL types that need a precise
-                    // mapping added in `binder_meta::cql_to_polydat`.
-                    // Build the binder slots. For each `?`-position:
-                    //
-                    //   1. Resolve the workload-author lvalue
-                    //      assertion (`{name:*}` / `{name:<type>}`)
-                    //      from the parsed bind-points. If present,
-                    //      it overrides the cluster-side type for
-                    //      verification — this is the per-bindpoint
-                    //      opt-in for type fusion (`:*` → Str-lvalue,
-                    //      anything goes; `:<type>` → the asserted type
-                    //      the bind-point parser resolved).
-                    //   2. Otherwise fall back to the cluster-side
-                    //      type via `binder_meta::cql_to_polydat`. Any
-                    //      cluster type lacking a precise polydat
-                    //      mapping warns (per-slot) so the operator
-                    //      can see which slots are un-typed.
-                    let col_specs = prep.get_variable_col_specs();
-                    let slots: Vec<polydat::binder::BinderSlot> = col_specs.iter()
+                                // Build the typed binder from the prepared statement's
+                                // variable col-specs. Wire references come from the
+                                // `bind_names` list (one per `?` placeholder, in order).
+                                //
+                                // Any slot whose CQL type doesn't have a precise
+                                // polydat mapping yet falls back to `Str` and gets
+                                // a WARN so the operator can see exactly which
+                                // positions lost typed verification — surfacing
+                                // the long-tail CQL types that need a precise
+                                // mapping added in `binder_meta::cql_to_polydat`.
+                                // Build the binder slots. For each `?`-position:
+                                //
+                                //   1. Resolve the workload-author lvalue
+                                //      assertion (`{name:*}` / `{name:<type>}`)
+                                //      from the parsed bind-points. If present,
+                                //      it overrides the cluster-side type for
+                                //      verification — this is the per-bindpoint
+                                //      opt-in for type fusion (`:*` → Str-lvalue,
+                                //      anything goes; `:<type>` → the asserted type
+                                //      the bind-point parser resolved).
+                                //   2. Otherwise fall back to the cluster-side
+                                //      type via `binder_meta::cql_to_polydat`. Any
+                                //      cluster type lacking a precise polydat
+                                //      mapping warns (per-slot) so the operator
+                                //      can see which slots are un-typed.
+                                let col_specs = prep.get_variable_col_specs();
+                                let slots: Vec<polydat::binder::BinderSlot> = col_specs.iter()
                     .zip(bind_names.iter())
                     .enumerate()
                     .map(|(idx, (cluster_spec, name))| {
@@ -360,14 +439,16 @@ impl DriverAdapter for ScyllaCqlAdapter {
                         }
                     })
                     .collect();
-                    if !slots.is_empty() {
-                        let binder = polydat::binder::Binder::Positional {
-                            field: stmt_field.to_string(),
-                            slots,
+                                if !slots.is_empty() {
+                                    let binder = polydat::binder::Binder::Positional {
+                                        field: stmt_field.to_string(),
+                                        slots,
+                                    };
+                                    nmbrs_runtime::adapter::verify_binders(&[binder], &*parent)?;
+                                }
+                                (std::sync::Arc::new(prep), prepared_text, None)
+                            }
                         };
-                        nmbrs_runtime::adapter::verify_binders(&[binder], &*parent)?;
-                    }
-                    let prepared_arc = std::sync::Arc::new(prep);
 
                     match mode {
                         OpMode::Prepared => Ok(Box::new(prepared::ScyllaPreparedDispenser::new(
@@ -376,6 +457,7 @@ impl DriverAdapter for ScyllaCqlAdapter {
                             prepared_arc,
                             prepared_text,
                             bind_names,
+                            fragment_statements,
                         )) as Box<dyn OpDispenser>),
                         OpMode::Batch => {
                             let batch_type_name = template
@@ -467,6 +549,7 @@ impl DriverAdapter for ScyllaCqlAdapter {
                                 self.consistency,
                                 modifiers_for_batch,
                                 batch_retry_safe,
+                                fragment_statements,
                             )) as Box<dyn OpDispenser>)
                         }
                         OpMode::Raw => unreachable!(

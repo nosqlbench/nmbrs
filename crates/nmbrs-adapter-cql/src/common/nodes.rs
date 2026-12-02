@@ -11,6 +11,9 @@
 //!   cluster setting (bytes) off the handle's session-scoped memo; and
 //!   [`CqlServerBatchLimit`] applies the SRD-103 §4 back-off to the batch
 //!   fail-threshold.
+//! - The **dataset layout** nodes (SRD-115): [`CqlColumns`] and
+//!   [`CqlColumnNames`] write a metadata record layout's column
+//!   definitions and column list.
 //!
 //! Every node is `cql_`-prefixed (the adapter-node naming convention —
 //! polydat 0.3 dropped the macro's `adapter = "…"` prefix check, so the
@@ -123,6 +126,42 @@ fn cql_read_current(session: Arc<CqlSessionHandle>, name: &str) -> u64 {
 )]
 fn cql_server_batch_limit(session: Arc<CqlSessionHandle>) -> u64 {
     session.server_batch_limit()
+}
+
+/// `cql_columns(forms: forms) -> str` — the column definitions of a
+/// dataset's metadata records, `name type` comma-separated in layout
+/// order: what a `CREATE TABLE` takes for them (SRD-115 §4.2).
+///
+/// `forms` is the record facet's layout (`record_forms(source)`), a
+/// constant, so this is evaluated when the program is built. Each
+/// field's CQL type comes from the same table its values are bound
+/// through ([`crate::common::fragment::CqlType`]), so a table created
+/// from this text takes the values a record fragment binds. A field
+/// with no CQL type refuses the build, naming every such field.
+#[polydat::polydat_node(category = RealData)]
+fn cql_columns(
+    forms: polydat::dataset_value::Shared<polydat::dataset_value::RecordForms>,
+) -> String {
+    crate::common::fragment_syntax::columns(forms.layout.names(), forms.layout.types())
+        .unwrap_or_else(|e| panic!("cql_columns: '{}': {e}", forms.origin))
+}
+
+/// `cql_column_names(forms: forms) -> str` — the names of a dataset's
+/// metadata record fields as CQL writes them, comma-separated in
+/// layout order: the column list of an `INSERT` whose values are a
+/// record fragment. A name that is not a bare CQL identifier is
+/// double-quoted, as the `cql_columns` node defines it.
+#[polydat::polydat_node(category = RealData)]
+fn cql_column_names(
+    forms: polydat::dataset_value::Shared<polydat::dataset_value::RecordForms>,
+) -> String {
+    forms
+        .layout
+        .names()
+        .iter()
+        .map(|name| crate::common::fragment_syntax::identifier(name))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(test)]

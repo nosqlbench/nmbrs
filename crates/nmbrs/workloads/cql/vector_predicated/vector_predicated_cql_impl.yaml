@@ -1,0 +1,157 @@
+#!/usr/bin/env nmbrs
+# vector_predicated_cql_impl.yaml — the CQL implementation of
+# vector_predicated_blueprint.yaml (SRD-115, SRD-108 Part B).
+#
+# This document carries only protocol matter: the literal CQL
+# statements, the build-wait capture, the `result:` key projection,
+# and the column definitions and column list the CQL adapter writes
+# from the dataset's record layout. Everything else is the
+# blueprint's.
+#
+#   nmbrs run workload=cql/vector_predicated/vector_predicated_cql_impl dataset=<name>
+#   nmbrs run workload=cql/vector_predicated/vector_predicated_cql_impl \
+#            scenario=inventory dataset=<name>
+#
+# `{record}` and `{predicate}` are fragments. Each stands for part of
+# a prepared statement, written by the CQL adapter from the dataset's
+# structure and never from text in this file:
+#
+#   {record}     one `?` per metadata field, in layout order, each
+#                bound in the field's own type.
+#   {predicate}  the cycle's predicate as `field op ?` conditions. One
+#                statement is prepared per predicate form when the op
+#                is built, and the run's log lists them with the
+#                number of queries taking each.
+#
+# A form CQL cannot say (`!=`, `OR`, a pattern match) is refused when
+# the probe is built, every such form in one error with its query
+# count, before any query is sent.
+#
+# The index options are `similarity_function` alone, which every SAI
+# build accepts. Both engines run it (`cqldriver=scylla` /
+# `cqldriver=cassandra-cpp`).
+
+description: |
+  CQL implementation of the vector_predicated blueprint: a table
+  whose columns are the dataset's metadata fields, one SAI index per
+  field its predicates constrain, a batched load through a record
+  fragment, and ANN probes under a predicate fragment prepared once
+  per form.
+
+# By CATALOG name: the blueprint lives in the neutral bundled catalog.
+implements: vector_predicated_blueprint
+
+params:
+  # ── Adapter + endpoint.
+  adapter: cql
+  host: localhost
+  keyspace: baselines
+  replication: "{'class': 'SimpleStrategy', 'replication_factor': '1'}"
+  vector_idx_suffix: _vector_idx
+
+# The record layout in this dialect: `columns` as `name type, …` for
+# the table, `column_names` as `name, …` for the insert. Constants of
+# the layout, declared at the workload level so the batched insert
+# keeps the load phase's scope.
+bindings: |
+  const columns := cql_columns(layout)
+  const column_names := cql_column_names(layout)
+
+phases:
+
+  connect:
+    ops:
+      establish:
+        # The session's handshake happened at adapter init; this
+        # proves the target answers before anything is changed.
+        simple: "SELECT release_version FROM system.local"
+
+  teardown:
+    ops:
+      drop_table:
+        raw: "DROP TABLE IF EXISTS {keyspace}.{table}"
+
+  schema:
+    ops:
+      create_keyspace:
+        raw: |
+          CREATE KEYSPACE IF NOT EXISTS {keyspace}
+          WITH replication = {replication} AND durable_writes = true
+      create_table:
+        raw: |
+          CREATE TABLE IF NOT EXISTS {keyspace}.{table}
+          (key text PRIMARY KEY, value vector<float, {dim}>, {columns})
+      create_vector_index:
+        raw: |
+          CREATE CUSTOM INDEX IF NOT EXISTS {table}{vector_idx_suffix}
+          ON {keyspace}.{table} (value)
+          USING 'StorageAttachedIndex'
+          WITH OPTIONS = { 'similarity_function': '{similarity_function}' }
+
+  create_metadata_index:
+    ops:
+      create_index:
+        raw: |
+          CREATE CUSTOM INDEX IF NOT EXISTS {table}_{field}_idx
+          ON {keyspace}.{table} ({field}) USING 'StorageAttachedIndex'
+
+  load:
+    ops:
+      insert:
+        max_batch_size: cql_server_batch_limit(cql_session(cql_session_key))
+        batchtype: unlogged
+        prepared: |
+          INSERT INTO {keyspace}.{table} (key, value, {column_names})
+          VALUES ('{id}', {train_vector}, {record})
+
+  await_index:
+    ops:
+      pending_build_work:
+        # Pure-CQL readiness: sstable/index task drain. CQL result
+        # bodies are arrays of row objects, so the pointer is
+        # row-indexed.
+        simple: |
+          SELECT count(*) AS active FROM system_views.sstable_tasks
+        capture:
+          active_build_tasks: /0/active
+
+  filtered_probe:
+    ops:
+      select_ann_filtered:
+        prepared: |
+          SELECT key FROM {keyspace}.{table}
+          WHERE {predicate}
+          ORDER BY value ANN OF {query_vector} LIMIT {suite_limit}
+        result:
+          keys: "[*].key"
+
+  stratified_probe:
+    ops:
+      select_ann_filtered:
+        prepared: |
+          SELECT key FROM {keyspace}.{table}
+          WHERE {predicate}
+          ORDER BY value ANN OF {query_vector} LIMIT {suite_limit}
+        result:
+          keys: "[*].key"
+
+  postfiltered_probe:
+    ops:
+      select_ann_filtered:
+        prepared: |
+          SELECT key FROM {keyspace}.{table}
+          WHERE {predicate}
+          ORDER BY value ANN OF {query_vector} LIMIT {suite_limit}
+        result:
+          keys: "[*].key"
+
+  unfiltered_probe:
+    ops:
+      select_ann:
+        prepared: |
+          SELECT key FROM {keyspace}.{table}
+          ORDER BY value ANN OF {query_vector} LIMIT {suite_limit}
+        result:
+          keys: "[*].key"
+
+#@ requires backend (a CQL target and a vectordata record dataset; the blueprint's own scenarios are covered by crates/nmbrs/tests/vector_predicated_workload.rs)

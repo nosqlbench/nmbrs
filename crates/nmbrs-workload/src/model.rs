@@ -2015,6 +2015,18 @@ pub struct ParsedOp {
     /// entries).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub metrics: HashMap<String, MetricSpec>,
+    /// Dimensional placement of the op's OWN measurements: dimension
+    /// name → polydat expression, the grammar of [`MetricSpec::cell`].
+    ///
+    /// Each cycle's service time, relevancy scores and validation
+    /// outcomes are recorded in the cell the expressions name for that
+    /// cycle, beside the phase's totals (which are unchanged). Each
+    /// dimension must be declared on the phase (`dimensions:`).
+    ///
+    /// Ordered for the reason `MetricSpec::cell` is: the canonical
+    /// rendering of a coordinate keys its cell.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cell: std::collections::BTreeMap<String, String>,
     /// SRD-66 result-bindings. Vari-structured: string is
     /// Polydat source, list is a sequence of fragments, map is
     /// named-key short-forms with a composite-map output.
@@ -2939,6 +2951,7 @@ impl ParsedOp {
             condition: None,
             delay: None,
             metrics: HashMap::new(),
+            cell: std::collections::BTreeMap::new(),
             result: None,
             wrappers: None,
             captures: Vec::new(),

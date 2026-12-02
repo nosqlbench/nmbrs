@@ -17,6 +17,7 @@ use polydat::ast::Value;
 use scylla::client::session::Session;
 use scylla::statement::prepared::PreparedStatement;
 
+use super::fragments::FragmentStatements;
 use super::{ScyllaResultBody, binders, format_cql_error, op_error};
 
 pub(super) struct ScyllaPreparedDispenser {
@@ -44,6 +45,11 @@ pub(super) struct ScyllaPreparedDispenser {
     /// text at map-op time. Each cycle, we look up the value at
     /// each bind position by name through `wires`.
     bind_names: Vec<String>,
+    /// The statements of an op with fragment bind points (SRD-115
+    /// §4.3): one per form, all prepared at `map_op`. When present,
+    /// each cycle's statement is selected by its predicate's form and
+    /// its values gathered through the plan, and `prepared` is unused.
+    fragments: Option<FragmentStatements>,
 }
 
 impl ScyllaPreparedDispenser {
@@ -53,12 +59,14 @@ impl ScyllaPreparedDispenser {
         prepared: Arc<PreparedStatement>,
         stmt_text: String,
         bind_names: Vec<String>,
+        fragments: Option<FragmentStatements>,
     ) -> Self {
         Self {
             session,
             prepared,
             stmt_text,
             bind_names,
+            fragments,
             canonical_kernel,
         }
     }
@@ -77,31 +85,47 @@ impl OpDispenser for ScyllaPreparedDispenser {
     > {
         let wires = ctx.wires;
         Box::pin(async move {
-            // SRD-68 Push 5: pull values by bind-point name in `?`
-            // order through the generic wires API. Empty string is
-            // the legacy fallback for an unresolved bind name; the
-            // Polydat compiler should have provisioned every name, but
-            // an absent name shouldn't fail-stop the cycle.
-            let bind_values: Vec<Value> = self
-                .bind_names
-                .iter()
-                .map(|name| wires.get(name).unwrap_or(Value::Str(String::new().into())))
-                .collect();
-            let col_specs = self.prepared.get_variable_col_specs();
-            let row = binders::build_row(col_specs, &bind_values)
-                .map_err(|e| op_error("bind_error", e, false))?;
-
-            let result = self
-                .session
-                .execute_unpaged(&self.prepared, row)
-                .await
-                .map_err(|e| {
-                    op_error(
-                        "cql_error",
-                        format_cql_error(&e.to_string(), &self.stmt_text),
-                        crate::common::cql_error_is_retryable(&e.to_string()),
-                    )
-                })?;
+            let cql_error = |e: scylla::errors::ExecutionError, text: &str| {
+                op_error(
+                    "cql_error",
+                    format_cql_error(&e.to_string(), text),
+                    super::errors::is_transient(&e),
+                )
+            };
+            let result = match &self.fragments {
+                Some(statements) => {
+                    let gathered = statements
+                        .gather(wires)
+                        .map_err(|e| op_error("bind_error", e, false))?;
+                    let row = statements
+                        .row(&gathered)
+                        .map_err(|e| op_error("bind_error", e, false))?;
+                    self.session
+                        .execute_unpaged(statements.statement(&gathered), row)
+                        .await
+                        .map_err(|e| cql_error(e, statements.text(&gathered)))?
+                }
+                None => {
+                    // SRD-68 Push 5: pull values by bind-point name in
+                    // `?` order through the generic wires API. Empty
+                    // string is the legacy fallback for an unresolved
+                    // bind name; the Polydat compiler should have
+                    // provisioned every name, but an absent name
+                    // shouldn't fail-stop the cycle.
+                    let bind_values: Vec<Value> = self
+                        .bind_names
+                        .iter()
+                        .map(|name| wires.get(name).unwrap_or(Value::Str(String::new().into())))
+                        .collect();
+                    let col_specs = self.prepared.get_variable_col_specs();
+                    let row = binders::build_row(col_specs, &bind_values)
+                        .map_err(|e| op_error("bind_error", e, false))?;
+                    self.session
+                        .execute_unpaged(&self.prepared, row)
+                        .await
+                        .map_err(|e| cql_error(e, &self.stmt_text))?
+                }
+            };
 
             let body = ScyllaResultBody::from_query_result(result);
             let body_box: Option<Box<dyn ResultBody>> = if body.element_count() > 0 {

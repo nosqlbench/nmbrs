@@ -133,7 +133,8 @@ specifies how the kernel runs.
 ## Deferred / future work
 
 - [SRD 98: Deferred work](SRD/98_todo_deferred.md) — features whose design is settled but implementation is parked: Tier 2 cursor-state snapshot (SRD-44), `verify:` op runtime check, do-loop checkpointing.
-- [SRD 114: Dataset Audit Workloads](SRD/114_dataset_audit_workloads.md) — the dataset audit tools as bundled workloads over polydat's dataset nodes: `vectordata/inventory` and `vectordata/audit` (every structural, ground-truth-equivalence, and payload-identity check, over both partitioned and shared-query label profiles), and the vector suite's `recall_audit` scenario (oracle-versus-filtered recall per label); the audit binaries, `nmbrs diag query-labels`, and nmbrs's direct `vectordata` dependency are gone.
+- [SRD 114: Dataset Audit Workloads](SRD/114_dataset_audit_workloads.md) — the dataset tools as bundled workloads over polydat's dataset nodes: `vectordata/inventory`, and the vector suite's `recall_audit` scenario (oracle-versus-filtered recall per label); the audit binaries, `nmbrs diag query-labels`, and nmbrs's direct `vectordata` dependency are gone, and the consistency audit `vectordata/audit` is retired into the dataset toolkit (SRD-115 D-8).
+- [SRD 115: Predicated Vector Search over Record Metadata](SRD/115_predicated_vector_search.md) — record metadata and predicates bound as prepared fragments from dataset structure, one statement per predicate form prepared at construction, on both CQL engines; recall read against what a predicate admits, the admission check, the coverage floor, and the bundled `vector_predicated_blueprint` with its CQL implementation. Open: per-form metric labels.
 
 ## Design-discussion docs
 

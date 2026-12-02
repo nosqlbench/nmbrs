@@ -108,6 +108,7 @@ pub fn generate_ops(ops: &[ApiOperation], base_url: &str) -> (Vec<ParsedOp>, Str
             condition: None,
             delay: None,
             metrics: HashMap::new(),
+            cell: Default::default(),
             result: None,
             wrappers: None,
             captures: Vec::new(),

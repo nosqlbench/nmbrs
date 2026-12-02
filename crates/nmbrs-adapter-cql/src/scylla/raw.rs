@@ -89,7 +89,7 @@ impl OpDispenser for ScyllaRawDispenser {
                 op_error(
                     "cql_error",
                     format_cql_error(&e.to_string(), &text),
-                    crate::common::cql_error_is_retryable(&e.to_string()),
+                    super::errors::is_transient(&e),
                 )
             })?;
 

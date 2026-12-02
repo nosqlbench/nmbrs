@@ -138,6 +138,7 @@ documents below (30+) are the mechanism tier beneath it.
 | 51 | [HTTP Adapter](51_http_adapter.md) | Request templates, method/URL/body mapping |
 | 52 | [Stdout and Model Adapters](52_stdout_model.md) | Format modes, field rendering, diagnostic output |
 | 53 | [Vector Data Integration](53_vectordata.md) | Dataset nodes, catalog resolution, caching, metadata/predicates |
+| 115 | [Predicated Vector Search over Record Metadata](115_predicated_vector_search.md) | Record metadata and predicates bound as prepared fragments (one statement per form, prepared at construction, both CQL engines), recall read against what a predicate admits, the admission check, and the bundled `vector_predicated_blueprint` with `cql/vector_predicated/vector_predicated_cql_impl`. Open: per-form metric labels |
 
 ### 7. CLI and Build
 

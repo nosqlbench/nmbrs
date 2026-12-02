@@ -36,7 +36,9 @@ all-engines = ["engine-scylla", "engine-cassandra-cpp"]
 [dependencies]
 nmbrs-runtime = { workspace = true }
 nmbrs-metrics = { workspace = true }
-polydat = "0.10.0"
+# `vectordata` for the dataset value types a fragment bind point
+# carries (SRD-115): forms, templates, binders and record views.
+polydat = { version = "0.12.0", features = ["vectordata"] }
 # IEEE 754 half-precision floats — used by the cassandra-cpp
 # CUSTOM (vector) binder's `Float16Type` / `HalfFloatType` path
 # so a `Value::VecF16` slice binds natively without widening.
@@ -65,5 +67,11 @@ uuid = { version = "1", optional = true }
 # public surface), and trace_id is required for any meaningful
 # server-side trace capture. The fork at vendor/cassandra-cpp
 # adds the small surface — see vendor/cassandra-cpp/CHANGES.local.md.
-cassandra-cpp = { package = "nmbrs-cassandra-cpp", version = "3.0.2", path = "../../vendor/cassandra-cpp", optional = true }
+cassandra-cpp = { package = "nmbrs-cassandra-cpp", version = "3.1.0", path = "../../vendor/cassandra-cpp", optional = true }
 cassandra-cpp-sys = { version = "1.1", optional = true }
+
+[dev-dependencies]
+# The predicated dataset vectordata embeds, reached through polydat so
+# this crate tests against the same copy polydat and vectordata do.
+polydat = { version = "0.12.0", features = ["vectordata", "vectordata-fixtures"] }
+tempfile = "3"

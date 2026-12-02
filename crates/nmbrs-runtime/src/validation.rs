@@ -27,12 +27,14 @@ use crate::wrapper_registry::{WrapperName, WrapperRegistration, WrapperSubject};
 /// on `wrapper_registrations` for the constant.
 pub const WRAPPER_NAME: WrapperName = WrapperName::new("validate");
 
-/// Trigger: op carries `verify:` or `relevancy:`.
+/// Trigger: op carries `verify:`, `relevancy:` or `admission:`.
 fn wrapper_triggers(s: WrapperSubject) -> bool {
     let Some(template) = s.op() else {
         return false;
     };
-    template.params.contains_key("verify") || template.params.contains_key("relevancy")
+    template.params.contains_key("verify")
+        || template.params.contains_key("relevancy")
+        || template.params.contains_key(crate::admission::PARAM)
 }
 
 fn wrapper_describe_assignment(s: WrapperSubject) -> Option<String> {
@@ -55,6 +57,12 @@ fn wrapper_describe_assignment(s: WrapperSubject) -> Option<String> {
             crate::wrapper_registrations::short_value(v)
         ));
     }
+    if let Some(v) = template.params.get(crate::admission::PARAM) {
+        parts.push(format!(
+            "admission={}",
+            crate::wrapper_registrations::short_value(v)
+        ));
+    }
     if parts.is_empty() {
         return None;
     }
@@ -69,7 +77,7 @@ fn wrapper_describe_assignment(s: WrapperSubject) -> Option<String> {
 inventory::submit! {
     WrapperRegistration {
         name: WRAPPER_NAME,
-        owned_fields: &["verify", "relevancy", "strict"],
+        owned_fields: &["verify", "relevancy", "admission", "strict"],
         triggers: wrapper_triggers,
         requires_inner: &[crate::wrappers::traverse::NAME],
         forbids_outer: &[],
@@ -143,6 +151,11 @@ pub struct RelevancyConfig {
     /// `k` for the comparison and any length is accepted (the
     /// pre-`r` behavior).
     pub r: Option<usize>,
+    /// Optional wire giving the number of rows the cycle's predicate
+    /// admits (SRD-115 §4.5). With it, an op that declares `r` must
+    /// return `min(r, admitted)` rows instead of exactly `r`: under a
+    /// predicate a target cannot return more rows than qualify.
+    pub admitted_binding: Option<String>,
     /// Which functions to compute.
     pub functions: Vec<RelevancyFn>,
 }
@@ -320,6 +333,11 @@ pub struct RelevancyLive {
 pub struct ValidationMetrics {
     pub validations_passed: AtomicU64,
     pub validations_failed: AtomicU64,
+    /// Scored cycles whose ground-truth row held no neighbor at all
+    /// (every entry within `k` a sentinel). Such a row has no
+    /// attainable recall, so it adds nothing to `recall_attainable`;
+    /// this counts how many there were.
+    pub relevancy_empty_rows: AtomicU64,
     /// Per-function lossless f64 statistics accumulators for relevancy scores.
     /// Exact precision — no quantization, no bucket rounding.
     pub relevancy_stats: HashMap<String, nmbrs_metrics::summaries::f64stats::F64Stats>,
@@ -327,6 +345,10 @@ pub struct ValidationMetrics {
     /// These read non-destructively, so progress views can sample them
     /// every frame without disturbing the exact-precision stats above.
     pub running_aggregates: HashMap<String, std::sync::Mutex<RunningAgg>>,
+    /// The cells the same measurements are also recorded in, when the
+    /// op places them by dimension (`cell:` on the op). `None` on a
+    /// cell's own metrics and on an op that declares no placement.
+    pub cells: Option<Arc<crate::op_cells::OpCells>>,
 }
 
 impl ValidationMetrics {
@@ -364,8 +386,10 @@ impl ValidationMetrics {
         Self {
             validations_passed: AtomicU64::new(0),
             validations_failed: AtomicU64::new(0),
+            relevancy_empty_rows: AtomicU64::new(0),
             relevancy_stats: stats,
             running_aggregates: running,
+            cells: None,
         }
     }
 
@@ -374,8 +398,10 @@ impl ValidationMetrics {
         Self {
             validations_passed: AtomicU64::new(0),
             validations_failed: AtomicU64::new(0),
+            relevancy_empty_rows: AtomicU64::new(0),
             relevancy_stats: HashMap::new(),
             running_aggregates: HashMap::new(),
+            cells: None,
         }
     }
 
@@ -418,6 +444,11 @@ impl ValidationMetrics {
     pub fn failed(&self) -> u64 {
         self.validations_failed.load(Ordering::Relaxed)
     }
+
+    /// Scored cycles whose ground-truth row held no neighbor.
+    pub fn empty_rows(&self) -> u64 {
+        self.relevancy_empty_rows.load(Ordering::Relaxed)
+    }
 }
 
 // =========================================================================
@@ -448,7 +479,16 @@ pub struct ValidatingDispenser {
     /// OUTSIDE validation in the cascade, so its wire write lands
     /// after this layer reads.
     actual_projection: Option<ActualProjection>,
+    /// The admission check (SRD-115 §4.8), when the op declares one.
+    admission: Option<crate::admission::AdmissionConfig>,
+    /// The projection for the admission check's own `actual:`, built
+    /// as `actual_projection` is for relevancy's.
+    admission_projection: Option<ActualProjection>,
     metrics: Arc<ValidationMetrics>,
+    /// The op's own cells, when it declares `cell:`: each cycle's
+    /// scores and outcome are recorded in the cycle's cell as well as
+    /// in `metrics`.
+    cells: Option<Arc<crate::op_cells::OpCells>>,
     /// If true, assertion failures become ExecutionError::Op.
     strict: bool,
 }
@@ -470,14 +510,28 @@ impl ValidatingDispenser {
     /// Wrap a dispenser with validation, registering the relevancy
     /// `expected` binding into the supplied scope fixture.
     ///
-    /// Returns the inner dispenser unchanged if neither `verify:`
-    /// nor `relevancy:` are declared.
+    /// Returns the inner dispenser unchanged if none of `verify:`,
+    /// `relevancy:` and `admission:` is declared.
     pub fn wrap(
         inner: Arc<dyn OpDispenser>,
         template: &nmbrs_workload::model::ParsedOp,
         labels: &Labels,
         program: Option<&polydat::kernel::PolydatProgram>,
         fx: &mut crate::fixture::ScopeFixture,
+    ) -> Result<WrappedDispenser, String> {
+        Self::wrap_in_cells(inner, template, labels, program, fx, None)
+    }
+
+    /// As [`Self::wrap`], for an op that places its measurements in
+    /// cells (`cell:` on the op): every score and outcome is recorded
+    /// in the cycle's cell of `cells` as well as in the op's totals.
+    pub fn wrap_in_cells(
+        inner: Arc<dyn OpDispenser>,
+        template: &nmbrs_workload::model::ParsedOp,
+        labels: &Labels,
+        program: Option<&polydat::kernel::PolydatProgram>,
+        fx: &mut crate::fixture::ScopeFixture,
+        cells: Option<Arc<crate::op_cells::OpCells>>,
     ) -> Result<WrappedDispenser, String> {
         // SRD-68 Push 5c-cleanup: validation wrapper does its own
         // construction-time resolution of `{name}` placeholders
@@ -512,11 +566,12 @@ impl ValidatingDispenser {
         let wires_for_parse: Option<&dyn WireSource> =
             canonical_wires.as_ref().map(|w| w as &dyn WireSource);
         let relevancy = parse_relevancy(template, program, wires_for_parse)?;
+        let admission = crate::admission::parse_admission(template)?;
         let strict = template.params.get("strict").map_or(Ok(false), |v| {
             nmbrs_workload::boolean::json_bool("strict", v)
         })?;
 
-        if assertions.is_empty() && relevancy.is_none() {
+        if assertions.is_empty() && relevancy.is_none() && admission.is_none() {
             return Ok((inner, None));
         }
 
@@ -544,11 +599,33 @@ impl ValidatingDispenser {
             }
             None => None,
         };
+        // The wires the admitted-row count and the admitted list are
+        // read from each cycle: missing ones surface here, before any
+        // cycle runs.
+        if let Some(name) = relevancy.as_ref().and_then(|c| c.admitted_binding.as_ref()) {
+            fx.register_pull(name)
+                .map_err(|e| format!("op '{op}' relevancy.admitted: {e}", op = template.name))?;
+        }
+        if let Some(cfg) = &admission {
+            let wire = &cfg.admitted_wire;
+            crate::admission::require_admitted_rows(
+                &template.name,
+                wire,
+                program.and_then(|p| p.output_port_type(wire).or_else(|| p.input_port_type(wire))),
+            )?;
+            fx.register_pull(&cfg.admitted_wire)
+                .map_err(|e| format!("op '{op}' admission.admitted: {e}", op = template.name))?;
+        }
 
-        let metrics = Arc::new(match &relevancy {
+        if let (Some(cells), Some(config)) = (&cells, &relevancy) {
+            cells.set_relevancy(&config.functions, config.k, config.r);
+        }
+        let mut totals = match &relevancy {
             Some(config) => ValidationMetrics::new(labels, &config.functions, config.k, config.r),
             None => ValidationMetrics::assertions_only(),
-        });
+        };
+        totals.cells = cells.clone();
+        let metrics = Arc::new(totals);
 
         // SRD-109 Part 3 — when `actual:` names a result-binding
         // path entry on this op, pre-parse the projection so the
@@ -556,41 +633,11 @@ impl ValidatingDispenser {
         // body (see the `actual_projection` field doc for why the
         // wire write can't be read from this layer).
         let actual_projection = match &relevancy {
-            Some(cfg) => {
-                let mut raw: Option<String> = None;
-                if let Some(spec) = template.result.as_ref() {
-                    spec.walk_fragments(|frag| {
-                        if let nmbrs_workload::model::ResultFragment::Named { name, source } = frag
-                            && name == cfg.actual_field
-                        {
-                            let s = source.trim();
-                            if s != "count" && s != "ok" && !s.contains('(') {
-                                raw = Some(s.to_string());
-                            }
-                        }
-                    });
-                }
-                match raw {
-                    Some(path) => {
-                        let segs =
-                            crate::wrappers::result::parse_path_expr(&path).map_err(|e| {
-                                format!(
-                                    "op '{op}' relevancy.actual '{field}': result \
-                                 binding path: {e}",
-                                    op = template.name,
-                                    field = cfg.actual_field
-                                )
-                            })?;
-                        let target = template
-                            .abstract_interface
-                            .as_ref()
-                            .and_then(|i| i.results.get(&cfg.actual_field))
-                            .copied();
-                        Some(ActualProjection { segs, target })
-                    }
-                    None => None,
-                }
-            }
+            Some(cfg) => actual_projection_for(template, "relevancy", &cfg.actual_field)?,
+            None => None,
+        };
+        let admission_projection = match &admission {
+            Some(cfg) => actual_projection_for(template, "admission", &cfg.actual_field)?,
             None => None,
         };
 
@@ -600,11 +647,84 @@ impl ValidatingDispenser {
             relevancy,
             expected_wire_name,
             actual_projection,
+            admission,
+            admission_projection,
             metrics: metrics.clone(),
+            cells,
             strict,
         });
         Ok((wrapper, Some(metrics)))
     }
+
+    /// The values an evaluation's `actual:` names, in result order.
+    ///
+    /// Resolution order (SRD-109 Part 3 / SRD-70): a result-binding
+    /// projection declared on this op, evaluated directly from the
+    /// result body (the `result` wrapper's wire write lands outside
+    /// this layer); then a live wire (captures and per-cycle bindings
+    /// are fresh here); then the legacy result-column walk for
+    /// workloads that predate the interface.
+    fn actual_values(
+        result: &OpResult,
+        ctx: &crate::fixture::ExecCtx<'_>,
+        field: &str,
+        projection: Option<&ActualProjection>,
+    ) -> Vec<i64> {
+        if let Some(proj) = projection {
+            let projected = result.body.as_ref().and_then(|b| {
+                crate::wrappers::result::evaluate_path_value(&b.to_json(), &proj.segs, proj.target)
+            });
+            return projected
+                .as_ref()
+                .map(resolve_expected_from_value)
+                .unwrap_or_default();
+        }
+        match ctx.wires.get(field) {
+            Some(v) if !matches!(v, polydat::ast::Value::None) => resolve_expected_from_value(&v),
+            _ => extract_actual_indices(result, field),
+        }
+    }
+}
+
+/// Pre-parse the projection for an evaluation's `actual:` when it
+/// names a result-binding path entry on this op (SRD-109 Part 3), so
+/// the per-cycle read evaluates it directly from the result body. See
+/// [`ValidatingDispenser::actual_projection`] for why the wire write
+/// cannot be read from this layer. `evaluation` names the block in
+/// the error.
+fn actual_projection_for(
+    template: &nmbrs_workload::model::ParsedOp,
+    evaluation: &str,
+    actual_field: &str,
+) -> Result<Option<ActualProjection>, String> {
+    let mut raw: Option<String> = None;
+    if let Some(spec) = template.result.as_ref() {
+        spec.walk_fragments(|frag| {
+            if let nmbrs_workload::model::ResultFragment::Named { name, source } = frag
+                && name == actual_field
+            {
+                let s = source.trim();
+                if s != "count" && s != "ok" && !s.contains('(') {
+                    raw = Some(s.to_string());
+                }
+            }
+        });
+    }
+    let Some(path) = raw else {
+        return Ok(None);
+    };
+    let segs = crate::wrappers::result::parse_path_expr(&path).map_err(|e| {
+        format!(
+            "op '{op}' {evaluation}.actual '{actual_field}': result binding path: {e}",
+            op = template.name,
+        )
+    })?;
+    let target = template
+        .abstract_interface
+        .as_ref()
+        .and_then(|i| i.results.get(actual_field))
+        .copied();
+    Ok(Some(ActualProjection { segs, target }))
 }
 
 impl WrappingDispenser for ValidatingDispenser {}
@@ -642,38 +762,22 @@ impl OpDispenser for ValidatingDispenser {
                     failed_assertions.push(describe_assertion_failure(assertion, &result));
                 }
             }
-            let all_pass = failed_assertions.is_empty();
+
+            // The cycle's cell, when the op places its measurements:
+            // read once, after the op ran, for everything recorded below.
+            let cell = match &self.cells {
+                Some(cells) => Some(cells.resolve(ctx.wires, cycle)?),
+                None => None,
+            };
 
             // Phase 2: Relevancy metrics
             if let Some(config) = &self.relevancy {
-                // SRD-109 Part 3 / SRD-70: `actual:` resolution
-                // order — (1) a result-binding projection declared
-                // on this op (evaluated directly from the result
-                // body; the `result` wrapper's wire write lands
-                // outside this layer), (2) a live wire (captures
-                // and per-cycle bindings are fresh here), (3) the
-                // legacy result-column walk for workloads that
-                // predate the interface.
-                let actual_ordered = if let Some(proj) = &self.actual_projection {
-                    let projected = result.body.as_ref().and_then(|b| {
-                        crate::wrappers::result::evaluate_path_value(
-                            &b.to_json(),
-                            &proj.segs,
-                            proj.target,
-                        )
-                    });
-                    projected
-                        .as_ref()
-                        .map(resolve_expected_from_value)
-                        .unwrap_or_default()
-                } else {
-                    match ctx.wires.get(&config.actual_field) {
-                        Some(v) if !matches!(v, polydat::ast::Value::None) => {
-                            resolve_expected_from_value(&v)
-                        }
-                        _ => extract_actual_indices(&result, &config.actual_field),
-                    }
-                };
+                let actual_ordered = Self::actual_values(
+                    &result,
+                    ctx,
+                    &config.actual_field,
+                    self.actual_projection.as_ref(),
+                );
                 // Single read path: ground truth comes from
                 // `ctx.wires.get(name)` — a live, snapshot-free read
                 // through the per-fiber op-template kernel. The wire
@@ -690,8 +794,17 @@ impl OpDispenser for ValidatingDispenser {
                     .map(resolve_expected_from_value)
                     .unwrap_or_default();
 
-                // Hard error if ground truth or actual results are empty
-                if expected_raw.is_empty() {
+                // A typed row of indices that is empty is a query with
+                // no neighbors to find: its predicate admits nothing
+                // (SRD-115 §4.5). It is counted below, not refused.
+                // Anything else that yields no indices (a missing
+                // wire, text that does not parse) is a workload
+                // defect and a hard error.
+                let is_index_row = matches!(
+                    raw_value,
+                    Some(polydat::ast::Value::VecI32(_) | polydat::ast::Value::VecI64(_))
+                );
+                if expected_raw.is_empty() && !is_index_row {
                     let available: Vec<String> = ctx.wires.names().collect();
                     return Err(ExecutionError::Op(crate::adapter::AdapterError {
                         error_name: "relevancy_error".into(),
@@ -737,20 +850,59 @@ impl OpDispenser for ValidatingDispenser {
                 // what the operator asked for. Fail the op rather
                 // than silently producing a recall figure for an
                 // off-by-one retrieval window.
-                if let Some(r) = config.r
-                    && actual_ordered.len() != r
-                {
-                    return Err(ExecutionError::Op(crate::adapter::AdapterError {
-                        error_name: "relevancy_error".into(),
-                        message: format!(
-                            "relevancy: expected exactly r={r} results from \
+                //
+                // Under a predicate the window is capped by what
+                // the predicate admits (SRD-115 §4.5): a target
+                // cannot return more rows than qualify, so an op
+                // that names its `admitted:` count must return
+                // `min(r, admitted)` rows. Fewer than that is a
+                // target dropping rows that qualify; more is a
+                // target returning rows that do not.
+                if let Some(r) = config.r {
+                    let admitted = match &config.admitted_binding {
+                        None => None,
+                        Some(wire) => {
+                            let count = ctx
+                                .wires
+                                .get(wire)
+                                .and_then(value_to_u64_for_count)
+                                .ok_or_else(|| {
+                                    ExecutionError::Op(crate::adapter::AdapterError {
+                                        error_name: "relevancy_error".into(),
+                                        message: format!(
+                                            "relevancy: `admitted: {wire}` did not yield a \
+                                             row count at cycle {cycle}",
+                                        ),
+                                        retryable: false,
+                                    })
+                                })?;
+                            Some(count)
+                        }
+                    };
+                    let required = relevancy::required_rows(r, admitted);
+                    if actual_ordered.len() != required {
+                        let message = match admitted {
+                            None => format!(
+                                "relevancy: expected exactly r={r} results from \
                                  retrieval, got {} (k-recall@r contract). Either \
                                  size the query LIMIT to {r}, or remove the `r:` \
                                  declaration to fall back to first-k semantics.",
-                            actual_ordered.len(),
-                        ),
-                        retryable: false,
-                    }));
+                                actual_ordered.len(),
+                            ),
+                            Some(n) => format!(
+                                "relevancy: expected exactly {required} results from \
+                                 retrieval, got {} (k-recall@r contract: r={r}, and \
+                                 the predicate admits {n} rows, so min(r, admitted) = \
+                                 {required}).",
+                                actual_ordered.len(),
+                            ),
+                        };
+                        return Err(ExecutionError::Op(crate::adapter::AdapterError {
+                            error_name: "relevancy_error".into(),
+                            message,
+                            retryable: false,
+                        }));
+                    }
                 }
 
                 // k-recall@r semantics: the recall metric counts
@@ -763,14 +915,39 @@ impl OpDispenser for ValidatingDispenser {
                 // that's the "stuck at 0.1" symptom for r=10×k.
                 // When `r` is unset, fall back to k (the legacy
                 // "first-k" behaviour).
+                //
+                // `expected` is scored as given. A row with fewer
+                // than k neighbors arrives short when the workload
+                // binds the dataset layer's live neighbors
+                // (SRD-115 §4.5); its length is the live depth.
                 let r_window = config.r.unwrap_or(config.k);
                 let expected_sorted = relevancy::truncate_and_sort(&expected_raw, config.k);
                 let actual_sorted = relevancy::truncate_and_sort(&actual_ordered, r_window);
+                if expected_sorted.is_empty() {
+                    self.metrics
+                        .relevancy_empty_rows
+                        .fetch_add(1, Ordering::Relaxed);
+                    if let Some(cell) = &cell {
+                        cell.validation()
+                            .relevancy_empty_rows
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
 
                 for func in &config.functions {
-                    let score =
-                        func.compute(&expected_sorted, &actual_sorted, &actual_ordered, config.k);
+                    // No score: this function has nothing to measure
+                    // on this row (attainable recall where no
+                    // neighbor exists). The row is counted above.
+                    let Some(score) =
+                        func.compute(&expected_sorted, &actual_sorted, &actual_ordered, config.k)
+                    else {
+                        continue;
+                    };
                     self.metrics.record_relevancy(func.metric_name(), score);
+                    if let Some(cell) = &cell {
+                        cell.validation()
+                            .record_relevancy(func.metric_name(), score);
+                    }
                     // Generic observability point: a relevancy
                     // score has been computed. The trace fires
                     // for ANY relevancy config (recall, precision,
@@ -808,14 +985,63 @@ impl OpDispenser for ValidatingDispenser {
                 }
             }
 
+            // Phase 3: Admission. Every returned row must be one the
+            // cycle's predicate admits (SRD-115 §4.8). A violation is
+            // a failed validation like a failed assertion: counted,
+            // and an op error under `strict`.
+            if let Some(config) = &self.admission {
+                let returned = Self::actual_values(
+                    &result,
+                    ctx,
+                    &config.actual_field,
+                    self.admission_projection.as_ref(),
+                );
+                let wire = &config.admitted_wire;
+                let admitted = ctx.wires.get(wire).ok_or_else(|| {
+                    ExecutionError::Op(crate::adapter::AdapterError {
+                        error_name: "admission_error".into(),
+                        message: format!(
+                            "admission: no admitted rows for '{wire}' at cycle {cycle}"
+                        ),
+                        retryable: false,
+                    })
+                })?;
+                match crate::admission::first_not_admitted(&returned, &admitted) {
+                    Ok(None) => {}
+                    Ok(Some(key)) => failed_assertions.push(format!(
+                        "admission: cycle {cycle} returned row {key}, which its predicate \
+                         does not admit ({} rows returned)",
+                        returned.len(),
+                    )),
+                    Err(why) => {
+                        return Err(ExecutionError::Op(crate::adapter::AdapterError {
+                            error_name: "admission_error".into(),
+                            message: format!("admission: `admitted: {wire}` {why}"),
+                            retryable: false,
+                        }));
+                    }
+                }
+            }
+            let all_pass = failed_assertions.is_empty();
+
             if all_pass {
                 self.metrics
                     .validations_passed
                     .fetch_add(1, Ordering::Relaxed);
+                if let Some(cell) = &cell {
+                    cell.validation()
+                        .validations_passed
+                        .fetch_add(1, Ordering::Relaxed);
+                }
             } else {
                 self.metrics
                     .validations_failed
                     .fetch_add(1, Ordering::Relaxed);
+                if let Some(cell) = &cell {
+                    cell.validation()
+                        .validations_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 if self.strict {
                     return Err(ExecutionError::Op(crate::adapter::AdapterError {
                         error_name: "validation_failed".into(),
@@ -1086,7 +1312,7 @@ fn parse_assertions(template: &nmbrs_workload::model::ParsedOp) -> Vec<Assertion
 /// vocabulary is a hard error — silent acceptance of typos
 /// (e.g. `relevency:`) is exactly the failure mode SRD-15 §
 /// "Strict mode" rules out.
-const RELEVANCY_VOCAB: &[&str] = &["actual", "expected", "k", "r", "functions"];
+const RELEVANCY_VOCAB: &[&str] = &["actual", "expected", "k", "r", "admitted", "functions"];
 
 /// Parse `relevancy:` block from a ParsedOp's params.
 ///
@@ -1103,6 +1329,7 @@ const RELEVANCY_VOCAB: &[&str] = &["actual", "expected", "k", "r", "functions"];
 ///   expected: "{ground_truth}"
 ///   k: 10                       # or "{k}" — resolved beforehand
 ///   r: 64                       # optional
+///   admitted: admitted_count    # optional wire; requires r
 ///   functions: [recall, …]
 /// ```
 fn parse_relevancy(
@@ -1181,6 +1408,34 @@ fn parse_relevancy(
         ));
     }
 
+    // `admitted:` names the wire that says how many rows the
+    // cycle's predicate admits. It only ever relaxes the `r`
+    // contract, so without `r:` it would be read and do nothing.
+    let admitted_binding: Option<String> = match obj.get("admitted") {
+        None => None,
+        Some(v) => {
+            let name = v
+                .as_str()
+                .map(|s| s.trim().trim_matches(|c| c == '{' || c == '}').trim())
+                .filter(|s| is_bare_ident(s))
+                .ok_or_else(|| {
+                    format!(
+                        "op '{op}' relevancy.admitted: expected the name of a wire \
+                         holding the number of rows the predicate admits",
+                        op = template.name,
+                    )
+                })?;
+            if r.is_none() {
+                return Err(format!(
+                    "op '{op}' relevancy: `admitted: {name}` caps the retrieval window \
+                     `r:`, and this op declares no `r:`. Declare `r:` or remove `admitted:`.",
+                    op = template.name,
+                ));
+            }
+            Some(name.to_string())
+        }
+    };
+
     let functions: Vec<RelevancyFn> = match obj.get("functions") {
         None => vec![RelevancyFn::Recall],
         Some(serde_json::Value::Array(arr)) => {
@@ -1230,6 +1485,7 @@ fn parse_relevancy(
         expected_binding,
         k,
         r,
+        admitted_binding,
         functions,
     }))
 }

@@ -2148,6 +2148,45 @@ impl Activity {
                         arc_swap::ArcSwapOption<Vec<crate::wrappers::metrics::MetricSlot>>,
                     > = Arc::new(arc_swap::ArcSwapOption::empty());
 
+                    // SRD-40b §6/§7 — one `Component` per dispenser
+                    // carrying `op=<template.name>`, a child of the
+                    // activity's, so the duplicate-family check sees one
+                    // dimensional cell per dispenser. Made for an op that
+                    // declares metrics or places its own measurements
+                    // (`cell:`), and before the wrappers, because two of
+                    // them record into the op's cells: validation, inside,
+                    // and metrics, outside.
+                    let op_component = (!template.metrics.is_empty() || !template.cell.is_empty())
+                        .then(|| {
+                            let labels = nmbrs_metrics::labels::Labels::of("op", &template.name);
+                            let component = std::sync::Arc::new(std::sync::RwLock::new(
+                                nmbrs_metrics::component::Component::new(
+                                    labels,
+                                    std::collections::HashMap::new(),
+                                ),
+                            ));
+                            if let Some(parent) = activity.component.as_ref() {
+                                nmbrs_metrics::component::attach(parent, &component);
+                            }
+                            component
+                        });
+                    let op_cells = match &op_component {
+                        Some(component) => {
+                            match crate::op_cells::OpCells::for_op(template, component, &mut fx) {
+                                Ok(cells) => cells,
+                                Err(e) => {
+                                    crate::diag!(
+                                        crate::observer::LogLevel::Error,
+                                        "error: op '{}': {e}",
+                                        template.name
+                                    );
+                                    return true;
+                                }
+                            }
+                        }
+                        None => None,
+                    };
+
                     // Apply each remaining wrapper in plan order.
                     // Skip `traverse`; it's already constructed.
                     for reg in plan.iter_innermost_first() {
@@ -2206,12 +2245,13 @@ impl Activity {
                                 }
                             }
                             crate::validation::WRAPPER_NAME => {
-                                match crate::validation::ValidatingDispenser::wrap(
+                                match crate::validation::ValidatingDispenser::wrap_in_cells(
                                     current.clone(),
                                     template,
                                     &activity.labels,
                                     Some(&program),
                                     &mut fx,
+                                    op_cells.clone(),
                                 ) {
                                     Ok((d, vm)) => {
                                         if let Some(vm) = vm {
@@ -2490,25 +2530,13 @@ impl Activity {
                                 false
                             }
                             crate::wrappers::metrics::NAME => {
-                                // SRD-40b §6/§7 — one `Component`
-                                // per dispenser carrying
-                                // `op=<template.name>` so the
-                                // duplicate-family check sees one
-                                // dimensional cell per dispenser
-                                // and child ops collide cleanly on
-                                // their `op=` label.
-                                let labels =
-                                    nmbrs_metrics::labels::Labels::of("op", &template.name);
-                                let dispenser_component =
-                                    std::sync::Arc::new(std::sync::RwLock::new(
-                                        nmbrs_metrics::component::Component::new(
-                                            labels,
-                                            std::collections::HashMap::new(),
-                                        ),
-                                    ));
-                                if let Some(parent) = activity.component.as_ref() {
-                                    nmbrs_metrics::component::attach(parent, &dispenser_component);
-                                }
+                                // The op's component, made above: the
+                                // wrapper's trigger is the condition
+                                // it was made under.
+                                let dispenser_component = op_component.clone().expect(
+                                    "the metrics wrapper triggers only for an op that \
+                                     declares metrics or a cell, which has a component",
+                                );
                                 let wrap_result = {
                                     let mut guard = dispenser_component
                                         .write()
@@ -2518,6 +2546,7 @@ impl Activity {
                                         &template.metrics,
                                         &mut guard,
                                         &dispenser_component,
+                                        op_cells.clone(),
                                         &mut fx,
                                     )
                                 };
@@ -3767,6 +3796,7 @@ impl Activity {
         if !validation_metrics.is_empty() {
             let mut total_passed = 0u64;
             let mut total_failed = 0u64;
+            let mut total_empty_rows = 0u64;
             let now = Instant::now();
             let mut final_snapshot = MetricSet::at(now, Duration::ZERO);
             let activity_labels = activity.labels.clone();
@@ -3774,6 +3804,7 @@ impl Activity {
             for vm in validation_metrics.iter() {
                 total_passed += vm.passed();
                 total_failed += vm.failed();
+                total_empty_rows += vm.empty_rows();
 
                 for (name, stats) in &vm.relevancy_stats {
                     let snap = stats.snapshot();
@@ -3902,6 +3933,19 @@ impl Activity {
                 );
             }
 
+            // Scored cycles whose ground-truth row held no neighbor
+            // (SRD-115 §4.5). Reported only when there were some: an
+            // unfiltered run has none, and a zero-valued series on
+            // every phase would be noise.
+            if total_empty_rows > 0 {
+                final_snapshot.insert_counter(
+                    "relevancy_empty_rows",
+                    activity_labels.clone(),
+                    total_empty_rows,
+                    now,
+                );
+            }
+
             // Validation summary line: only emit when there are
             // failures. On clean runs the relevancy summary's
             // `n=N` already conveys "N validations passed", and
@@ -3917,6 +3961,16 @@ impl Activity {
                     total_passed,
                     total_failed
                 );
+            }
+
+            // The same statistics per cell, for each op that places its
+            // measurements by dimension (`cell:` on the op, SRD-115
+            // §4.4). The totals above are unchanged; these series sit a
+            // tier below them and carry `op` and the coordinate.
+            for vm in validation_metrics.iter() {
+                if let Some(cells) = &vm.cells {
+                    publish_op_cells(cells, &mut final_snapshot, now);
+                }
             }
 
             if !final_snapshot.is_empty() {
@@ -3938,6 +3992,95 @@ impl Activity {
         // (session_signals.rs) — this delegates to it rather than
         // re-deriving the rule (was a hand-rolled copy; SRD-92 dedup).
         activity.stop_view().abnormal()
+    }
+}
+
+/// Publish an op's per-cell relevancy statistics at phase end: the
+/// `<function>_<stat>` gauges the phase totals publish, one set per
+/// cell, labelled with the cell's labels (`op` and the coordinate
+/// included), and one log line per cell.
+///
+/// A cell's failed validations and empty ground-truth rows are
+/// published as counters when there were any, as the totals are.
+fn publish_op_cells(cells: &crate::op_cells::OpCells, snapshot: &mut MetricSet, now: Instant) {
+    let all = cells.cells();
+    if all.is_empty() {
+        return;
+    }
+    let depth_indent = crate::scene_tree::running_phase_indent();
+    let dims: Vec<&str> = cells.dimensions().collect();
+    crate::observer::log_tagged(
+        crate::observer::LogLevel::Info,
+        crate::observer::EventTag::at(
+            crate::lifecycle::EventType::PhaseEnd,
+            crate::observer::EventCategory::Evaluation,
+        ),
+        &format!(
+            "{depth_indent}{op} by {dims}: {n} cells",
+            op = cells.op(),
+            dims = dims.join(", "),
+            n = all.len(),
+        ),
+    );
+    for cell in &all {
+        let validation = cell.validation();
+        let mut names: Vec<&String> = validation.relevancy_stats.keys().collect();
+        names.sort();
+        let mut parts: Vec<String> = Vec::new();
+        for name in names {
+            let stats = &validation.relevancy_stats[name];
+            let snap = stats.snapshot();
+            if snap.is_empty() {
+                continue;
+            }
+            let n = snap.len();
+            parts.push(format!("{name}={:.2}% (n={n})", snap.mean() * 100.0));
+            let stats_labels = stats.labels();
+            let mut gauge_labels = cell.labels().with("n", n.to_string());
+            for key in ["k", "r"] {
+                if let Some(value) = stats_labels.get(key) {
+                    gauge_labels = gauge_labels.with(key, value);
+                }
+            }
+            for (stat, value) in [
+                ("mean", snap.mean()),
+                ("p50", snap.p50()),
+                ("p99", snap.p99()),
+                ("min", snap.min()),
+                ("max", snap.max()),
+            ] {
+                snapshot.insert_gauge(format!("{name}_{stat}"), gauge_labels.clone(), value, now);
+            }
+        }
+        let failed = validation.failed();
+        if failed > 0 {
+            parts.push(format!("validations_failed={failed}"));
+            snapshot.insert_counter("validations_failed", cell.labels().clone(), failed, now);
+        }
+        let empty = validation.empty_rows();
+        if empty > 0 {
+            parts.push(format!("empty_rows={empty}"));
+            snapshot.insert_counter("relevancy_empty_rows", cell.labels().clone(), empty, now);
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        let coordinate: Vec<String> = dims
+            .iter()
+            .map(|dim| format!("{dim}={}", cell.coordinate().get(dim).unwrap_or("")))
+            .collect();
+        crate::observer::log_tagged(
+            crate::observer::LogLevel::Info,
+            crate::observer::EventTag::at(
+                crate::lifecycle::EventType::PhaseEnd,
+                crate::observer::EventCategory::Evaluation,
+            ),
+            &format!(
+                "{depth_indent}  {}: {}",
+                coordinate.join(" "),
+                parts.join(" ")
+            ),
+        );
     }
 }
 

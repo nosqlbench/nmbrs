@@ -351,7 +351,7 @@ phases:
       const prebuffered := dataset_prebuffer("{dataset}:{profile}")
       const corpus_rows := vector_count(prebuffered)
       row := cycle % corpus_rows
-      id := format_u64(cycle, 12)
+      id := format_u64(cycle, 10)
       train_vector := vector_at(prebuffered, row)
     ops:
       ins:
@@ -399,7 +399,7 @@ phases:
     bindings: |
       const prebuffered := dataset_prebuffer("{dataset}:{profile}")
       cursor row = range(0, vector_count(prebuffered))
-      id := format_u64(row, 12)
+      id := format_u64(row, 10)
       train_vector := vector_at(prebuffered, row)
       volatile now_ms := current_epoch_millis()
     metrics:
@@ -545,7 +545,8 @@ phases:
   # table, scored against the label's ground truth (label-local
   # ids). A shared-query label profile holds every query, so its
   # row for the query is the query's default ordinal instead of its
-  # rank — the same rule `vectordata/audit` checks.
+  # rank — the rule the dataset toolkit's partition audit holds a
+  # shared-query profile to.
   oracle_probe:
     concurrency: 1
     status_metrics: [recall*, ndcg*, latency*, cycles*]
@@ -629,7 +630,7 @@ phases:
     bindings: |
       const prebuffered := dataset_prebuffer("{dataset}:{profile}")
       cursor row = range(0, vector_count(prebuffered))
-      id := format_u64(row, 12)
+      id := format_u64(row, 10)
       train_vector := vector_at(prebuffered, row)
     ops:
       insert:
@@ -781,7 +782,7 @@ phases:
       const prebuffered := dataset_prebuffer("{dataset}:{profile}")
       const corpus_rows := vector_count(prebuffered)
       row := cycle % corpus_rows
-      id := format_u64(row, 12)
+      id := format_u64(row, 10)
       train_vector := vector_at(prebuffered, row)
     ops:
       upsert:
@@ -802,7 +803,7 @@ phases:
     status_metrics: [cycles*, latency*, errors*]
     bindings: |
       row := cycle % churn_window
-      id := format_u64(row, 12)
+      id := format_u64(row, 10)
     ops:
       delete:
         prepared: |

@@ -85,15 +85,22 @@ pub fn bind_implementation(
             if !unbound.remove(&slot_key) {
                 return Err(format!("implementation binds slot '{slot_key}' twice"));
             }
+            // The slot's own bindings as the blueprint wrote them,
+            // read before the implementation's are merged in: a
+            // need is a wire the BLUEPRINT guarantees, so one the
+            // implementation binds for itself does not meet it.
+            let slot_provided = bindings_wire_names(&slot.bindings);
             bind_slot(slot, impl_op, &slot_key)?;
 
             // `needs` availability: every guaranteed wire must be
             // provided by the blueprint scaffold — params, workload
-            // bindings, or this phase's bindings. (The full type
-            // proof is pre-map synthesis; this is the early named
-            // error.)
+            // bindings, this phase's bindings, or the slot's own
+            // (a wire made in the op's scope, as a fragment is:
+            // SRD-115 §5.1). (The full type proof is pre-map
+            // synthesis; this is the early named error.)
             let mut provided = provided_global.clone();
             provided.extend(bindings_wire_names(&blueprint_phase.bindings));
+            provided.extend(slot_provided);
             if let Some(iface) = slot.abstract_interface.as_ref() {
                 for need in iface.needs.keys() {
                     if !provided.contains(need) {
@@ -157,6 +164,7 @@ fn bind_slot(slot: &mut ParsedOp, impl_op: ParsedOp, slot_key: &str) -> Result<(
     if impl_op.condition.is_some()
         || impl_op.delay.is_some()
         || !impl_op.metrics.is_empty()
+        || !impl_op.cell.is_empty()
         || impl_op.traverse.is_some()
         || impl_op.wrappers.is_some()
         || impl_op.while_cond.is_some()
@@ -165,7 +173,7 @@ fn bind_slot(slot: &mut ParsedOp, impl_op: ParsedOp, slot_key: &str) -> Result<(
     {
         return Err(format!(
             "implementation op '{slot_key}' sets op semantics \
-             (if/delay/metrics/traverse/wrappers/while/rate/\
+             (if/delay/metrics/cell/traverse/wrappers/while/rate/\
              daemon) — those belong to the blueprint slot"
         ));
     }
@@ -649,6 +657,89 @@ phases:
         )
         .unwrap_err();
         assert!(err.contains("need 'not_provided'"), "err: {err}");
+    }
+
+    /// A need is met by a wire the blueprint slot binds for itself
+    /// (a value made in the op's own scope), and not by one the
+    /// implementation binds: the blueprint is what guarantees a need.
+    #[test]
+    fn a_need_is_met_by_the_blueprint_slots_own_binding_only() {
+        let blueprint = r#"
+phases:
+  probe:
+    cycles: 1
+    ops:
+      search:
+        bindings: |
+          made_here := cycle
+        abstract:
+          needs:
+            made_here: u64
+"#;
+        let implementation = r#"
+implements: blueprint
+phases:
+  probe:
+    ops:
+      search:
+        stmt: "X {made_here}"
+"#;
+        let mut bound = parse(blueprint);
+        bind_implementation(&mut bound, parse(implementation)).unwrap();
+        assert!(bound.phases["probe"].ops[0].interface_bound);
+
+        let mut unprovided =
+            parse(&blueprint.replace("        bindings: |\n          made_here := cycle\n", ""));
+        let err = bind_implementation(
+            &mut unprovided,
+            parse(&implementation.replace(
+                "        stmt:",
+                "        bindings: |\n          made_here := cycle\n        stmt:",
+            )),
+        )
+        .unwrap_err();
+        assert!(err.contains("need 'made_here'"), "err: {err}");
+    }
+
+    /// Where an op's measurements are placed is the blueprint's to say:
+    /// a slot keeps its `cell:`, and an implementation may not set one.
+    #[test]
+    fn a_cell_placement_belongs_to_the_blueprint_slot() {
+        let blueprint = r#"
+phases:
+  probe:
+    cycles: 1
+    dimensions:
+      tier: str
+    ops:
+      search:
+        bindings: |
+          tier_name := "a"
+        cell: { tier: tier_name }
+        abstract: {}
+"#;
+        let implementation = r#"
+implements: blueprint
+phases:
+  probe:
+    ops:
+      search:
+        stmt: "X"
+"#;
+        let mut bound = parse(blueprint);
+        bind_implementation(&mut bound, parse(implementation)).unwrap();
+        assert_eq!(bound.phases["probe"].ops[0].cell["tier"], "tier_name");
+
+        // An implementation's phase declares no dimensions, so a
+        // `cell:` written there is already refused when it is parsed.
+        // The binder refuses one however it arrived.
+        let mut plain = parse(&blueprint.replace("        cell: { tier: tier_name }\n", ""));
+        let mut placing = parse(implementation);
+        placing.phases.get_mut("probe").expect("the phase").ops[0]
+            .cell
+            .insert("tier".into(), "tier_name".into());
+        let err = bind_implementation(&mut plain, placing).unwrap_err();
+        assert!(err.contains("sets op semantics"), "err: {err}");
     }
 
     #[test]

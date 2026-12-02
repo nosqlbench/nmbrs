@@ -17,6 +17,7 @@ Pure compute functions for vector/ANN search quality:
 | Function | Formula | Description |
 |----------|---------|-------------|
 | `recall@k` | \|relevant ∩ actual\| / k | Fraction of ground truth found |
+| `recall_attainable@k` | \|relevant ∩ actual\| / min(k, live depth) | Fraction of the neighbors that exist which were found (SRD-115) |
 | `precision@k` | \|relevant ∩ actual\| / \|actual\| | Fraction of results that are relevant |
 | `f1@k` | 2·(R·P)/(R+P) | Harmonic mean of recall and precision |
 | `reciprocal_rank` | 1/(first relevant position + 1) | How quickly a relevant result appears |
@@ -24,6 +25,27 @@ Pure compute functions for vector/ANN search quality:
 
 All operate on sorted `i64` slices. Set intersection uses
 two-pointer O(n+m) scan with no allocation.
+
+**Live depth.** A ground-truth row may hold fewer neighbors than its
+width: a filtered ground truth has nothing to put in the slots past
+the rows its predicate admits. Scoring uses the row's live neighbors,
+and their number within the first `k` is the row's *live depth*. Which
+entries are neighbors is the dataset layer's to say (SRD-115 D-7), so
+a workload binds `expected:` to the row's live neighbors as the
+dataset layer delivers them (`neighbor_live_indices_at`, and the same
+under a `prefiltered_` or `postfiltered_` prefix), and relevancy
+scores what it is given: it interprets no padding value. An empty row
+of indices is a query with no neighbors. `recall` still divides by
+`k`, so a short row reads low on it by construction, and
+`recall_attainable` divides by the live depth. A row with live depth zero records no `recall_attainable` score
+and counts in `relevancy_empty_rows`.
+
+An op that declares `cell:` has every score, outcome and empty row
+recorded in the cycle's cell as well as in the totals, and published
+at phase end under the same names with the cell's labels (`op` and the
+coordinate): `recall_mean{op=…,band=…}`. See
+`docs/metric-dimensions-from-data.md`, "Placing an op's own
+measurements".
 
 ---
 
@@ -45,6 +67,47 @@ ops:
 
 `relevancy:` is routed to `ParsedOp.params` by the parser (it's
 in the `activity_params` list). The adapter never sees it.
+
+### The retrieval window under a predicate
+
+An op that declares `r:` must return exactly `r` rows; any other count
+is a `relevancy_error`. Under a predicate a target cannot return more
+rows than qualify, so the block may also name the wire that says how
+many do:
+
+```yaml
+    relevancy:
+      actual: keys
+      expected: ground_truth
+      k: 10
+      r: 100
+      admitted: admitted_count     # rows the cycle's predicate admits
+      functions: [recall, recall_attainable]
+```
+
+With `admitted:` the op must return exactly `min(r, admitted)` rows.
+`admitted:` without `r:` is a load error, since it would cap nothing.
+
+### The admission check
+
+Recall says how well a target ranked. Whether a returned row should
+have been returned at all is a separate question, asked by
+`admission:` (SRD-115 §4.8):
+
+```yaml
+    evaluations:
+      admission:
+        actual: keys               # as relevancy's `actual:`
+        admitted: admitted         # wire: the rows the predicate admits
+```
+
+Every returned key must be among the admitted rows. A key that is not
+fails the validation: it counts in `validations_failed`, and under
+`strict` it fails the op, naming the cycle and the first such key. The
+wire is the dataset layer's admitted-row set (`admitted_rows_at`, port
+type `admitted_rows`), whose membership test is the dataset layer's
+own. The wire's type is checked when the op is built, and a list of
+ordinals there is refused, naming `admitted_rows_at`.
 
 ---
 

@@ -1,0 +1,497 @@
+#!/usr/bin/env nmbrs
+# vector_predicated_blueprint.yaml — the predicated vector search
+# BLUEPRINT (SRD-115, SRD-108 Part B): the protocol-agnostic contract
+# for vector search under a predicate over record metadata.
+#
+# The dataset is a record dataset: every base vector has a metadata
+# record of typed fields, every query has a predicate over those
+# fields, and the dataset publishes each query's filtered ground truth
+# and the rows its predicate admits. This document owns everything
+# measurement-shaped: the dataset access, the load, the probes, their
+# relevancy and admission evaluations, and the coverage check. It
+# knows nothing about any wire protocol: every op that reaches a
+# target is an `abstract:` slot an implementation module binds.
+#
+#   nmbrs run workload=cql/vector_predicated/vector_predicated_cql_impl dataset=<name>
+#   nmbrs run workload=vector_predicated_blueprint \
+#            impl=cql/vector_predicated/vector_predicated_cql_impl dataset=<name>
+#
+# It is separate from `vector_suite_blueprint`: only an implementation
+# whose adapter can prepare a statement per predicate form implements
+# this one. It uses the suite's parameter names (`dataset`,
+# `dataset_tag`, `suite_k`, `suite_limit`) so one `dataset=` reads the
+# same in both.
+#
+# Fragments. Two of the wires an implementation is given are not
+# values to bind but structure to write a statement from:
+#
+#   record     the metadata record of a base vector. One form, its
+#              layout: an implementation writes it as its column
+#              values.
+#   predicate  the predicate of a query. A closed set of forms, known
+#              before the first cycle: an implementation prepares one
+#              statement per form and each cycle selects by form.
+#
+# Both are made from a forms constant (`layout`, `forms`) declared
+# once here. `predicate` is made in the probe op's own `bindings:`,
+# because an op with evaluations has a scope of its own and the forms
+# must be a constant there. `record` is made in the load phase's
+# bindings, because a batched op reads each row by moving its own
+# cursor and must not have a scope of its own.
+#
+# Scenarios:
+#   default       coverage, then teardown, schema, one metadata index
+#                 per field the predicates constrain, the load, the
+#                 build wait, and the filtered probe scored against the
+#                 PREFILTERED ground truth (the nearest neighbors among
+#                 the rows the predicate admits), which is what a
+#                 filtering index is asked for.
+#   stratified    the filtered probe again, on the loaded target, with
+#                 recall and service time also reported per predicate
+#                 form, family and selectivity band (`dimensions:` on the
+#                 phase, `cell:` on the op). For a dataset that
+#                 publishes those strata.
+#   postfiltered  the filtered probe again, on the loaded target,
+#                 scored against the POSTFILTERED ground truth (the
+#                 unfiltered nearest neighbors that the predicate
+#                 admits). A binding names its node, so the ground
+#                 truth is chosen by scenario and not by parameter.
+#   unfiltered    the same queries with no predicate, scored against
+#                 the unfiltered ground truth: the baseline the
+#                 filtered numbers are read against.
+#   inventory     the coverage of both filtered ground truths and the
+#                 predicate survey. Touches no target.
+#
+# Reading recall under a predicate. A predicate may admit fewer than
+# `suite_k` rows, and then its ground-truth row holds fewer than
+# `suite_k` neighbors:
+#
+#   recall             |relevant ∩ returned| / suite_k. Reads low by
+#                      construction on such a row.
+#   recall_attainable  |relevant ∩ returned| / min(suite_k, live
+#                      neighbors): the share of what could be found.
+#                      A query with no neighbor at all records no
+#                      score and is counted in `relevancy_empty_rows`.
+#
+# `coverage` reports, before anything is loaded, how many queries have
+# all `suite_k` neighbors, how many have none, and the recall ceiling:
+# the `recall` a perfect search would score. Those are the dataset's
+# own figures. The phase fails, naming
+# `ceiling_reaches_min_attainable`, when the ceiling is below
+# `min_attainable`, so a run whose `recall` could not be read against
+# 1.0 stops before its load. Pass `min_attainable=0` to run anyway and
+# read `recall_attainable`. The assertion is evaluated when the phase
+# runs, so a dry run does not make it.
+#
+# `admission` is a correctness check beside the recall: every key a
+# probe returns must be a row its predicate admits. A target that
+# ranks badly loses recall; a target that returns a row its filter
+# excludes fails admission.
+#
+# Table namespace: `vpred_{dataset_tag}_{profile_tag}`. The two tags
+# default to the dataset and profile names and are pinned when a name
+# is not identifier-safe (`dataset_tag=…`, `profile_tag=…`).
+#
+# Data contract: a vectordata record dataset whose profile carries
+# base and query vectors, `metadata_content`, `metadata_predicates`,
+# `metadata_results`, the unfiltered ground truth and the filtered
+# ground truths, with a base window that starts at zero. Prepare and
+# verify it with veks; nothing here re-checks what its publication
+# guarantees.
+
+description: |
+  Predicated vector search blueprint (protocol-agnostic): load a
+  record dataset's vectors with their metadata, index the fields its
+  predicates constrain, and probe every query under its own predicate,
+  scored for recall against the filtered ground truth and checked for
+  admission. Bind an implementation module (`implements:` / `impl=`)
+  to run it.
+
+status_metrics: [recall*, latency*]
+
+params:
+  # ── Dataset + profile selection.
+  dataset: example
+  # Identifier-safe forms of the dataset and profile names for the
+  # table name. Pin one when its name carries characters the
+  # protocol's identifiers cannot (hyphens, dots).
+  dataset_tag: "{dataset}"
+  profile: default
+  profile_tag: "{profile}"
+  # The vector distance function the index is declared with. `auto`
+  # reads it from the dataset's attributes; pin it (`euclidean`,
+  # `cosine`, `dot_product`) for a dataset that declares none.
+  distance_function: auto
+
+  # ── Probe shape. `suite_k` is the evaluation depth and may not be
+  # deeper than the dataset's ground truth; `suite_limit` is the
+  # retrieved window (k-recall@r: intersect over r, divide by k).
+  suite_k: "10"
+  suite_limit: "{suite_k}"
+
+  # ── Coverage floor: the lowest recall ceiling the default scenario
+  # will load for. `0` runs regardless.
+  min_attainable: "0.95"
+
+  # ── Load + probe concurrency.
+  concurrency: "100"
+  query_concurrency: "1"
+
+  # ── Governance, as in the vector suite: TOTAL attempts per op on a
+  # retryable error, and the bounds whose expiry disqualifies a tier.
+  tries: 21
+  load_timeout: "2.5h"
+  build_timeout: "15m"
+
+scenarios:
+
+  default:
+    - connect
+    - for: "table in vpred_{dataset_tag}_{profile_tag}"
+      phases:
+        - coverage
+        - teardown
+        - schema
+        # One index per field the dataset's predicates constrain,
+        # read from the dataset: a target serves a restricted ANN
+        # search only over indexed columns.
+        - for: "field in predicate_field_names('{dataset}:{profile}')"
+          phases:
+            - create_metadata_index
+        - load
+        - await_index
+        - filtered_probe
+
+  # The filtered probe again on the loaded table, with its recall and
+  # service time also reported per predicate family and selectivity
+  # band. For a dataset that publishes those strata; one that
+  # publishes none is refused when the phase is built.
+  stratified:
+    - connect
+    - for: "table in vpred_{dataset_tag}_{profile_tag}"
+      phases:
+        - coverage
+        - stratified_probe
+
+  postfiltered:
+    - connect
+    - for: "table in vpred_{dataset_tag}_{profile_tag}"
+      phases:
+        - postfiltered_coverage
+        - postfiltered_probe
+
+  unfiltered:
+    - connect
+    - for: "table in vpred_{dataset_tag}_{profile_tag}"
+      phases:
+        - unfiltered_probe
+
+  inventory:
+    - coverage
+    - postfiltered_coverage
+    - forms
+
+# The dataset, opened once. `layout` and `forms` are the forms
+# constants every fragment is made from; a scope below receives each
+# by value when its kernel is bound.
+bindings: |
+  const prebuffered := dataset_prebuffer("{dataset}:{profile}")
+  const layout := record_forms("{dataset}:{profile}")
+  const forms := predicate_forms("{dataset}:{profile}")
+
+phases:
+
+  connect:
+    concurrency: 1
+    status_metrics: [latency*]
+    ops:
+      establish:
+        abstract: {}
+
+  # The prefiltered ground truth's coverage at `suite_k`, as the
+  # dataset layer counts it. The assertion binding stops the run by
+  # name when the ceiling is below `min_attainable`.
+  coverage:
+    adapter: stdout
+    cycles: 1
+    concurrency: 1
+    bindings: |
+      const queries := query_count(prebuffered)
+      const full := prefiltered_neighbor_full_rows(prebuffered, suite_k)
+      const empty := prefiltered_neighbor_empty_rows(prebuffered, suite_k)
+      const ceiling := prefiltered_neighbor_recall_ceiling(prebuffered, suite_k)
+      ceiling_reaches_min_attainable := is_positive(f64_ge(ceiling, min_attainable))
+    ops:
+      report:
+        stmt: "{dataset}:{profile} prefiltered ground truth at k={suite_k}: {queries} queries, {full} with k neighbors, {empty} with none, recall ceiling {ceiling} (min_attainable {min_attainable})"
+      ceiling:
+        stdout: silent
+        stmt: "{ceiling_reaches_min_attainable}"
+
+  postfiltered_coverage:
+    adapter: stdout
+    cycles: 1
+    concurrency: 1
+    bindings: |
+      const queries := query_count(prebuffered)
+      const full := postfiltered_neighbor_full_rows(prebuffered, suite_k)
+      const empty := postfiltered_neighbor_empty_rows(prebuffered, suite_k)
+      const ceiling := postfiltered_neighbor_recall_ceiling(prebuffered, suite_k)
+    ops:
+      report:
+        stmt: "{dataset}:{profile} postfiltered ground truth at k={suite_k}: {queries} queries, {full} with k neighbors, {empty} with none, recall ceiling {ceiling}"
+
+  # What the predicates constrain and how the dataset stratifies
+  # them. A dataset that publishes no strata reports none.
+  forms:
+    adapter: stdout
+    cycles: 1
+    concurrency: 1
+    bindings: |
+      const fields := predicate_field_names("{dataset}:{profile}")
+      const families := predicate_families("{dataset}:{profile}")
+      const bands := predicate_bands("{dataset}:{profile}")
+    ops:
+      report:
+        stmt: "{dataset}:{profile} predicates constrain: {fields}; families: {families}; bands: {bands}"
+
+  # Dropping the table drops its indexes. DDL against a loaded table
+  # can take tens of seconds; adapters that honor a per-statement
+  # timeout read `request_timeout_ms` from scope.
+  teardown:
+    concurrency: 1
+    status_metrics: [latency*]
+    bindings: |
+      const request_timeout_ms := 300000
+    ops:
+      drop_table:
+        abstract: {}
+
+  # `dim` and the distance function come from the dataset; the
+  # column definitions come from `layout`, which the implementation
+  # writes in its own dialect.
+  schema:
+    concurrency: 1
+    status_metrics: [latency*]
+    bindings: |
+      dim := vector_dim("{dataset}:{profile}")
+      dataset_metric := dataset_distance_function("{dataset}:{profile}")
+      similarity_function := select_str(str_eq("{distance_function}", "auto"), dataset_metric, "{distance_function}")
+    ops:
+      create_keyspace:
+        abstract: {}
+      create_table:
+        abstract:
+          needs:
+            dim: u64
+            layout: forms
+      create_vector_index:
+        abstract:
+          needs:
+            similarity_function: str
+
+  # One pass per constrained field; `field` is the scenario's
+  # iteration variable.
+  create_metadata_index:
+    concurrency: 1
+    status_metrics: [latency*]
+    ops:
+      create_index:
+        abstract: {}
+
+  # The load: one row per base vector, keyed by its ordinal in decimal
+  # (which a probe's returned keys are read back as), with its
+  # vector and its metadata record. Gap-free data is a recall
+  # precondition, so transient write failures retry, and a failure
+  # that still reaches the result level fails the load.
+  load:
+    concurrency: "{concurrency}"
+    timeout: "{load_timeout}"
+    errors: "count,retry"
+    status_metrics: [rows_inserted*, cycles*, latency*, errors*]
+    throttle: true
+    stop_when:
+      - when: "to_f64(result_failure) > 0"
+        effect: fail
+    bindings: |
+      cursor row = range(0, vector_count(prebuffered))
+      id := format_u64(row, 10)
+      train_vector := vector_at(prebuffered, row)
+      record := record_at(layout, row)
+    ops:
+      insert:
+        abstract:
+          needs:
+            id: str
+            train_vector: vec_f32
+            record: fragment
+            layout: forms
+
+  # Build/readiness wait: the implementation delivers the pending
+  # work as a typed yield, and the poll's metric is the readiness
+  # delay.
+  await_index:
+    concurrency: 1
+    timeout: "{build_timeout}"
+    status_metrics: [build_time*, latency*]
+    poll:
+      until: "active_build_tasks == 0"
+      interval_ms: 2000
+      timeout_ms: 86400000
+      metric_name: build_time_s
+      on_timeout: error
+    ops:
+      pending_build_work:
+        abstract:
+          yields:
+            active_build_tasks: u64
+
+  # Every query once, in dataset order, each under its own predicate:
+  # the interleaving an application with mixed filters produces, in
+  # one measurement window. `admitted_count` lets a predicate that
+  # admits fewer than `suite_limit` rows return fewer.
+  filtered_probe:
+    concurrency: "{query_concurrency}"
+    status_metrics: [recall*, latency*, cycles*]
+    bindings: |
+      cursor q = range(0, query_count(prebuffered))
+      query_vector := query_vector_at(prebuffered, q)
+      ground_truth := prefiltered_neighbor_live_indices_at(prebuffered, q)
+      admitted := admitted_rows_at(prebuffered, q)
+      admitted_count := admitted_rows_len(admitted)
+    ops:
+      select_ann_filtered:
+        bindings: |
+          predicate := predicate_at(forms, q)
+        abstract:
+          needs:
+            query_vector: vec_f32
+            predicate: fragment
+          results:
+            keys: vec_i64
+        evaluations:
+          relevancy:
+            actual: keys
+            expected: ground_truth
+            k: suite_k
+            r: suite_limit
+            admitted: admitted_count
+            functions:
+              - recall
+              - recall_attainable
+          admission:
+            actual: keys
+            admitted: admitted
+
+  # The filtered probe with each cycle's measurements placed by the
+  # predicate's form and by the family and band the dataset records
+  # for it. The
+  # phase totals are reported as for `filtered_probe`; the per-cell
+  # series carry `op`, `form`, `family` and `band` beside them.
+  stratified_probe:
+    concurrency: "{query_concurrency}"
+    status_metrics: [recall*, latency*, cycles*]
+    dimensions:
+      form: str
+      family: str
+      band: str
+    # `form_keys` is declared so a predicate set holding a form with no
+    # key is refused when the phase is built, not at the first query.
+    bindings: |
+      const form_keys := predicate_form_keys("{dataset}:{profile}")
+      cursor q = range(0, query_count(prebuffered))
+      query_vector := query_vector_at(prebuffered, q)
+      ground_truth := prefiltered_neighbor_live_indices_at(prebuffered, q)
+      admitted := admitted_rows_at(prebuffered, q)
+      admitted_count := admitted_rows_len(admitted)
+    ops:
+      select_ann_filtered:
+        # A cell expression reads the op's own scope, so the strata
+        # are bound here beside the fragment.
+        bindings: |
+          predicate := predicate_at(forms, q)
+          form := predicate_form_at(forms, q)
+          family := predicate_family_at(prebuffered, q)
+          band := predicate_band_at(prebuffered, q)
+        abstract:
+          needs:
+            query_vector: vec_f32
+            predicate: fragment
+          results:
+            keys: vec_i64
+        cell:
+          form: form
+          family: family
+          band: band
+        evaluations:
+          relevancy:
+            actual: keys
+            expected: ground_truth
+            k: suite_k
+            r: suite_limit
+            admitted: admitted_count
+            functions:
+              - recall
+              - recall_attainable
+          admission:
+            actual: keys
+            admitted: admitted
+
+  postfiltered_probe:
+    concurrency: "{query_concurrency}"
+    status_metrics: [recall*, latency*, cycles*]
+    bindings: |
+      cursor q = range(0, query_count(prebuffered))
+      query_vector := query_vector_at(prebuffered, q)
+      ground_truth := postfiltered_neighbor_live_indices_at(prebuffered, q)
+      admitted := admitted_rows_at(prebuffered, q)
+      admitted_count := admitted_rows_len(admitted)
+    ops:
+      select_ann_filtered:
+        bindings: |
+          predicate := predicate_at(forms, q)
+        abstract:
+          needs:
+            query_vector: vec_f32
+            predicate: fragment
+          results:
+            keys: vec_i64
+        evaluations:
+          relevancy:
+            actual: keys
+            expected: ground_truth
+            k: suite_k
+            r: suite_limit
+            admitted: admitted_count
+            functions:
+              - recall
+              - recall_attainable
+          admission:
+            actual: keys
+            admitted: admitted
+
+  unfiltered_probe:
+    concurrency: "{query_concurrency}"
+    status_metrics: [recall*, latency*, cycles*]
+    bindings: |
+      cursor q = range(0, query_count(prebuffered))
+      query_vector := query_vector_at(prebuffered, q)
+      ground_truth := neighbor_live_indices_at(prebuffered, q)
+    ops:
+      select_ann:
+        abstract:
+          needs:
+            query_vector: vec_f32
+          results:
+            keys: vec_i64
+        evaluations:
+          relevancy:
+            actual: keys
+            expected: ground_truth
+            k: suite_k
+            r: suite_limit
+            functions:
+              - recall
+              - recall_attainable
+
+#@ requires dataset (a vectordata record dataset; covered by crates/nmbrs/tests/vector_predicated_workload.rs)

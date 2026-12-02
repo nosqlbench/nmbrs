@@ -209,6 +209,7 @@ pub static METRIC: MetricNode = MetricNode;
 pub static ABSTRACT: AbstractNode = AbstractNode;
 pub static EVALUATIONS: EvaluationsNode = EvaluationsNode;
 pub static RELEVANCY: RelevancyNode = RelevancyNode;
+pub static ADMISSION: AdmissionNode = AdmissionNode;
 pub static BINDING_CLASSES: BindingClassesNode = BindingClassesNode;
 pub static MEMO: MemoNode = MemoNode;
 pub static OP_POLL: OpPollNode = OpPollNode;
@@ -234,6 +235,7 @@ pub static ALL_NODES: &[&dyn EnumerableNode] = &[
     &ABSTRACT,
     &EVALUATIONS,
     &RELEVANCY,
+    &ADMISSION,
     &BINDING_CLASSES,
     &MEMO,
     &OP_POLL,
@@ -436,6 +438,11 @@ pub static OP_MODEL_ELEMENTS: &[ElementSpec] = &[
             Form::ListOfForm(&Form::GkExpr),
         ],
         "per-cycle synthetic metrics (SRD-40b sugars: bare expr / list)",
+    ),
+    el(
+        "cell",
+        &[Form::FreeMap],
+        "dimension placement of the op's own measurements: label → expression",
     ),
     el(
         "result",
@@ -748,6 +755,26 @@ pub static EVALUATIONS_ELEMENTS: &[ElementSpec] = &[
         "recall/ndcg scoring against ground truth",
     ),
     el("verify", &[Form::FreeMap], "field-equality verification"),
+    el(
+        "admission",
+        &[Form::Node(&ADMISSION)],
+        "every returned row is one the predicate admits (SRD-115)",
+    ),
+];
+
+pub static ADMISSION_ELEMENTS: &[ElementSpec] = &[
+    ElementSpec {
+        name: "actual",
+        forms: &[Form::Str],
+        required: true,
+        doc: "wire carrying retrieved values (bare wire name)",
+    },
+    ElementSpec {
+        name: "admitted",
+        forms: &[Form::Str],
+        required: true,
+        doc: "wire carrying the ordinals the predicate admits (bare wire name)",
+    },
 ];
 
 pub static RELEVANCY_ELEMENTS: &[ElementSpec] = &[
@@ -774,8 +801,17 @@ pub static RELEVANCY_ELEMENTS: &[ElementSpec] = &[
         "retrieved window (literal or bare wire name)",
     ),
     el(
+        "admitted",
+        &[Form::Str],
+        "rows the predicate admits; caps r (bare wire name)",
+    ),
+    el(
         "functions",
-        &[Form::ListOfForm(&Form::Vocab(&["recall", "ndcg"]))],
+        &[Form::ListOfForm(&Form::Vocab(&[
+            "recall",
+            "recall_attainable",
+            "ndcg",
+        ]))],
         "scoring functions",
     ),
 ];
@@ -1081,6 +1117,12 @@ simple_node!(
     "relevancy",
     "recall/ndcg scoring config",
     RELEVANCY_ELEMENTS
+);
+simple_node!(
+    AdmissionNode,
+    "admission",
+    "admitted-row membership check",
+    ADMISSION_ELEMENTS
 );
 simple_node!(
     BindingClassesNode,

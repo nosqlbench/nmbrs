@@ -210,6 +210,56 @@ lets a report distinguish *"dimension declared, no data yet"* from *"typo"* —
 today a `group_by:` over a label that never materialized silently yields
 nothing.
 
+## Placing an op's own measurements
+
+*Added 2026-12-01 (SRD-115 §4.4, D-16).*
+
+A declared metric is not the only thing worth a dimension. What the
+runtime measures of an op itself, its service time, its relevancy
+scores and its validation outcomes, is placed the same way, by a
+`cell:` on the op:
+
+```yaml
+probe:
+  dimensions:
+    band: str
+  ops:
+    select:
+      bindings: |
+        band := predicate_band_at(prebuffered, q)
+      cell: { band: band }
+      evaluations:
+        relevancy: { ... }
+```
+
+The grammar and the checks are a metric's: each name must be a
+dimension the phase declares, each expression is compiled into the
+op's kernel (`__opcell_<dim>`), and a coordinate that is not a string
+is refused when the cycle reads it. A coordinate expression reads the
+op's own scope.
+
+Each cell is a child of the op's component (`op_cells.rs`,
+`OpCells`), created at first sight of its coordinate, and holds:
+
+- a `cycles_servicetime` timer, registered on the cell, recorded by
+  the metrics wrapper for every executed cycle;
+- the relevancy statistics of the op's `relevancy:` functions, and
+  its passed, failed and empty-row counts, recorded by the validation
+  wrapper and published at phase end as the totals are
+  (`recall_mean{…,op=…,band=…}`).
+
+**The totals are not replaced.** A declared metric with `cell:`
+registers only in its cells, because it would otherwise claim its
+family twice on one component. An op's measurements already have a
+total one tier up, on the activity's component, which the live
+display, the phase summary and existing reports read. So the cells
+refine the op's identity beside that total, under the same family
+names, and a query for the breakdown selects on `op`, which only the
+cells carry.
+
+Where an op's measurements are placed is the blueprint's to say
+(SRD-108): an implementation op may not set `cell:`.
+
 ## Explicitly not changing
 
 - **`register_instrument_with_unit` keeps rejecting duplicate families per

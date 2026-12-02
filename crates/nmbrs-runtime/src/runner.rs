@@ -4935,10 +4935,19 @@ fn collect_param_references(workload: &nmbrs_workload::model::Workload) -> Param
         // any `{{…}}` inline expression elsewhere in the merged
         // doc registered a composite template that wildcard-
         // matched every declared param.)
-        if let Some(rel) = op.params.get("relevancy").and_then(|v| v.as_object()) {
-            for key in ["actual", "expected", "k", "r"] {
-                if let Some(s) = rel.get(key).and_then(|v| v.as_str()) {
-                    scan_expression_idents(s, &mut refs.expression_idents);
+        let evaluation_wire_refs = [
+            (
+                "relevancy",
+                &["actual", "expected", "k", "r", "admitted"][..],
+            ),
+            (crate::admission::PARAM, crate::admission::WIRE_KEYS),
+        ];
+        for (block, keys) in evaluation_wire_refs {
+            if let Some(rel) = op.params.get(block).and_then(|v| v.as_object()) {
+                for key in keys {
+                    if let Some(s) = rel.get(*key).and_then(|v| v.as_str()) {
+                        scan_expression_idents(s, &mut refs.expression_idents);
+                    }
                 }
             }
         }

@@ -888,6 +888,9 @@ fn is_binary_natural(t: PortType) -> bool {
             | PortType::VecI16
             | PortType::Handle
             | PortType::Bytes
+            | PortType::Forms
+            | PortType::Fragment
+            | PortType::AdmittedRows
     )
 }
 

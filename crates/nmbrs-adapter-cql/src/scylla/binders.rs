@@ -32,6 +32,11 @@ use scylla::value::CqlValue;
 /// primitives) or a borrowed slice for the typed-vector fast path.
 pub(super) enum NmbrsCell<'a> {
     Cql(CqlValue),
+    /// A value held elsewhere for the row's lifetime: a record-borne
+    /// value of an op with fragment bind points.
+    CqlRef(&'a CqlValue),
+    /// No value.
+    Null,
     F32Slice(&'a [f32]),
     I32Slice(&'a [i32]),
 }
@@ -44,6 +49,8 @@ impl<'a> SerializeValue for NmbrsCell<'a> {
     ) -> Result<WrittenCellProof<'b>, SerializationError> {
         match self {
             NmbrsCell::Cql(c) => <CqlValue as SerializeValue>::serialize(c, typ, writer),
+            NmbrsCell::CqlRef(c) => <CqlValue as SerializeValue>::serialize(c, typ, writer),
+            NmbrsCell::Null => Ok(writer.set_null()),
             NmbrsCell::F32Slice(s) => <[f32] as SerializeValue>::serialize(*s, typ, writer),
             NmbrsCell::I32Slice(s) => <[i32] as SerializeValue>::serialize(*s, typ, writer),
         }
@@ -74,7 +81,10 @@ pub(super) fn build_row<'v>(
 
 /// Map one [`Value`] to an [`NmbrsCell`], preferring the borrowed
 /// slice path for typed-vector columns.
-fn value_to_cell<'v>(col_type: &ColumnType<'_>, value: &'v Value) -> Result<NmbrsCell<'v>, String> {
+pub(super) fn value_to_cell<'v>(
+    col_type: &ColumnType<'_>,
+    value: &'v Value,
+) -> Result<NmbrsCell<'v>, String> {
     use ColumnType as CT;
     match col_type {
         CT::Vector { typ: inner, .. } => match (inner.as_ref(), value) {

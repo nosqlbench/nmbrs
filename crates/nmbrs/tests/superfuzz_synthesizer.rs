@@ -95,6 +95,10 @@ const NOT_YET_SYNTHESIZED: &[(&str, &str)] = &[
     ("phase:repeat", "rides on phase:interval"),
     ("phase:continue_if", "needs bounded pre-entry predicates"),
     ("phase:dimensions", "needs metric-cell label interplay"),
+    (
+        "op:cell",
+        "places by a declared dimension, so it follows phase:dimensions",
+    ),
     ("phase:optimize", "needs optimizer axes and objective wires"),
     (
         "phase:tags",
@@ -134,6 +138,10 @@ const NOT_YET_SYNTHESIZED: &[(&str, &str)] = &[
         "needs ground-truth wires over testkit bodies",
     ),
     ("evaluations:verify", "needs verify field synthesis"),
+    (
+        "evaluations:admission",
+        "needs result-key and admitted-row wires over testkit bodies",
+    ),
     (
         "phase:key_metrics",
         "SRD-113 designations must name families the phase actually \
@@ -354,7 +362,7 @@ fn synthesize(rng: &mut Rng, cov: &mut BTreeSet<String>) -> Synthesized {
                 1 => binding_lines.push(format!("{name} := mod(cycle, {})", 2 + rng.range(5))),
                 _ => {
                     binding_lines.push(format!(
-                        "const {name} := format_u64({}, 6)",
+                        "const {name} := format_u64({}, 10)",
                         rng.range(1000)
                     ));
                     hit(cov, "binding:const");

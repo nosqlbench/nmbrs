@@ -21,6 +21,9 @@ use cass::LendingIterator;
 use cassandra_cpp as cass;
 
 mod binder_meta;
+mod fragments;
+#[cfg(test)]
+mod fragments_live;
 mod op_modifier;
 mod settings;
 mod tracing;
@@ -74,6 +77,7 @@ fn apply_log_level_once(params: &HashMap<String, String>) -> Result<(), String> 
     Ok(())
 }
 
+use crate::common::statement_text::{resolve_structural_and_mark_remaining, structural_value};
 use crate::common::{CqlConfig, CqlConsistency, STMT_FIELD_NAMES, bind_scalar};
 use nmbrs_runtime::adapter::{
     AdapterError, DriverAdapter, ExecutionError, OpDispenser, OpResult, ResultBody,
@@ -326,182 +330,6 @@ unsafe impl Sync for CqlAdapter {}
 /// Collapse a multi-line statement to a single line for
 /// error-diagnostic display: trim each line, drop empty
 /// lines, and join with a single space. Truncates at a
-/// SRD-68 Push 5c — walk a CQL statement text and resolve every
-/// `{name}` placeholder, classifying each into one of two buckets:
-///
-/// - **Structural** — `lookup(name)` returns `Some(v)` against the
-///   dispenser's canonical kernel at construction time. The value
-///   is stable for the duration of a phase activation (workload
-///   param, iter var, cascaded extern) and CAN'T be a `?` marker
-///   in CQL's prepared-statement grammar (table names, keyspace,
-///   option values). Substitute the value as text inline.
-///
-/// - **Per-cycle** — `lookup(name)` returns `None`. The name is
-///   either an output binding (phase `bindings:` LHS, `result:`
-///   LHS) that varies per cycle, or a coordinate / capture port.
-///   Replace with `?`; remember the name in `bind_names` in
-///   declaration order so the dispenser can pull the value via
-///   `wires.get(name)` at cycle time.
-///
-/// Honours the same brace-discipline as
-/// `nmbrs_workload::bindpoints::extract_bind_points`: `{` followed
-/// by `'`/`"` is a CQL map-literal opener (emit the brace,
-/// continue scanning so nested `{name}` placeholders inside still
-/// resolve); depth-tracking finds the true matching `}`;
-/// inline-expression `{{...}}` and qualifier-prefixed
-/// `{bind:name}` shapes pass through unchanged.
-///
-/// Fails on a bind point whose `:<type>` suffix names a type that
-/// cannot be asserted (`split_lvalue_spec`).
-fn resolve_structural_and_mark_remaining<F>(
-    template: &str,
-    mut lookup: F,
-) -> Result<(String, Vec<String>), String>
-where
-    F: FnMut(&str) -> Option<polydat::ast::Value>,
-{
-    let chars: Vec<char> = template.chars().collect();
-    let n = chars.len();
-    let mut out = String::with_capacity(template.len());
-    let mut bind_names: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < n {
-        // `\{` / `\}` — pass through, two chars.
-        if chars[i] == '\\' && i + 1 < n && (chars[i + 1] == '{' || chars[i + 1] == '}') {
-            out.push(chars[i]);
-            out.push(chars[i + 1]);
-            i += 2;
-            continue;
-        }
-        // `{{ ... }}` — inline-expression form, pass through.
-        if i + 1 < n && chars[i] == '{' && chars[i + 1] == '{' {
-            let start = i;
-            let mut j = i + 2;
-            while j + 1 < n && !(chars[j] == '}' && chars[j + 1] == '}') {
-                j += 1;
-            }
-            let end = (j + 2).min(n);
-            out.extend(&chars[start..end]);
-            i = end;
-            continue;
-        }
-        if chars[i] != '{' {
-            out.push(chars[i]);
-            i += 1;
-            continue;
-        }
-        // CQL map / JSON object literal: `{` followed by `'`/`"`.
-        // Emit just the `{` and continue scanning so any nested
-        // `{name}` placeholders inside still resolve.
-        if i + 1 < n && (chars[i + 1] == '\'' || chars[i + 1] == '"') {
-            out.push('{');
-            i += 1;
-            continue;
-        }
-        let body_start = i + 1;
-        let mut j = body_start;
-        let mut depth: u32 = 1;
-        while j < n {
-            if chars[j] == '{' {
-                depth += 1;
-            }
-            if chars[j] == '}' {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            j += 1;
-        }
-        if j >= n {
-            out.push('{');
-            i += 1;
-            continue;
-        }
-        let body: String = chars[body_start..j].iter().collect();
-        let body = body.trim();
-        let after = j + 1;
-        if body.is_empty() {
-            out.push('{');
-            out.push('}');
-            i = after;
-            continue;
-        }
-        // Strip a lvalue-spec suffix (`:*` or `:<polydat-type>`)
-        // from the body BEFORE deciding qualifier vs bare-name.
-        // The suffix is metadata for the binder verifier, not
-        // part of the wire name; treating it as part of the body
-        // would either misclassify as qualifier-prefixed (wrong)
-        // or leave the suffix in the prepared statement text
-        // (also wrong — the cluster would reject it). The bare
-        // name carries through; the spec is recovered separately
-        // at binder-construction time via `extract_bind_points`.
-        let (body_bare, _spec) = nmbrs_workload::bindpoints::split_lvalue_spec(body)?;
-        // Qualifier-prefixed (`{bind:name}`, etc.) and non-bare
-        // identifiers pass through verbatim — same discipline as
-        // `nmbrs_runtime::wires::substitute_via_wires`.
-        if body_bare.contains(':')
-            || !body_bare
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            || !body_bare
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
-            out.push('{');
-            out.push_str(body_bare);
-            out.push('}');
-            i = after;
-            continue;
-        }
-        // Re-bind `body` to the bare form for the lookup/marker
-        // logic below — the original `body` variable shadowed
-        // here so the rest of the function works on the stripped
-        // name uniformly.
-        let body = body_bare;
-        // Bare identifier — try construction-time lookup. Some →
-        // structural inline; None → per-cycle `?` marker.
-        match lookup(body) {
-            Some(v) => {
-                // Structural: substitute the value as text. If
-                // the workload-author wrote `'{name}'` with
-                // surrounding quotes (the typical CQL pattern for
-                // string-typed values), the substituted display
-                // form lands inside those quotes — same shape as
-                // the legacy text-mutation pass.
-                out.push_str(&v.to_display_string());
-            }
-            None => {
-                // Per-cycle binding becomes a `?` marker. If the
-                // workload wrapped this placeholder in matching
-                // quotes (`'{name}'`), strip them — CQL `?`
-                // markers stand in place of the entire quoted
-                // string literal, never inside quotes. Mirrors
-                // the legacy `replace_bind_points_with_markers`
-                // quoted-form-first heuristic.
-                let next_after = chars.get(after).copied();
-                let last_emitted = out.chars().last();
-                let strip_quotes = matches!(
-                    (last_emitted, next_after),
-                    (Some('\''), Some('\'')) | (Some('"'), Some('"'))
-                );
-                if strip_quotes {
-                    out.pop();
-                    out.push('?');
-                    bind_names.push(body.to_string());
-                    i = after + 1;
-                    continue;
-                }
-                out.push('?');
-                bind_names.push(body.to_string());
-            }
-        }
-        i = after;
-    }
-    Ok((out, bind_names))
-}
-
 /// generous bound so a hand-rolled `BATCH` with thousands
 /// of statements doesn't blow the error message size.
 fn flatten_one_line(s: &str) -> String {
@@ -925,8 +753,7 @@ impl DriverAdapter for CqlAdapter {
             let parent_for_lookup = parent.clone();
             let (prepared_text, bind_names) =
                 resolve_structural_and_mark_remaining(&stmt_text, |name| {
-                    use nmbrs_runtime::adapter::Lookup as _;
-                    nmbrs_runtime::adapter::KernelLookup::new(&*parent_for_lookup).lookup(name)
+                    structural_value(&*parent_for_lookup, name)
                 })?;
             // Workload-author lvalue assertions per per-cycle bind
             // point: a `{name:*}` or `{name:<polydat-type>}` suffix
@@ -1048,6 +875,121 @@ impl DriverAdapter for CqlAdapter {
                 None
             };
             let canonical_kernel = parent;
+            if has_batch && !matches!(mode, "raw" | "simple") {
+                crate::common::batch_rows::require_rows_follow_the_cursor(
+                    &template.name,
+                    &*canonical_kernel,
+                    &bind_names,
+                )?;
+            }
+
+            // SRD-115 §4.3 — a `fragment` wire at a bind point is
+            // spliced, not bound: its syntax differs by form, so the
+            // op is one prepared statement per form, all prepared
+            // here, before any cycle.
+            let fragment_wires =
+                crate::common::fragment_op::fragment_wires(&*canonical_kernel, &bind_names);
+            if !fragment_wires.is_empty() {
+                let op = &template.name;
+                let named = fragment_wires.join(", ");
+                let plan = crate::common::fragment_op::plan(
+                    &crate::common::fragment_op::OpShape {
+                        op,
+                        text_field: matches!(mode, "raw" | "simple").then_some(mode),
+                        batched: has_batch,
+                        statement: &stmt_text,
+                        bind_names: &bind_names,
+                        lvalue_specs: &lvalue_specs,
+                    },
+                    &*canonical_kernel,
+                    &fragment_wires,
+                )?;
+                let statements =
+                    fragments::FragmentStatements::prepare(&self.session, op, plan).await?;
+                let wire_names: Vec<String> = bind_names
+                    .iter()
+                    .filter(|name| !fragment_wires.contains(name))
+                    .cloned()
+                    .collect();
+                let slots = statements.wire_slots(&bind_names, &lvalue_specs);
+                if !slots.is_empty() {
+                    let binder = polydat::binder::Binder::Positional {
+                        field: "prepared".to_string(),
+                        slots,
+                    };
+                    nmbrs_runtime::adapter::verify_binders(&[binder], &*canonical_kernel)?;
+                }
+                let described = statements.plan().describe();
+                nmbrs_runtime::diag!(
+                    nmbrs_runtime::observer::LogLevel::Info,
+                    "cassandra-cpp op '{op}': {} prepared statement(s) for fragment `{named}`",
+                    described.len(),
+                );
+                for line in &described {
+                    nmbrs_runtime::diag!(
+                        nmbrs_runtime::observer::LogLevel::Info,
+                        "  {}",
+                        flatten_one_line(line),
+                    );
+                }
+                if has_batch {
+                    // A batched op with fragments has one statement
+                    // (the plan refused more), bound once per row from
+                    // the row's own gathered values.
+                    let row_size = if max_batch_bytes.is_some() {
+                        crate::common::size_estimator::characterize_row_size(
+                            &*canonical_kernel,
+                            &bind_names,
+                        )
+                    } else {
+                        0
+                    };
+                    let stride_n = crate::common::size_estimator::fixed_batch_stride(
+                        row_size,
+                        batch_n,
+                        max_batch_bytes,
+                    );
+                    return Ok(Box::new(CqlBatchDispenser {
+                        session,
+                        consistency,
+                        stmt_text: described.join(" | "),
+                        stmt_field: "stmt".to_string(),
+                        bind_names,
+                        canonical_kernel,
+                        batch_n,
+                        n: stride_n,
+                        max_batch_bytes,
+                        oversize_warned: std::sync::atomic::AtomicBool::new(false),
+                        prepared: statements.first(),
+                        binders: Vec::new(),
+                        fragments: Some(statements),
+                        batch_type,
+                        retry_safe: batch_retry_safe,
+                        rows_timer: nmbrs_metrics::instruments::timer::Timer::new(
+                            nmbrs_metrics::labels::Labels::of("name", "rows_inserted"),
+                        ),
+                        rows_total: std::sync::atomic::AtomicU64::new(0),
+                        batch_writes: std::sync::atomic::AtomicU64::new(0),
+                        trace_rate_bits: self.trace_rate_bits.clone(),
+                        trace_log: self.trace_log.clone(),
+                        modifiers: batch_modifiers
+                            .expect("batch modifier chain is built when has_batch"),
+                    }) as Box<dyn OpDispenser>);
+                }
+                return Ok(Box::new(CqlPreparedDispenser {
+                    session,
+                    consistency,
+                    stmt_text: described.join(" | "),
+                    bind_names: wire_names,
+                    canonical_kernel,
+                    prepared: statements.first(),
+                    binders: Vec::new(),
+                    fragments: Some(statements),
+                    trace_rate_bits: self.trace_rate_bits.clone(),
+                    trace_log: self.trace_log.clone(),
+                    modifiers,
+                }) as Box<dyn OpDispenser>);
+            }
 
             match mode {
                 "raw" => Ok(Box::new(CqlRawDispenser {
@@ -1224,6 +1166,7 @@ impl DriverAdapter for CqlAdapter {
                                 oversize_warned: std::sync::atomic::AtomicBool::new(false),
                                 prepared: prepared_arc,
                                 binders,
+                                fragments: None,
                                 batch_type,
                                 retry_safe: batch_retry_safe,
                                 rows_timer: nmbrs_metrics::instruments::timer::Timer::new(
@@ -1247,6 +1190,7 @@ impl DriverAdapter for CqlAdapter {
                                 canonical_kernel,
                                 prepared: prepared_arc,
                                 binders,
+                                fragments: None,
                                 trace_rate_bits: self.trace_rate_bits.clone(),
                                 trace_log: self.trace_log.clone(),
                                 modifiers,
@@ -1566,6 +1510,11 @@ struct CqlPreparedDispenser {
     /// Type-aware per-position binders built at `map_op` from
     /// prepared statement metadata. One per `?` placeholder.
     binders: Vec<BinderFn>,
+    /// The statements of an op with fragment bind points (SRD-115
+    /// §4.3): one per form, all prepared at `map_op`. When present,
+    /// each cycle's statement is selected by its predicate's form and
+    /// bound through the plan, and `prepared` / `binders` are unused.
+    fragments: Option<fragments::FragmentStatements>,
     /// Live tracing probability (f64 bits). Loaded per execute;
     /// `cql_trace_rate` control writes here.
     trace_rate_bits: Arc<AtomicU64>,
@@ -1635,8 +1584,23 @@ impl OpDispenser for CqlPreparedDispenser {
         let wires = ctx.wires;
         Box::pin(async move {
             // `self.prepared` and `self.binders` are both fully
-            // constructed at `map_op` time — no per-cycle init.
-            let mut stmt = self.prepared.bind();
+            // constructed at `map_op` time — no per-cycle init. An op
+            // with fragment bind points has one statement per form,
+            // equally prepared then; the cycle's predicate selects one.
+            let bind_error = |message: String| {
+                ExecutionError::Op(AdapterError {
+                    error_name: "bind_error".into(),
+                    message,
+                    retryable: false,
+                })
+            };
+            let (mut stmt, selected, stmt_text) = match &self.fragments {
+                Some(statements) => {
+                    let (stmt, selected, text) = statements.select(wires).map_err(bind_error)?;
+                    (stmt, Some(selected), text)
+                }
+                None => (self.prepared.bind(), None, self.stmt_text.as_str()),
+            };
             let _ = stmt.set_consistency(self.consistency).map_err(|e| {
                 ExecutionError::Op(AdapterError {
                     error_name: "bind_error".into(),
@@ -1655,15 +1619,17 @@ impl OpDispenser for CqlPreparedDispenser {
             // returns the typed `Value` for the position's bind
             // point — same name resolution surface the raw mode
             // uses, no adapter-specific fields path.
-            for (bind_idx, name) in self.bind_names.iter().enumerate() {
-                if let Some(value) = wires.get(name) {
-                    self.binders[bind_idx](&mut stmt, bind_idx, &value).map_err(|e| {
-                        ExecutionError::Op(AdapterError {
-                            error_name: "bind_error".into(),
-                            message: format!("bind position {bind_idx} ('{name}'): {e}"),
-                            retryable: false,
-                        })
-                    })?;
+            if let (Some(statements), Some(selected)) = (&self.fragments, &selected) {
+                statements
+                    .bind(selected, wires, &mut stmt)
+                    .map_err(bind_error)?;
+            } else {
+                for (bind_idx, name) in self.bind_names.iter().enumerate() {
+                    if let Some(value) = wires.get(name) {
+                        self.binders[bind_idx](&mut stmt, bind_idx, &value).map_err(|e| {
+                            bind_error(format!("bind position {bind_idx} ('{name}'): {e}"))
+                        })?;
+                    }
                 }
             }
 
@@ -1712,7 +1678,7 @@ impl OpDispenser for CqlPreparedDispenser {
                         log.submit(TraceRecord {
                             cycle,
                             started_at,
-                            query: self.stmt_text.clone(),
+                            query: stmt_text.to_string(),
                             binds,
                             latency_nanos,
                             ok: true,
@@ -1726,10 +1692,10 @@ impl OpDispenser for CqlPreparedDispenser {
                     Ok(result)
                 }
                 Err(e) => {
-                    let truncated = if self.stmt_text.len() > 200 {
-                        format!("{}...", &self.stmt_text[..200])
+                    let truncated = if stmt_text.len() > 200 {
+                        format!("{}...", &stmt_text[..200])
                     } else {
-                        self.stmt_text.clone()
+                        stmt_text.to_string()
                     };
                     if trace_this && let Some(log) = self.trace_log.get().await {
                         let binds = self
@@ -1743,7 +1709,7 @@ impl OpDispenser for CqlPreparedDispenser {
                         log.submit(TraceRecord {
                             cycle,
                             started_at,
-                            query: self.stmt_text.clone(),
+                            query: stmt_text.to_string(),
                             binds,
                             latency_nanos,
                             ok: false,
@@ -1832,6 +1798,11 @@ struct CqlBatchDispenser {
     /// Per-position type-aware binders built at `map_op` time
     /// from the prepared statement's metadata. One per `?`.
     binders: Vec<BinderFn>,
+    /// The statement of a batched op with fragment bind points
+    /// (SRD-115 §4.3): one, since a batch binds one statement. When
+    /// present each row binds through its plan, from the row's own
+    /// gathered values, and `binders` is unused.
+    fragments: Option<fragments::FragmentStatements>,
     batch_type: cass::BatchType,
     /// Derived ONCE at dispenser init from the batch's inner statements
     /// (uniform template with stride ⇒ one prepared statement): `false` for
@@ -2132,21 +2103,42 @@ impl CqlBatchDispenser {
             let _ = batch.set_tracing(true);
         }
         for (row_idx, row) in rows.iter().enumerate() {
-            let mut stmt = self.prepared.bind();
-            for (idx, value_opt) in row.iter().enumerate() {
-                if let Some(value) = value_opt {
-                    self.binders[idx](&mut stmt, idx, value).map_err(|e| {
+            let stmt = match &self.fragments {
+                Some(statements) => {
+                    let wires =
+                        crate::common::fragment_op::RowWires::optional(&self.bind_names, row);
+                    let bind_error = |e: String| {
                         ExecutionError::Op(AdapterError {
                             error_name: "bind_error".into(),
-                            message: format!(
-                                "bind position {idx} ('{}') row {row_idx}: {e}",
-                                self.bind_names.get(idx).map(String::as_str).unwrap_or("?"),
-                            ),
+                            message: format!("row {row_idx}: {e}"),
                             retryable: false,
                         })
-                    })?;
+                    };
+                    let (mut stmt, selected, _) = statements.select(&wires).map_err(bind_error)?;
+                    statements
+                        .bind(&selected, &wires, &mut stmt)
+                        .map_err(bind_error)?;
+                    stmt
                 }
-            }
+                None => {
+                    let mut stmt = self.prepared.bind();
+                    for (idx, value_opt) in row.iter().enumerate() {
+                        if let Some(value) = value_opt {
+                            self.binders[idx](&mut stmt, idx, value).map_err(|e| {
+                                ExecutionError::Op(AdapterError {
+                                    error_name: "bind_error".into(),
+                                    message: format!(
+                                        "bind position {idx} ('{}') row {row_idx}: {e}",
+                                        self.bind_names.get(idx).map(String::as_str).unwrap_or("?"),
+                                    ),
+                                    retryable: false,
+                                })
+                            })?;
+                        }
+                    }
+                    stmt
+                }
+            };
             batch.add_statement(stmt).map_err(|e| {
                 ExecutionError::Op(AdapterError {
                     error_name: "batch_error".into(),
@@ -2316,6 +2308,27 @@ fn get_const_data_type_value_type<T>(dt: &T) -> cass::ValueType {
     cass_value_type_from_raw(cass_vt)
 }
 
+/// The CQL ValueType of a ConstDataType's sub type at `index`: a
+/// collection's element type, or a map's key (0) and value (1).
+/// `None` when the type has no sub type there.
+///
+/// Reads the pointer as [`get_const_data_type_value_type`] does, for
+/// the same reason.
+fn get_const_data_type_sub_value_type<T>(dt: &T, index: usize) -> Option<cass::ValueType> {
+    let raw: *const cassandra_cpp_sys::CassDataType_ =
+        unsafe { *(dt as *const _ as *const *const cassandra_cpp_sys::CassDataType_) };
+    if index >= unsafe { cassandra_cpp_sys::cass_data_sub_type_count(raw) } {
+        return None;
+    }
+    let sub = unsafe { cassandra_cpp_sys::cass_data_type_sub_data_type(raw, index) };
+    if sub.is_null() {
+        return None;
+    }
+    Some(cass_value_type_from_raw(unsafe {
+        cassandra_cpp_sys::cass_data_type_type(sub)
+    }))
+}
+
 /// Read the class name of a CUSTOM-typed CassDataType, if present.
 ///
 /// Calls the C FFI `cass_data_type_class_name` directly because
@@ -2373,7 +2386,21 @@ fn cass_value_type_from_raw(raw: cassandra_cpp_sys::CassValueType_) -> cass::Val
         CASS_VALUE_TYPE_SMALL_INT => cass::ValueType::SMALL_INT,
         CASS_VALUE_TYPE_TINY_INT => cass::ValueType::TINY_INT,
         CASS_VALUE_TYPE_CUSTOM => cass::ValueType::CUSTOM,
-        _ => cass::ValueType::UNKNOWN,
+        CASS_VALUE_TYPE_DECIMAL => cass::ValueType::DECIMAL,
+        CASS_VALUE_TYPE_TIMESTAMP => cass::ValueType::TIMESTAMP,
+        CASS_VALUE_TYPE_UUID => cass::ValueType::UUID,
+        CASS_VALUE_TYPE_VARINT => cass::ValueType::VARINT,
+        CASS_VALUE_TYPE_TIMEUUID => cass::ValueType::TIMEUUID,
+        CASS_VALUE_TYPE_INET => cass::ValueType::INET,
+        CASS_VALUE_TYPE_DATE => cass::ValueType::DATE,
+        CASS_VALUE_TYPE_TIME => cass::ValueType::TIME,
+        CASS_VALUE_TYPE_DURATION => cass::ValueType::DURATION,
+        CASS_VALUE_TYPE_LIST => cass::ValueType::LIST,
+        CASS_VALUE_TYPE_MAP => cass::ValueType::MAP,
+        CASS_VALUE_TYPE_SET => cass::ValueType::SET,
+        CASS_VALUE_TYPE_UDT => cass::ValueType::UDT,
+        CASS_VALUE_TYPE_TUPLE => cass::ValueType::TUPLE,
+        CASS_VALUE_TYPE_UNKNOWN | CASS_VALUE_TYPE_LAST_ENTRY => cass::ValueType::UNKNOWN,
     }
 }
 

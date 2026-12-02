@@ -111,6 +111,12 @@ impl HasPolydatMatter for ParsedOp {
             return PolydatMatter::Definitions;
         }
 
+        // cell: each coordinate expression is synthesised as a binding
+        // on the op-template kernel, as a metric's is.
+        if !self.cell.is_empty() {
+            return PolydatMatter::Definitions;
+        }
+
         // result: declarations expose result-body fields as
         // Polydat wires — a definition by construction (the
         // wire didn't exist before this op).
