@@ -759,6 +759,29 @@ impl Statement {
         }
     }
 
+    /// Binds a decimal given as its parts: the unscaled value as
+    /// big-endian two's complement bytes, and the scale (the power of
+    /// ten the unscaled value is divided by). For a caller that holds
+    /// a decimal in that form already, as a record read from storage
+    /// does, with no arbitrary-precision type in between.
+    pub fn bind_decimal_parts(
+        &mut self,
+        index: usize,
+        unscaled: &[u8],
+        scale: i32,
+    ) -> Result<&mut Self> {
+        unsafe {
+            cass_statement_bind_decimal(
+                self.inner(),
+                index,
+                unscaled.as_ptr(),
+                unscaled.len(),
+                scale,
+            )
+            .to_result(self)
+        }
+    }
+
     /// Binds an "BigDecimal" to all the values with the specified name.
     pub fn bind_decimal_by_name(&mut self, name: &str, value: &BigDecimal) -> Result<&mut Self> {
         let dec_parts = value.as_bigint_and_exponent();

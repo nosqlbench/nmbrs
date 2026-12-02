@@ -7,7 +7,7 @@ keywords = [ "Cassandra", "binding", "CQL", "client", "database" ]
 categories = [ "api-bindings", "database", "external-ffi-bindings", "asynchronous" ]
 license = "Apache-2.0"
 name = "nmbrs-cassandra-cpp"
-version = "3.0.2"
+version = "3.1.0"
 authors = ["Keith Wansbrough <keithw@lochan.org>", "Jonathan Shook <jshook@gmail.com>"]
 edition = "2018"
 # Fork of upstream cassandra-cpp 3.0.2 with the trace_id retrieval

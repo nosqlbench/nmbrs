@@ -10,6 +10,7 @@ use crate::cassandra::uuid::Uuid;
 use crate::cassandra_sys::cass_collection_append_bool;
 use crate::cassandra_sys::cass_collection_append_bytes;
 use crate::cassandra_sys::cass_collection_append_collection;
+use crate::cassandra_sys::cass_collection_append_decimal;
 
 use crate::cassandra_sys::cass_collection_append_double;
 use crate::cassandra_sys::cass_collection_append_float;
@@ -97,6 +98,11 @@ pub trait CassCollection: Sized {
 
     /// Appends a "blob", "varint" or "custom" to the collection.
     fn append_bytes(&mut self, value: Vec<u8>) -> Result<&mut Self>;
+
+    /// Appends a "decimal" to the collection, given as its parts: the
+    /// unscaled value as big-endian two's complement bytes, and the
+    /// scale (the power of ten the unscaled value is divided by).
+    fn append_decimal_parts(&mut self, unscaled: &[u8], scale: i32) -> Result<&mut Self>;
 
     /// Appends a "uuid" or "timeuuid"  to the collection.
     fn append_uuid(&mut self, value: Uuid) -> Result<&mut Self>;
@@ -264,6 +270,13 @@ impl CassCollection for List {
     }
 
     /// Appends a "uuid" or "timeuuid"  to the collection.
+    fn append_decimal_parts(&mut self, unscaled: &[u8], scale: i32) -> Result<&mut Self> {
+        unsafe {
+            cass_collection_append_decimal(self.inner(), unscaled.as_ptr(), unscaled.len(), scale)
+                .to_result(self)
+        }
+    }
+
     fn append_uuid(&mut self, value: Uuid) -> Result<&mut Self> {
         unsafe { cass_collection_append_uuid(self.inner(), value.inner()).to_result(self) }
     }
@@ -401,6 +414,13 @@ impl CassCollection for Set {
     }
 
     /// Appends a "uuid" or "timeuuid"  to the collection.
+    fn append_decimal_parts(&mut self, unscaled: &[u8], scale: i32) -> Result<&mut Self> {
+        unsafe {
+            cass_collection_append_decimal(self.inner(), unscaled.as_ptr(), unscaled.len(), scale)
+                .to_result(self)
+        }
+    }
+
     fn append_uuid(&mut self, value: Uuid) -> Result<&mut Self> {
         unsafe { cass_collection_append_uuid(self.inner(), value.inner()).to_result(self) }
     }
@@ -534,6 +554,13 @@ impl CassCollection for Map {
     }
 
     /// Appends a "uuid" or "timeuuid"  to the collection.
+    fn append_decimal_parts(&mut self, unscaled: &[u8], scale: i32) -> Result<&mut Self> {
+        unsafe {
+            cass_collection_append_decimal(self.inner(), unscaled.as_ptr(), unscaled.len(), scale)
+                .to_result(self)
+        }
+    }
+
     fn append_uuid(&mut self, value: Uuid) -> Result<&mut Self> {
         unsafe { cass_collection_append_uuid(self.inner(), value.inner()).to_result(self) }
     }

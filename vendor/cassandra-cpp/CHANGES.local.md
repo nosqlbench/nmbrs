@@ -27,6 +27,18 @@ does not expose. Keep this file current when the local surface changes —
   well before a longer server-side coordinator timeout — the client and
   server disagree on when a request has failed.
 
+- **`Statement::bind_decimal_parts`** — binds a decimal from its
+  unscaled big-endian bytes and scale, the form
+  `cass_statement_bind_decimal` itself takes. Upstream's
+  `bind_decimal` accepts only a `BigDecimal`, which a caller holding
+  the parts would have to build just to have it taken apart again.
+
+- **`CassCollection::append_decimal_parts`** — appends a decimal
+  element from its unscaled big-endian bytes and scale
+  (`cass_collection_append_decimal`), the collection counterpart of
+  `Statement::bind_decimal_parts`. Upstream has no way to append a
+  decimal to a list, set or map.
+
 ## Changed surface
 
 - **`ErrorKind::CassErrorResult` carries a `Box<CassErrorDetails>`.**
