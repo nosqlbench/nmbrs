@@ -1,0 +1,3 @@
+2026-11-30 09:20:00,500 INFO  [flush-1] Flushed 3100 rows in 44.8ms
+2026-11-30 09:20:06,125 DEBUG [worker-1] handled request 142 for tenant-9
+2026-11-30 09:20:12,760 INFO  [flush-2] Flushed 1800 rows in 21.3ms

@@ -21,6 +21,7 @@
 
 // Link adapter crates for inventory registration.
 extern crate nmbrs_adapter_http;
+extern crate nmbrs_adapter_logfile;
 extern crate nmbrs_adapter_plotter;
 extern crate nmbrs_adapter_stdout;
 extern crate nmbrs_adapter_testkit;

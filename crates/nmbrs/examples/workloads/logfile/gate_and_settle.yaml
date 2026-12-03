@@ -1,0 +1,91 @@
+# The logfile adapter: gate a scenario on a log line, then wait for
+# the log to show that things have settled (SRD-117 §7).
+#
+# A real test follows a server's log. This one needs no server: a
+# daemon phase writes a log with the stdout adapter, and the logfile
+# adapter follows it. The log goes to `logfile_demo/server.log` under
+# the directory the run starts in.
+#
+# The three phases:
+#
+#   writer        runs for the whole scenario, appending lines of the
+#                 form `request <n> took <ms>ms`, and once, early on,
+#                 the line `Startup complete`.
+#   await_ready   one `await:` op. The scenario goes no further until
+#                 the log holds `Startup complete`.
+#   settle        `observe:` under `poll:`. It finishes when the log
+#                 has shown 60 requests.
+#
+# The tail is defined once, on the first op that names it, with every
+# rule any phase uses. Later ops name it with `log: server` alone. It
+# opens when the session starts and is read once, whichever phases use
+# it.
+#
+#@ case gate_then_settle
+#@   session cwd
+#@   run
+#@   expect 3 completed, 0 failed
+
+params:
+  # Where the stdout adapter writes: the log this example follows.
+  filename: "logfile_demo/server.log"
+
+scenarios:
+  default:
+    - writer
+    - await_ready
+    - settle
+
+phases:
+  writer:
+    daemon: true
+    adapter: stdout
+    cycles: 100000
+    rate: 300
+    ops:
+      line:
+        stmt: "request {cycle} took {ms}ms"
+        bindings: |
+          ms := mod(cycle, 40)
+      # The two ops take alternate cycles, so this one sees the odd
+      # ones.
+      ready:
+        if: "cycle == 21"
+        stmt: "Startup complete"
+
+  await_ready:
+    cycles: 1
+    ops:
+      ready:
+        adapter: logfile
+        log: server
+        file: "logfile_demo/server.log"
+        # The log has no timestamps, and says so, so the tail does not
+        # look for a format.
+        timestamp: none
+        # The writer creates the file afresh each run. If one is left
+        # from an earlier run, the tail sees it shrink and reads the
+        # new content from its beginning.
+        on_truncate: restart
+        rules:
+          started: { contains: "Startup complete" }
+          request: { pattern: "request <n:u64> took <ms:u64>ms" }
+        await: started
+        # Count the line even if it was logged before this phase began.
+        from: open
+        timeout: 30s
+
+  settle:
+    cycles: 1
+    poll:
+      until: "requests >= 60"
+      interval_ms: 20
+      timeout_ms: 30000
+    ops:
+      look:
+        adapter: logfile
+        log: server
+        observe: [request]
+        capture:
+          requests:    "/request_count"
+          latest_ms:   "/request_ms"

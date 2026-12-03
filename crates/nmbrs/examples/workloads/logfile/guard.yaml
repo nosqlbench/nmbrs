@@ -1,0 +1,56 @@
+# The logfile adapter: stop a phase when the log shows a fault
+# (SRD-117 §7, "Guard").
+#
+# A daemon phase writes a log; at cycle 150 it writes an `ERROR` line.
+# The `load` phase would run for a very long time, but carries a
+# `stop_when:` that reads the tail's match counter for the `fault`
+# rule, so it stops soon after the line is written.
+#
+# Every rule's matches are counted in `logfile_matches_total`, labelled
+# with the rule. The counter belongs to the tail, not to a phase, so
+# any phase's `stop_when:` can read it, including one that has no
+# logfile op of its own. Here `load` has one only to define the tail.
+#
+# The metric nodes read the reporting pipeline's frames, so the guard
+# reacts within one reporting interval of the line.
+#
+#@ case fault_stops_the_load
+#@   session cwd
+#@   run
+#@   expect-fail stop condition tripped in phase 'load'
+
+params:
+  filename: "logfile_demo/guarded.log"
+
+scenarios:
+  default:
+    - writer
+    - load
+
+phases:
+  writer:
+    daemon: true
+    adapter: stdout
+    cycles: 1000000
+    rate: 300
+    ops:
+      line:
+        stmt: "{level} request {cycle}"
+        bindings: |
+          level := if(cycle == 150, "ERROR", "INFO")
+
+  load:
+    cycles: 10000000
+    rate: 100
+    stop_when:
+      - when: "metric('logfile_matches_total, rule=fault', 'count') > 0.0"
+    ops:
+      watch:
+        adapter: logfile
+        log: guarded
+        file: "logfile_demo/guarded.log"
+        timestamp: none
+        on_truncate: restart
+        rules:
+          fault: { contains: "ERROR " }
+        observe: [fault]

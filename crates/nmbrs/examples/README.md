@@ -70,6 +70,18 @@ runnable, but the per-theme demos above them are the better starting point.
 - `phase_poll_smoke` — SRD-75 phase-poll (needs a backend)
 - `stop_conditions_coverage` — SRD-83 stop-condition matrix *(fixture)*
 
+### logfile/ — following a log (SRD-117)
+- `gate_and_settle` — `await:` a line, then `observe:` under `poll:` until a count is reached
+- `guard` — `stop_when:` over a rule's match counter stops a phase on a logged fault
+- `paced_by_events` — one cycle per logged event; `record:` a field of every match
+- `rotated_set` — a rotated log read as one stream in name order; a mis-ordered set refused
+- `timestamps` — line time and seen time, a `regex:` rule with typed fields, `if:` on a capture
+- `per_node` — one tail per node from a `for:` loop
+- `resume` — `start: checkpoint`: a second run reads only what the first did not
+
+The first three write their own log with the stdout adapter. The other four
+read the fixed logs in `logfile/fixtures/`.
+
 ### modeling/ — realistic workload shapes
 - `service_model` — multi-table service sim with ratios + `delay:` latency injection
 - `capture_flow` — capture flow between ops

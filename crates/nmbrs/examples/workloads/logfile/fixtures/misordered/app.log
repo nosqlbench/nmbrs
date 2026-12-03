@@ -1,0 +1,2 @@
+2026-11-30 10:00:00,000 INFO  [flush-1] Flushed 100 rows in 2.0ms
+2026-11-30 10:00:05,000 INFO  [flush-1] Flushed 200 rows in 3.5ms

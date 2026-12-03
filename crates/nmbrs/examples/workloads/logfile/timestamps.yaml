@@ -1,0 +1,85 @@
+# The logfile adapter: line timestamps, a regex rule, and branching on
+# what the log shows (SRD-117 §3.3, §4, §5.1).
+#
+# It reads the rotated set in `fixtures/rotated/` from its beginning.
+#
+#   compactions   `await:` with `cycles: 2` consumes the log's two
+#                 compaction lines, one per cycle, in the order they
+#                 were logged. The rule is a `regex:`; its named groups
+#                 are the fields, typed by `fields:`. Because the rule
+#                 sits in a mapping, the expression keeps its own
+#                 braces, as in `\d{1,2}`.
+#
+#   inspect       `observe:` reads what every rule has found. Each
+#                 match carries two times: `<rule>_at` is the line's own
+#                 timestamp, and `<rule>_seen_at` is when the tail read
+#                 it. For history read from old files they differ by as
+#                 long ago as the line was written, which is why both
+#                 are kept. `keep_line` adds the matching line itself.
+#
+#                 The second op runs only if the log showed a fault:
+#                 `if:` reads the capture the first op made.
+#
+# A line with no timestamp, such as a stack trace line, is a line like
+# any other to the rules. It takes no part in the order check.
+#
+#@ case times_and_fields
+#@   session cwd
+#@   run
+#@   expect 2 completed, 0 failed
+#@   expect the log shows a fault
+
+scenarios:
+  default:
+    - compactions
+    - inspect
+
+phases:
+  compactions:
+    cycles: 2
+    ops:
+      next:
+        adapter: logfile
+        log: app
+        file: { dir: "{workload_dir}/fixtures/rotated", name: 'app\.log(\.(\d+))?' }
+        order: descending
+        start: beginning
+        timezone: UTC
+        rules:
+          compacted:
+            regex: 'Compacted (?P<inputs>\d{1,2}) sstables to (?P<outputs>\d+), (?P<bytes>\d+) bytes'
+            fields: { inputs: u64, outputs: u64, bytes: u64 }
+            record: { bytes: counter }
+          fault:
+            contains: " ERROR "
+            keep_line: true
+          flushed: { pattern: "Flushed <rows:u64> rows in <ms:f64>ms" }
+        await: compacted
+        # The lines were logged long before this phase began.
+        from: open
+        timeout: 10s
+        capture:
+          inputs: "/compacted_inputs"
+          when:   "/compacted_at"
+
+  inspect:
+    cycles: 1
+    poll:
+      # The tail has read the whole set once the last flush is in.
+      until: "(flushes == 7) & (seen > stamped)"
+      interval_ms: 20
+      timeout_ms: 10000
+    ops:
+      look:
+        adapter: logfile
+        log: app
+        observe: all
+        capture:
+          flushes: "/flushed_count"
+          faults:  "/fault_count"
+          stamped: "/flushed_at"
+          seen:    "/flushed_seen_at"
+      report:
+        adapter: stdout
+        if: "faults > 0"
+        stmt: "the log shows a fault"

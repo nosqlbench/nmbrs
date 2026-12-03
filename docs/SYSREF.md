@@ -136,6 +136,7 @@ specifies how the kernel runs.
 - [SRD 98: Deferred work](SRD/98_todo_deferred.md) — features whose design is settled but implementation is parked: Tier 2 cursor-state snapshot (SRD-44), `verify:` op runtime check, do-loop checkpointing.
 - [SRD 114: Dataset Audit Workloads](SRD/114_dataset_audit_workloads.md) — the dataset tools as bundled workloads over polydat's dataset nodes: `vectordata/inventory`, and the vector suite's `recall_audit` scenario (oracle-versus-filtered recall per label); the audit binaries, `nmbrs diag query-labels`, and nmbrs's direct `vectordata` dependency are gone, and the consistency audit `vectordata/audit` is retired into the dataset toolkit (SRD-115 D-8).
 - [SRD 115: Predicated Vector Search over Record Metadata](SRD/115_predicated_vector_search.md) — record metadata and predicates bound as prepared fragments from dataset structure, one statement per predicate form prepared at construction, on both CQL engines; recall read against what a predicate admits, the admission check, the coverage floor, and the bundled `vector_predicated_blueprint` with its CQL implementation. Open: per-form metric labels.
+- [SRD 117: Logfile Adapter](SRD/117_logfile_adapter.md) *(IMPLEMENTED)* — a log file as a signal source for test orchestration: rules (`contains` / `pattern` / `regex`) found by one shared reader, delivered as captures, instruments and awaitable events that gate, settle, guard or pace other phases.
 
 ## Design-discussion docs
 

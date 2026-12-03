@@ -1,0 +1,3 @@
+2026-11-30 11:00:01,000 INFO  [gossip] node2 is up
+2026-11-30 11:00:02,000 INFO  [gossip] peer node1 is up
+2026-11-30 11:00:09,000 INFO  [gossip] peer node3 is up

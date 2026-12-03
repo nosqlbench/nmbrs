@@ -1,0 +1,59 @@
+# The logfile adapter: go on from where the last run stopped
+# (SRD-117 §3.5, §3.6).
+#
+# Every tail records where it has read to: the file, by identity, and
+# the byte offset. `start: checkpoint` reads from there.
+#
+# The record is kept in two places. The session's own checkpoint log
+# has it, for a session that is resumed; `nmbrs checkpoint show`
+# prints it as an `adapter_position` line. A small file beside the
+# sessions has it too, so a new session can continue from the last
+# one, which is what repeated runs against a long-lived server need.
+#
+# A record that cannot be trusted is not used: none yet, the file gone
+# from the set, or the bytes before the offset no longer what they
+# were. `checkpoint_missing:` says what to do then. Its default is to
+# refuse; here the first run has no record and starts at the beginning.
+#
+# The two runs below are two sessions, named so they do not collide.
+# The first run reads all seven flush lines of the fixture set. The
+# second finds the record and has nothing new to read, so it is told
+# to expect none. A record follows its file through rotation, since it
+# names the file by identity and not by name.
+#
+#@ case second_run_reads_nothing_new
+#@   session cwd
+#@   run --session-name first
+#@   again expect=0 --session-name second
+#@   expect 1 completed, 0 failed
+
+params:
+  # How many flush lines this run should read.
+  expect: 7
+
+scenarios:
+  default:
+    - read_new
+
+phases:
+  read_new:
+    cycles: 1
+    poll:
+      # A param is read by its bare name in an expression.
+      until: "flushes == expect"
+      interval_ms: 20
+      timeout_ms: 10000
+    ops:
+      look:
+        adapter: logfile
+        log: app
+        file: { dir: "{workload_dir}/fixtures/rotated", name: 'app\.log(\.(\d+))?' }
+        order: descending
+        start: checkpoint
+        checkpoint_missing: beginning
+        timezone: UTC
+        rules:
+          flushed: { pattern: "Flushed <rows:u64> rows in <ms:f64>ms" }
+        observe: [flushed]
+        capture:
+          flushes: "/flushed_count"

@@ -1,0 +1,47 @@
+# The logfile adapter: one tail per node, from a loop (SRD-117 §3.9,
+# §5.4).
+#
+# Independent logs are separate tails. A tail's name and its file may
+# read an iteration variable, so one op under a `for:` loop makes a
+# tail for each value: here `node_node1` on `node1.log` and
+# `node_node2` on `node2.log`.
+#
+# Such a tail cannot be gathered before the run, since its name is not
+# known until its phase is reached. It starts at its first use, with
+# the rules of that phase's ops. A tail whose fields read only params
+# starts when the session does.
+#
+# Every instrument is labelled with the tail's name, so the two nodes'
+# counts stay apart:
+#
+#   nmbrs metrics query 'logfile_matches_total{rule="peer_up"}'
+#
+#@ case a_tail_per_node
+#@   session cwd
+#@   run
+#@   expect 2 completed, 0 failed
+
+scenarios:
+  default:
+    - for: 'node in ["node1", "node2"]'
+      phases: [check_node]
+
+phases:
+  check_node:
+    cycles: 1
+    poll:
+      until: "peers >= 1"
+      interval_ms: 20
+      timeout_ms: 10000
+    ops:
+      look:
+        adapter: logfile
+        log: "node_{node}"
+        file: { dir: "{workload_dir}/fixtures/nodes", name: '{node}\.log' }
+        start: beginning
+        timezone: UTC
+        rules:
+          peer_up: { pattern: "peer <peer:str> is up" }
+        observe: [peer_up]
+        capture:
+          peers: "/peer_up_count"

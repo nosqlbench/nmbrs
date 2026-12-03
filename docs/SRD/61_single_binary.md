@@ -13,6 +13,7 @@ so users compile in only what they need.
 nmbrs (single binary)
 ├── nmbrs-adapter-stdout              (always)
 ├── nmbrs-adapter-http                (always)
+├── nmbrs-adapter-logfile             (always)
 ├── nmbrs-adapter-testkit             (always)
 ├── nmbrs-adapter-plotter             (always)
 ├── nmbrs-adapter-cql                 (always — common surface)

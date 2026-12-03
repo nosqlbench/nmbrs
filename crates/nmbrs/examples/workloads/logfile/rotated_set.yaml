@@ -1,0 +1,68 @@
+# The logfile adapter: a rotated log read as one stream, in the order
+# its file names give (SRD-117 §3.2 to §3.4).
+#
+# `fixtures/rotated/` holds one log in three files, as numbered
+# rotation leaves it: `app.log.2`, `app.log.1` and the live `app.log`.
+#
+# `file:` names all three with one pattern. Its decimal-digit group is
+# the ordering key, compared as a number. `order: descending` reads
+# the highest number first, since with numbered rotation that is the
+# oldest file, and the file with no number, the live one, last.
+#
+# The lines are stamped, so the tail works out the format and checks
+# it against that order: no file may start before the file read before
+# it ends. `timestamp: required` makes a log whose format is not
+# recognised an error; the default, `auto`, would go on with a warning.
+#
+# The phase finishes when all seven flush lines of the three files
+# have been read. `logfile_matches_total` is labelled by file, so a
+# report can show how many came from each.
+#
+# The second case points the same workload at `fixtures/misordered/`,
+# whose `app.log.1` is stamped later than its `app.log`. The tail
+# refuses it and reads nothing: history replayed in the wrong order
+# would be wrong under every count.
+#
+# `{workload_dir}` is the directory this file is in. It is written in
+# the mapping form of `file:`, which is also the form that keeps a
+# pattern's own braces.
+#
+#@ case read_in_order
+#@   session cwd
+#@   run
+#@   expect 1 completed, 0 failed
+#@ case files_out_of_order_are_refused
+#@   session cwd
+#@   run logset=misordered
+#@   expect-fail logfile_order
+#@   expect-fail 'app.log.1' is read before 'app.log'
+
+params:
+  # Which fixture set to read.
+  logset: "rotated"
+
+scenarios:
+  default:
+    - read_all
+
+phases:
+  read_all:
+    cycles: 1
+    poll:
+      until: "flushes == 7"
+      interval_ms: 20
+      timeout_ms: 10000
+    ops:
+      look:
+        adapter: logfile
+        log: app
+        file: { dir: "{workload_dir}/fixtures/{logset}", name: 'app\.log(\.(\d+))?' }
+        order: descending
+        start: beginning
+        timestamp: required
+        timezone: UTC
+        rules:
+          flushed: { pattern: "Flushed <rows:u64> rows in <ms:f64>ms" }
+        observe: [flushed]
+        capture:
+          flushes: "/flushed_count"

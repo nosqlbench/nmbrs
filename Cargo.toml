@@ -49,6 +49,7 @@ nmbrs-web = { path = "crates/nmbrs-web", version = "=0.7.0" }
 nmbrs-workload = { path = "crates/nmbrs-workload", version = "=0.7.0" }
 nmbrs-adapter-cql = { path = "crates/nmbrs-adapter-cql", version = "=0.7.0", default-features = false }
 nmbrs-adapter-http = { path = "crates/nmbrs-adapter-http", version = "=0.7.0" }
+nmbrs-adapter-logfile = { path = "crates/nmbrs-adapter-logfile", version = "=0.7.0" }
 nmbrs-adapter-openapi = { path = "crates/nmbrs-adapter-openapi", version = "=0.7.0" }
 nmbrs-adapter-plotter = { path = "crates/nmbrs-adapter-plotter", version = "=0.7.0" }
 nmbrs-adapter-stdout = { path = "crates/nmbrs-adapter-stdout", version = "=0.7.0" }

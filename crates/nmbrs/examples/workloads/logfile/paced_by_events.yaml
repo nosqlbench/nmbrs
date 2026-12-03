@@ -1,0 +1,66 @@
+# The logfile adapter: run one cycle per logged event, and record a
+# field of every event (SRD-117 §4.2, §6).
+#
+# A daemon phase writes `flushed <rows> rows in <ms>ms` lines. The
+# `per_flush` phase has `cycles: 25` and an `await:` op, so it runs
+# once for each of the next 25 flush lines, in the order they were
+# logged. Each cycle's match is that cycle's result: its fields are
+# there to capture, and `flushed_seq` is the match's ordinal.
+#
+# `record:` puts a field of EVERY match into an instrument, whether or
+# not an op is looking: `logfile_flushed_ms` is a histogram of the
+# logged milliseconds, and `logfile_flushed_rows` is the sum of the
+# rows. An op only ever sees one match at a time, so a distribution
+# has to be taken where the matches are.
+#
+# `file:` is written here as a mapping. The name is a pattern, and
+# this one has a decimal-digit group: with several matching files
+# (`flush-1.log`, `flush-2.log`, …) the group gives the order they are
+# read in. As a mapping the pattern keeps its own braces, so a
+# quantifier such as `\d{2}` can be written; as plain text it could
+# not, since braces in a text field are bind points.
+#
+#@ case one_cycle_per_event
+#@   session cwd
+#@   run
+#@   expect 2 completed, 0 failed
+
+params:
+  filename: "logfile_demo/flush-1.log"
+
+scenarios:
+  default:
+    - writer
+    - per_flush
+
+phases:
+  writer:
+    daemon: true
+    adapter: stdout
+    cycles: 1000000
+    rate: 300
+    ops:
+      line:
+        stmt: "flushed {rows} rows in {ms}ms"
+        bindings: |
+          rows := (cycle * 10) + 10
+          ms := mod(cycle, 25) + 1
+
+  per_flush:
+    cycles: 25
+    ops:
+      next_flush:
+        adapter: logfile
+        log: flushes
+        file: { dir: "logfile_demo", name: 'flush-(\d+)\.log' }
+        timestamp: none
+        on_truncate: restart
+        rules:
+          flushed:
+            pattern: "flushed <rows:u64> rows in <ms:u64>ms"
+            record: { ms: histogram, rows: counter }
+        await: flushed
+        timeout: 30s
+        capture:
+          which: "/flushed_seq"
+          rows:  "/flushed_rows"

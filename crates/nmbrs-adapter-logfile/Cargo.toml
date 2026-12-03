@@ -1,0 +1,36 @@
+[package]
+name = "nmbrs-adapter-logfile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Logfile adapter for nmbrs: follows a log and delivers what named rules find as captures, instruments and awaitable events"
+keywords = ["nosqlbench", "workload", "benchmark", "log"]
+categories = ["command-line-utilities", "simulation"]
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+nmbrs-runtime = { workspace = true }
+nmbrs-workload = { workspace = true }
+nmbrs-metrics = { workspace = true }
+inventory = "0.3.24"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The chunk scan (SRD-117 §5.2): one multi-pattern literal pass, with
+# newline searches only around hits.
+memchr = "2"
+aho-corasick = "1"
+regex = "1"
+# Required-literal extraction from a `regex:` rule, and the digit-group
+# analysis of a file-name pattern.
+regex-syntax = "0.8"
+# Latest-match publication without a lock on the reader or the op path.
+arc-swap = "1"
+# `await:` waits on a notification, never on a blocked worker.
+tokio = { version = "1", features = ["sync", "time"] }
+# inotify / kqueue for the change source (SRD-117 §9.5), and `mktime`
+# for stamps that carry no zone.
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
