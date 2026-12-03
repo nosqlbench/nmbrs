@@ -97,7 +97,7 @@ appear in the merged workload**.
 | `params` | map<str, val> | Per-key merge; child wins on conflict; new keys added. |
 | `bindings` | string \| map | **Concat: parent first, child appended.** Child can reference parent-bound names; child can re-bind to shadow per Polydat's lexical-scoping rule (SRD-13c, SRD-13f). |
 | `status_metrics` | list<str> | **Union of parent + child** (concat then dedup, preserving first-occurrence order). |
-| `report` | map<str, section> | **Per-section merge.** Child entry replaces parent's entry of the same name; new entries added; entries the child doesn't mention inherit unchanged. |
+| `report` | map<str, section> | **Per-section merge.** Child entry replaces parent's entry of the same name; new entries added; entries the child doesn't mention inherit unchanged. A child entry whose value is `none` removes the parent's entry (amendment 2026-12-02; the same rule binds an implementation's `report:` into its blueprint, SRD-108). `defaults` and `document` merge per key. |
 | `scenarios` | map<str, tree> | **Per-name whole-entry replace.** Child entry replaces parent's by name; new entries added; entries the child doesn't mention inherit unchanged. The child cannot replace a *sub-node* of a parent scenario — it replaces the whole scenario or leaves it alone. |
 | `phases` | map<str, def> | **Per-name whole-entry replace.** Same rule as `scenarios`. The child cannot override one op within a parent phase — it replaces the whole phase or leaves it alone. |
 | `ops` (top-level, legacy) | map \| list | If both child and parent are map-form: per-name whole-entry replace. If either is list-form: whole-replace (positions are not stable identifiers). |

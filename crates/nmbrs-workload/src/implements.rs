@@ -39,6 +39,16 @@ pub fn bind_implementation(
         .chain(bindings_wire_names(&blueprint.bindings))
         .collect();
 
+    let unconsumed = unconsumed_blocks(&implementation);
+    if !unconsumed.is_empty() {
+        return Err(format!(
+            "implementation declares [{}], which binding does not take — an \
+             implementation provides op bodies, params, bindings, scenarios and \
+             report groups; these belong to the blueprint",
+            unconsumed.join(", ")
+        ));
+    }
+
     let mut unbound: BTreeSet<String> = BTreeSet::new();
     for (phase_name, phase) in &blueprint.phases {
         for op in &phase.ops {
@@ -149,7 +159,65 @@ pub fn bind_implementation(
     concat_bindings(&mut blueprint.bindings, implementation.bindings)
         .map_err(|e| format!("workload-level bindings: {e}"))?;
 
+    // Scenarios: the implementation adds its own, and they may include
+    // the blueprint's. It does not redefine one.
+    let mut collisions: Vec<&String> = implementation
+        .scenarios
+        .keys()
+        .filter(|name| blueprint.scenarios.contains_key(*name))
+        .collect();
+    if !collisions.is_empty() {
+        collisions.sort();
+        return Err(format!(
+            "implementation declares scenario(s) [{}] that the blueprint already \
+             declares — an implementation adds scenarios, and runs one of its own \
+             with scenario=<name>; it does not redefine the blueprint's",
+            collisions
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !implementation.scenarios.is_empty() {
+        blueprint.scenarios.extend(implementation.scenarios);
+        crate::parse::resolve_scenario_includes(&mut blueprint.scenarios)
+            .map_err(|e| format!("implementation scenarios: {e}"))?;
+    }
+    blueprint
+        .scenario_parse_errors
+        .extend(implementation.scenario_parse_errors);
+
+    // Report: merged by group name, the implementation's winning.
+    blueprint
+        .report_warnings
+        .extend(implementation.report_warnings);
+    let unmatched = blueprint
+        .report
+        .merge_child(implementation.report)
+        .map_err(|e| format!("implementation report: {e}"))?;
+    blueprint.report_warnings.extend(unmatched);
+
     Ok(())
+}
+
+/// The top-level blocks an implementation declares that binding does
+/// not take. Every input is acted on or refused, so each is an error.
+fn unconsumed_blocks(implementation: &Workload) -> Vec<&'static str> {
+    let mut blocks = Vec::new();
+    if !implementation.status_metrics.is_empty() {
+        blocks.push("status_metrics");
+    }
+    if !implementation.readouts.is_empty() {
+        blocks.push("readouts");
+    }
+    if implementation.wrappers.is_some() {
+        blocks.push("wrappers");
+    }
+    if !implementation.stop_when.is_empty() {
+        blocks.push("stop_when");
+    }
+    blocks
 }
 
 /// Bind one implementation op into one abstract slot. The slot

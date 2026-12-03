@@ -310,7 +310,7 @@ fn merge(parent: JVal, child: JVal) -> JVal {
 
             ("status_metrics", Some(p)) => union_lists(p, child_val.clone()),
 
-            ("report", Some(p)) => merge_per_name(p, child_val.clone()),
+            ("report", Some(p)) => merge_report(p, child_val.clone()),
             ("scenarios", Some(p)) => merge_per_name(p, child_val.clone()),
             ("phases", Some(p)) => merge_per_name(p, child_val.clone()),
             ("blocks", Some(p)) => merge_per_name(p, child_val.clone()),
@@ -348,6 +348,39 @@ fn merge_per_key(parent: JVal, child: JVal) -> JVal {
 /// identical at this layer).
 fn merge_per_name(parent: JVal, child: JVal) -> JVal {
     merge_per_key(parent, child)
+}
+
+/// Report merge (SRD-72): per group name, with two exceptions. The
+/// `defaults` mapping merges per key, so a child that sets one
+/// default keeps the parent's others. A child group whose value is
+/// `none` removes the parent's group of that name; where the parent
+/// has no such group the `none` is kept, so the report parser can say
+/// that it removed nothing.
+fn merge_report(parent: JVal, child: JVal) -> JVal {
+    let Some(mut p_map) = parent.as_object().cloned() else {
+        return child;
+    };
+    let Some(c_map) = child.as_object() else {
+        return JVal::Object(p_map);
+    };
+    for (k, v) in c_map {
+        let removes = v.as_str().is_some_and(|s| s.trim() == "none");
+        // A replaced group keeps its parent's position; `insert` on a
+        // present key does that, and `shift_remove` closes the gap a
+        // removed group leaves without reordering the rest.
+        match p_map.get(k).cloned() {
+            Some(_) if removes => {
+                p_map.shift_remove(k);
+            }
+            Some(p) if k == "defaults" => {
+                p_map.insert(k.clone(), merge_per_key(p, v.clone()));
+            }
+            _ => {
+                p_map.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    JVal::Object(p_map)
 }
 
 /// Bindings concat: parent's Polydat source emitted first, child's

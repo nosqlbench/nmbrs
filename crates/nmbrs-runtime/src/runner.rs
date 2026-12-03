@@ -1811,27 +1811,13 @@ async fn run_execution(
                 workload_file.as_deref().unwrap_or("<inline>")
             ));
         }
-        let base_dir = (!workload_is_bundled)
-            .then(|| {
-                workload_file
-                    .as_deref()
-                    .map(std::path::Path::new)
-                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            })
-            .flatten();
-        let bundled_origin = workload_is_bundled
-            .then_some(workload_file.as_deref())
-            .flatten();
-        let (mut blueprint, blueprint_id) =
-            load_secondary_workload(&target, &params, base_dir.as_deref(), bundled_origin)?;
-        crate::diag!(
-            crate::observer::LogLevel::Info,
-            "implements: binding '{}' into blueprint '{blueprint_id}'",
-            workload_file.as_deref().unwrap_or("<inline>")
-        );
-        nmbrs_workload::implements::bind_implementation(&mut blueprint, workload)
-            .map_err(|e| format!("implements binding: {e}"))?;
-        workload = blueprint;
+        workload = bind_into_declared_blueprint(
+            workload,
+            &target,
+            workload_file.as_deref(),
+            workload_is_bundled,
+            &params,
+        )?;
     } else if let Some(impl_ref) = impl_param {
         let base_dir = (!workload_is_bundled)
             .then(|| {
@@ -2097,15 +2083,31 @@ async fn run_execution(
         // one in `params:` is how a workload surfaces the knob
         // with a default in `describe workloads` without a
         // textual `{name}` reference.
-        for name in &workload.declared_params {
-            if is_cli_param(name) || adapter_params.contains(name.as_str()) {
-                continue;
-            }
-            if !referenced.contains(name) {
+        // Every offender is named, in sorted order, so one run shows
+        // the whole list and two runs show the same one.
+        let mut unreferenced: Vec<&str> = workload
+            .declared_params
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|name| !is_cli_param(name) && !adapter_params.contains(name))
+            .filter(|name| !referenced.contains(name))
+            .collect();
+        unreferenced.sort_unstable();
+        unreferenced.dedup();
+        match unreferenced.as_slice() {
+            [] => {}
+            [name] => {
                 return Err(format!(
-                    "workload declares param '{name}' but it is never referenced as '{{{}}}' \
-                     in any op, phase, or binding. Remove it or use it.",
-                    name
+                    "workload declares param '{name}' but it is never referenced as \
+                     '{{{name}}}' in any op, phase, scenario, or binding. Remove it or use it."
+                ));
+            }
+            names => {
+                return Err(format!(
+                    "workload declares params [{}] but none of them is ever referenced \
+                     (as '{{name}}' or by bare name) in any op, phase, scenario, or \
+                     binding. Remove them or use them.",
+                    names.join(", ")
                 ));
             }
         }
@@ -5134,6 +5136,24 @@ fn collect_param_references(workload: &nmbrs_workload::model::Workload) -> Param
                             refs.runtime_only_placeholders.insert(name);
                         }
                     }
+                    // The names above are the ones a SOURCE reads as a
+                    // reference. A param is also consumed by a `{name}`
+                    // inside a quoted literal element
+                    // (`src in ["{data_dir}/x"]`), inside a composite
+                    // name within a quoted string, and by the `where:`
+                    // predicate, none of which a source's free names
+                    // include. Scan every string the comprehension tree
+                    // holds (source specs, literal elements, predicates)
+                    // for placeholders; they resolve at runtime, like the
+                    // rest of the comprehension. The tree's serialized
+                    // form reaches all of them, where its canonical text
+                    // does not exist for every shape.
+                    let mut deferred = ParamRefs::default();
+                    if let Ok(tree) = serde_json::to_value(comprehension) {
+                        scan_json_for_refs(&tree, &mut deferred);
+                    }
+                    refs.runtime_only_placeholders.extend(deferred.placeholders);
+                    refs.templates.extend(deferred.templates);
                     scan_scenario_nodes(children, refs);
                 }
                 nmbrs_workload::model::ScenarioNode::DoWhile {
@@ -5931,6 +5951,59 @@ fn format_phase_config_suffix(phase: &nmbrs_workload::model::WorkloadPhase) -> S
         String::new()
     } else {
         format!("({})", parts.join(", "))
+    }
+}
+
+/// Bind an implementation into the blueprint its `implements:` names
+/// (SRD-108), returning the bound workload: the blueprint, with the
+/// implementation's op bodies, params, scenarios and report folded in.
+///
+/// `workload_file` is the implementation's own identity: its path, or
+/// its catalog name when `is_bundled`. The blueprint reference
+/// resolves relative to it, as an `extends:` target does.
+fn bind_into_declared_blueprint(
+    implementation: nmbrs_workload::model::Workload,
+    target: &str,
+    workload_file: Option<&str>,
+    is_bundled: bool,
+    params: &HashMap<String, String>,
+) -> Result<nmbrs_workload::model::Workload, String> {
+    let base_dir = (!is_bundled)
+        .then(|| {
+            workload_file
+                .map(std::path::Path::new)
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        })
+        .flatten();
+    let bundled_origin = is_bundled.then_some(workload_file).flatten();
+    let (mut blueprint, blueprint_id) =
+        load_secondary_workload(target, params, base_dir.as_deref(), bundled_origin)?;
+    crate::diag!(
+        crate::observer::LogLevel::Info,
+        "implements: binding '{}' into blueprint '{blueprint_id}'",
+        workload_file.unwrap_or("<inline>")
+    );
+    nmbrs_workload::implements::bind_implementation(&mut blueprint, implementation)
+        .map_err(|e| format!("implements binding: {e}"))?;
+    Ok(blueprint)
+}
+
+/// Load the workload file at `path` as a run of it would: its
+/// `extends:` chain merged and, when it is an implementation, bound
+/// into its blueprint (SRD-108). Every command that reads a workload's
+/// model reads this, so `nmbrs report workload=<impl>` sees the report
+/// the run of that file rendered.
+pub fn load_bound_workload_from_path(
+    path: &std::path::Path,
+    params: &HashMap<String, String>,
+) -> Result<nmbrs_workload::model::Workload, String> {
+    let workload = nmbrs_workload::parse::parse_workload_from_path(path, params)?;
+    match workload.implements.clone() {
+        Some(target) => {
+            let file = path.to_string_lossy();
+            bind_into_declared_blueprint(workload, &target, Some(file.as_ref()), false, params)
+        }
+        None => Ok(workload),
     }
 }
 

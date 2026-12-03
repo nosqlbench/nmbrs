@@ -76,8 +76,10 @@ phases:
 
 An implementation workload names its blueprint and provides
 concrete bodies keyed by `<phase>.<op>` slot coordinates, using
-the ordinary phase/op shape (only op-level content is legal —
-scaffolding belongs to the blueprint):
+the ordinary phase/op shape (inside `phases:` only op-level
+content is legal — phase scaffolding belongs to the blueprint;
+the implementation's own `scenarios:` and `report:` are covered
+below):
 
 ```yaml
 implements: vector_suite_blueprint
@@ -136,10 +138,90 @@ phases:
 - Both documents may use `extends:` chains; each side resolves
   its own chain first, then binding runs on the merged results.
 
+### Implementation-side scenarios and reports (amendment 2026-12-02, implemented)
+
+An implementation is also where a protocol-specific *use* of a
+blueprint is written down: a matrix of datasets and sizes run
+against one target, with a report shaped for it. Before this
+amendment the binder took only `phases:` and `params:` from the
+implementation and dropped its `scenarios:` and `report:` blocks
+without a word, so such a workload needed a second blueprint file
+that existed only to carry them. Both blocks are now part of the
+binding.
+
+**Scenarios: add, and include.** An implementation may declare
+`scenarios:`. Each is added to the bound workload beside the
+blueprint's:
+
+```yaml
+implements: vector_suite_blueprint
+
+scenarios:
+  matrix:
+    - for: 'ds in ["small", "large"], tier in ["1m", "10m"]'
+      anchor: cell
+      phases:
+        - scenario: search_perf        # a blueprint scenario
+```
+
+- An implementation scenario may include any scenario of the
+  bound workload by name (`scenario: <name>`), the blueprint's or
+  its own, and may name blueprint phases directly. It uses the
+  ordinary scenario grammar: comprehensions, `set:`, `where:`,
+  `anchor:`.
+- A scenario name the blueprint already declares is a load error
+  naming the scenario and both files. An implementation adds
+  scenarios; it does not redefine the blueprint's. (Replacing a
+  scenario is what `extends:` is for, on the blueprint's side of
+  the chain.)
+- The phases stay the blueprint's. An implementation scenario
+  that names a phase the bound workload does not have is the same
+  load error as in any workload.
+- `scenario=<name>` selects among the union. The default scenario
+  stays the blueprint's. An implementation's scenario is run by
+  naming it (`scenario=matrix`). Declaring `default` collides
+  under the rule above like any other name; there is no exception
+  for it and no key that re-points the default.
+
+**Reports: merge by group name.** An implementation may declare
+`report:`. It merges into the blueprint's by the rule SRD-72
+already gives `extends:`:
+
+- a group the blueprint does not have is added, after the
+  blueprint's groups;
+- a group of the same name replaces the blueprint's group whole;
+- `defaults` merges per key, the implementation's value winning;
+- the reserved `document` key (SRD-116) merges per key the same
+  way;
+- a group declared with the value `none` removes the inherited
+  group. An empty string is not a removal: it stays the
+  empty-group warning of SRD-46.
+
+The `none` form applies to `extends:` too, and SRD-72's `report`
+row is amended to say so. It is the one documented way to drop an
+inherited group in either composition.
+
+**The bound workload is the workload.** Every command that takes
+`workload=` and reads the model resolves `implements:` first and
+works on the bound result: `run`, `report`, `describe`, the
+dry-run levels, and tab completion. `nmbrs report workload=<impl>`
+therefore lists and renders the same items, into the same
+directory, as the run of that implementation did. A command that
+reads an implementation file without binding it is a defect.
+
+**Nothing else is taken.** Binding takes an implementation's op
+bodies, `params:`, workload-level `bindings:` (concatenated,
+blueprint first), `scenarios:` and `report:`. Any other top-level
+block it declares (`status_metrics:`, `readouts:`, `wrappers:`,
+`stop_when:`) is a load error naming the block, per the rule that
+every input is acted on or rejected. Whether more of them should bind is
+decided block by block, here, not by letting them through.
+
 ### Where each check lives
 
 | Check | When | Mechanism |
 |---|---|---|
+| implementation scenario name collision, implementation report merge, unconsumed implementation blocks | load (parse) | the binder, structured errors naming the block or scenario and both files |
 | slot coverage (both directions), scaffolding-field rejection, key collisions, `implements:` target identity | load (parse) | the binder, structured errors naming slot coordinates |
 | `yields` names present | load (parse) | slot's bound op must declare each yield as a capture `as`-name (or a standard result wire) |
 | `needs` names available | load (parse) | each need must be a declared param, workload/phase binding output, or cursor of the blueprint |

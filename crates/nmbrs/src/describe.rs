@@ -1877,17 +1877,17 @@ fn describe_wiring_dag(args: &[String]) {
 /// was read.
 fn render_elision_summary(yaml_source: &str, path: &str) -> Result<String, String> {
     use nmbrs_runtime::scope_tree::{ScopeKind, ScopeTree};
-    use nmbrs_workload::parse::{parse_workload, parse_workload_from_path};
+    use nmbrs_workload::parse::parse_workload;
     use std::collections::HashMap;
 
-    // SRD-72: when invoked with a real on-disk file, route
-    // through parse_workload_from_path so `extends:` chains
-    // resolve. Tests pass synthetic literals with fake paths
+    // When invoked with a real on-disk file, load it as a run
+    // would: `extends:` chains merged (SRD-72) and an
+    // implementation bound into its blueprint (SRD-108). Tests pass synthetic literals with fake paths
     // ("test.yaml", "two.yaml") that don't exist on disk; fall
     // back to the in-memory parser there.
     let path_obj = std::path::Path::new(path);
     let workload = if path_obj.is_file() {
-        parse_workload_from_path(path_obj, &HashMap::new())
+        nmbrs_runtime::runner::load_bound_workload_from_path(path_obj, &HashMap::new())
     } else {
         parse_workload(yaml_source, &HashMap::new())
     }
@@ -2415,7 +2415,7 @@ pub fn render_op_description(workload_path: &str, op_name: &str) -> Result<Strin
     if !path.exists() {
         return Err(format!("workload '{resolved}' not found"));
     }
-    let workload = nmbrs_workload::parse::parse_workload_from_path(&path, &HashMap::new())
+    let workload = nmbrs_runtime::runner::load_bound_workload_from_path(&path, &HashMap::new())
         .map_err(|e| format!("parse workload '{}': {e}", path.display()))?;
 
     // Collect every (phase_label, &ParsedOp) pair so we can

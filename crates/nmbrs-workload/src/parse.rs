@@ -69,8 +69,12 @@ pub fn parse_workload(
     let mut scenarios = parse_scenarios(obj.get("scenarios"), &mut scenario_parse_errors);
     // Resolve `scenario: <name>` includes after every scenario
     // has been parsed so forward references work and cycles are
-    // detected with the full graph available.
-    resolve_scenario_includes(&mut scenarios)?;
+    // detected with the full graph available. An implementation's
+    // scenarios may include its blueprint's (SRD-108), which are not
+    // in this document: the binder resolves the union.
+    if obj.get("implements").is_none() {
+        resolve_scenario_includes(&mut scenarios)?;
+    }
 
     let doc_bindings = extract_bindings(obj.get("bindings"));
     let doc_params = extract_value_map(obj.get("params"));
@@ -259,7 +263,16 @@ pub fn parse_workload(
     // returned warnings are stashed on the Workload for
     // strict-mode promotion downstream (SRD-15).
     let (report, report_warnings) = if let Some(val) = obj.get("report") {
-        let parsed = crate::report::parse_report(val).map_err(|e| format!("report: {e}"))?;
+        let mut parsed = crate::report::parse_report(val).map_err(|e| format!("report: {e}"))?;
+        // A group declared `none` removes an inherited group. The
+        // `extends:` merge has already applied the ones that named a
+        // parent's group; an implementation's are applied when it binds
+        // (SRD-108). Any left in a document that binds to nothing
+        // removed nothing.
+        if obj.get("implements").is_none() {
+            let unmatched = parsed.report.drop_removed();
+            parsed.warnings.extend(unmatched);
+        }
         (parsed.report, parsed.warnings)
     } else {
         (crate::report::Report::default(), Vec::new())

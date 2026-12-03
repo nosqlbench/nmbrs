@@ -22,7 +22,7 @@
 //! again.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub mod vocab;
 pub use vocab::{
@@ -57,6 +57,92 @@ impl Report {
         self.items().find(|i| i.name == name)
     }
 
+    /// Merge a child's report into this one, by group name (SRD-72,
+    /// SRD-108): a group this report lacks is appended, a group of the
+    /// same name replaces this report's whole, a group declared `none`
+    /// removes it, and `defaults` merge per directive with the child's
+    /// winning.
+    ///
+    /// Returns warnings: a `none` group that names nothing to remove.
+    /// An item name that ends up declared twice is an error, as it is
+    /// within one document.
+    pub fn merge_child(&mut self, child: Report) -> Result<Vec<String>, String> {
+        let mut warnings = Vec::new();
+        self.defaults.merge_from(&child.defaults);
+        for group in child.groups {
+            let at = self.groups.iter().position(|g| g.name == group.name);
+            match (at, group.removed) {
+                (Some(i), true) => {
+                    self.groups.remove(i);
+                }
+                (None, true) => warnings.push(format!(
+                    "report.{}: `none` removes a group of that name, and none is inherited",
+                    group.name
+                )),
+                (Some(i), false) => self.groups[i] = group,
+                (None, false) => self.groups.push(group),
+            }
+        }
+        self.check_names_and_stamp_order()?;
+        Ok(warnings)
+    }
+
+    /// Drop every group declared `none`, returning a warning for each:
+    /// in a document with nothing to inherit from, such a group removes
+    /// nothing.
+    pub fn drop_removed(&mut self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        self.groups.retain(|g| {
+            if g.removed {
+                warnings.push(format!(
+                    "report.{}: `none` removes a group of that name, and none is inherited",
+                    g.name
+                ));
+            }
+            !g.removed
+        });
+        warnings
+    }
+
+    /// Enforce the one-name-per-item rule across every group, and
+    /// stamp each item's declaration ordinal.
+    ///
+    /// A `file` directive is a scope onto an output file, not a named
+    /// item (SRD-46 §"Shared file targets"), so the same filename in
+    /// two groups is allowed; two labels for one file are not.
+    fn check_names_and_stamp_order(&mut self) -> Result<(), String> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut file_labels: HashMap<String, Option<String>> = HashMap::new();
+        let mut ordinal: usize = 0;
+        for group in &mut self.groups {
+            for item in &mut group.items {
+                if item.kind == Kind::File {
+                    match file_labels.get(&item.name) {
+                        Some(first) if item.label.is_some() && first != &item.label => {
+                            return Err(format!(
+                                "report.{}: file '{}' is labelled {:?} here and {:?} earlier; \
+                                 a file has one label",
+                                group.name, item.name, item.label, first
+                            ));
+                        }
+                        Some(_) => {}
+                        None => {
+                            file_labels.insert(item.name.clone(), item.label.clone());
+                        }
+                    }
+                } else if !seen.insert(item.name.clone()) {
+                    return Err(format!(
+                        "duplicate report item name '{}' (within scope: workload root)",
+                        item.name
+                    ));
+                }
+                item.order = Some(ordinal);
+                ordinal += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve the effective style for one item, walking the
     /// cascade: report defaults → group defaults → item directives.
     pub fn effective_style(&self, group: &ReportGroup, item: &ReportItem) -> Style {
@@ -82,6 +168,12 @@ pub struct ReportGroup {
     /// Items declared in this group, in body declaration order.
     #[serde(default)]
     pub items: Vec<ReportItem>,
+    /// The group was declared with the value `none`: it holds no
+    /// items and exists to remove the group of the same name that a
+    /// parent (`extends:`) or a blueprint (`implements:`) declares.
+    /// [`Report::merge_child`] consumes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
 }
 
 /// One renderable report item — either a plot or a table.
@@ -622,7 +714,6 @@ pub fn parse_report(value: &serde_json::Value) -> Result<ParsedReport, String> {
 
     let mut report = Report::default();
     let mut warnings: Vec<String> = Vec::new();
-    let mut seen_names: HashSet<String> = HashSet::new();
     // Global counter for anonymous text item naming so the
     // round-trip identity (`report.<name>` keys) stays unique
     // across the whole document, not just within one group.
@@ -653,15 +744,16 @@ pub fn parse_report(value: &serde_json::Value) -> Result<ParsedReport, String> {
             }
         };
 
-        let group = parse_group(key, &body, &mut warnings, &mut text_counter)?;
-        for it in &group.items {
-            if !seen_names.insert(it.name.clone()) {
-                return Err(format!(
-                    "duplicate report item name '{}' (within scope: workload root)",
-                    it.name
-                ));
-            }
+        if body.trim() == "none" {
+            report.groups.push(ReportGroup {
+                name: key.to_string(),
+                removed: true,
+                ..ReportGroup::default()
+            });
+            continue;
         }
+
+        let group = parse_group(key, &body, &mut warnings, &mut text_counter)?;
         if group.items.is_empty() {
             warnings.push(format!(
                 "report.{key}: empty group (no `plot` or `table` items)"
@@ -670,17 +762,11 @@ pub fn parse_report(value: &serde_json::Value) -> Result<ParsedReport, String> {
         report.groups.push(group);
     }
 
-    // Stamp the declaration ordinal across the whole block. The
-    // persisted form (`order <n>`) carries it through the db so
-    // `nmbrs report` renders items in declaration order even when
-    // the metadata rows iterate alphabetically by key.
-    let mut ordinal: usize = 0;
-    for group in &mut report.groups {
-        for item in &mut group.items {
-            item.order = Some(ordinal);
-            ordinal += 1;
-        }
-    }
+    // One name per item, and the declaration ordinal across the whole
+    // block. The persisted form (`order <n>`) carries the ordinal
+    // through the db so `nmbrs report` renders items in declaration
+    // order even when the metadata rows iterate alphabetically by key.
+    report.check_names_and_stamp_order()?;
 
     Ok(ParsedReport { report, warnings })
 }
@@ -1230,15 +1316,19 @@ fn try_apply_style_directives(line: &str, style: &mut Style) -> Result<Option<bo
         return Ok(None);
     }
     let mut all_consumed = true;
-    for token in tokenize_directive_line(line) {
+    for (position, token) in tokenize_directive_line(line).into_iter().enumerate() {
         if let Some((k, v)) = token.split_once('=') {
             if STYLE_DIRECTIVE_KEYWORDS.contains(&k) {
                 apply_one_style_kv(k, v, style)?;
             } else {
                 all_consumed = false;
             }
-        } else if STYLE_DIRECTIVE_KEYWORDS.contains(&token.as_str()) {
-            // Bare keyword without value — not yet meaningful.
+        } else if position == 0 && STYLE_DIRECTIVE_KEYWORDS.contains(&token.as_str()) {
+            // A line that OPENS with a bare style keyword is a style
+            // directive missing its value. The same word later on a
+            // line is the body's own: a label named `size` in
+            // `group_by: ds, size` or `by (ds, size)` is not a
+            // directive.
             return Err(format!("style directive `{token}` requires a value"));
         } else {
             all_consumed = false;
