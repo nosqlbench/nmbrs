@@ -101,14 +101,18 @@ what was checked is exactly what is tagged.
    passes it asks for the version, offering the next patch, minor and major
    versions. `cargo ws-release minor`, `patch` or `custom X.Y.Z` names it
    instead; add `--dry-run` to rehearse it. After the gate it runs
-   `cargo ws publish --force '*' --all --exact --allow-branch main` with
+   `cargo ws publish --force '*' --all --exact --no-individual-tags --allow-branch main` with
    the options given, which:
    - versions every crate together, at the version the workspace inherits
      (`[workspace.package] version`);
    - raises every internal requirement under `[workspace.dependencies]` to
      that version, exactly (`--exact`), so a host that updates one nmbrs
      crate gets the others it was built and tested with;
-   - commits `Release <version>`, tags it `v<version>`, and pushes both;
+   - commits `Release <version>`, tags it `v<version>`, and pushes both.
+     That is the only tag: no tag is made per crate. GitHub creates no
+     push event for any tag when more than three are pushed at once, so
+     a release that also pushed one tag per crate started no build for
+     `v<version>`;
    - publishes the crates in dependency order. `xtask` is versioned with
      them and never published.
 3. **If a publish stops** on a crate whose dependency crates.io does not
@@ -116,7 +120,12 @@ what was checked is exactly what is tagged.
    has not caught up with the crate published just before it. Wait a
    minute and publish the rest with `cargo publish -p <crate>`, in
    dependency order.
-4. **Watch the tag build.** The pushed tag starts the `build` workflow,
+4. **Watch the tag build.** A release starts two runs of the `build`
+   workflow: one for the push to `main`, and one for the tag. Only the
+   tag's run publishes. If `gh run list` shows no run whose branch is
+   `v<version>`, the tag started none; start it by hand with
+   `gh workflow run build.yml --ref v<version>`.
+   The pushed tag starts the `build` workflow,
    which attaches the binaries to the GitHub Release and pushes the image
    to GHCR. The crates are already published at this point; a failed
    platform build is fixed forward with a patch release.

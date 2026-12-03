@@ -11,7 +11,7 @@ in = "install --path crates/nmbrs"
 # from their packages, which is half the time, and is what CI runs on
 # everything but a release tag. `cargo ws-release [patch|minor|major|custom X.Y.Z] [--dry-run]`
 # requires a clean main, runs the same checks, and only when they all pass
-# runs `cargo ws publish --force '*' --all --exact --allow-branch main` with
+# runs `cargo ws publish --force '*' --all --exact --no-individual-tags --allow-branch main` with
 # the options given.
 ws-check = ["run", "-q", "-p", "xtask", "--", "gate"]
 ws-release = ["run", "-q", "-p", "xtask", "--", "release"]

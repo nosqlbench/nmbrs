@@ -157,8 +157,17 @@ const GATE: &[Check] = &[
 
 /// The options every release passes to `cargo ws publish`: version
 /// every crate together (`--force '*'`, `--all`), pin the internal
-/// requirements to the released version (`--exact`), and release only
-/// from `main`.
+/// requirements to the released version (`--exact`), release only
+/// from `main`, and tag the release once.
+///
+/// `--no-individual-tags` is what lets the tag start its build. By
+/// default `cargo ws publish` also tags every crate (`<crate>@<version>`)
+/// and pushes them all with the `v<version>` tag, and GitHub creates no
+/// push event for any tag when more than three are pushed at once. The
+/// `v<version>` tag then starts no workflow run, and the steps that
+/// wait on a tag (the full gate, the GitHub Release and its binaries,
+/// the image push to the registry) never run. The crates move in
+/// lockstep, so a tag per crate said nothing the one tag does not.
 const PUBLISH: &[&str] = &[
     "ws",
     "publish",
@@ -166,6 +175,7 @@ const PUBLISH: &[&str] = &[
     "*",
     "--all",
     "--exact",
+    "--no-individual-tags",
     "--allow-branch",
     RELEASE_BRANCH,
 ];
