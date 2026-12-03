@@ -57,6 +57,68 @@ CLI override: `nmbrs run ... concurrency=200` replaces the
 effective concurrency for every block that hasn't overridden
 it locally.
 
+### A param's type is its declared default's (amendment 2026-12-02)
+
+A param's type is read from its declared default, and that type
+holds wherever the param is used. Two consequences:
+
+1. **Overrides are coerced to it** (shipped). `max_size=10m`
+   against a default of `1000000` is the integer 10,000,000. An
+   override of a param whose default is a string is left as
+   written, so a profile named `100m` stays a name.
+2. **A reference keeps it** (true from polydat 0.13.1). A param
+   whose default is a string is a string
+   at every point it is read, including a comprehension source.
+   Before 0.13.0, `lt in {load_timeout_{size}}` substituted the
+   param's *text* into the source, the text `30m` was then typed as
+   a literal, and a suffixed number arrived where a string was
+   declared:
+
+   ```text
+   type mismatch writing to slot 'bt': expected Str, got F64
+   ```
+
+   The rule: a placeholder that is a whole element of a source
+   (`{name}`, including a composed name such as
+   `{load_timeout_{size}}`) is a reference to that param and
+   carries its value and type. Text substitution happens only
+   where the placeholder is part of a larger token or inside a
+   quoted string.
+
+A magnitude or duration suffix therefore makes a number only of a
+value whose param is declared numeric, or of a literal the author
+wrote in a numeric position. It never re-types a string param.
+
+Comprehension sources are evaluated by polydat (SRD-18c ownership
+note), so the second consequence was put to polydat on 2026-12-02
+and answered in polydat 0.13.0 (comprehension spec §3.1.5).
+nmbrs builds on 0.13.1. Against a scope holding
+`load_timeout_1m: str = "30m"` and `load_timeout_10m: str = "2.5h"`:
+
+| Source | `lt` under 0.12.0 | `lt` under 0.13.1 |
+|---|---|---|
+| `lt in load_timeout_1m` (bare reference) | `Str("30m")` | `Str("30m")` |
+| `lt in {load_timeout_1m}` | `F64(0.03)` | `Str("30m")` |
+| `lt in {load_timeout_{size}}`, `size` = `1m`, `10m` | `F64(0.03)`, then `Str("2.5h")` | `Str("30m")`, then `Str("2.5h")` |
+| `lt in [{load_timeout_1m}]` | `F64(0.03)` | `Str("30m")` |
+| `lt in [{load_timeout_{size}}]` | error: list element `2.5h` failed to evaluate | `Str("30m")`, then `Str("2.5h")` |
+
+The bare name and the whole placeholder are now the same
+reference, as a whole source or as a list element, and a composed
+name is the way to look a param up by an iteration variable.
+
+0.13.0 alone had the list-element rows wrong: the traversal bound
+the value with its type, but the synthesis-time inference nmbrs
+declares the element's slot from (`pre_evaluate_clause`) still read
+the element as text, and the run was refused with
+`type mismatch writing to slot`. Reported 2026-12-02, corrected in
+0.13.1.
+
+The released 0.6.0 workloads predate the rule: the vector suite's
+`profile in {fknn_profile}` bound `fknn_profile=1m` as the number
+0.001 and named the table `vsuite_<tag>_0.001`. The suite now
+writes the bare name, which is right under either polydat.
+
 ### Explicit layering with Polydat helpers
 
 Closest-wins covers the common case, but workloads sometimes

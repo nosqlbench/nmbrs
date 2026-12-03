@@ -288,7 +288,7 @@ scenarios:
   # No schema/rampup; reuses fknn_default populated by a prior
   # `test_fknn` run.
   query_sweep:
-    - for: "profile in {fknn_profile}, table in fknn_{profile}"
+    - for: "profile in fknn_profile, table in fknn_{profile}"
       phases:
         # Iter-var names here don't collide with any workload param
         # (rerank_k_strategy / pruning_strategy aren't declared in
@@ -319,7 +319,7 @@ scenarios:
     # resolve `{dataset}:{profile}` in their `dataset_prebuffer(...)`
     # init-binding. Single-element iter — `fknn_profile` is a
     # workload param with a literal default.
-    - for: "profile in {fknn_profile}"
+    - for: "profile in fknn_profile"
       phases:
         # ── Hard reset ───────────────────────────────────────────
         #

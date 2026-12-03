@@ -181,7 +181,7 @@ extraction-invariant), so JIT extraction cannot perturb the set.
   class of bugs by hand.
 - No cross-session provenance (unchanged from SRD-106).
 - No per-param precision for scenario-comprehension sources
-  (`for: profile in {fknn_profile}`): a param change there
+  (`for: profile in fknn_profile`): a param change there
   changes the COORDS, which is a different identity row already —
   today's semantics stand.
 - Sweep knobs that are `dimensions:`/sweep cells stay per-cell

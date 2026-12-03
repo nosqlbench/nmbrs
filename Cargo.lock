@@ -3632,9 +3632,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pin-utils"
@@ -3718,9 +3718,9 @@ dependencies = [
 
 [[package]]
 name = "polydat"
-version = "0.12.0"
+version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9958535ad108cf965a66f233fb8e4ad97cd5fa95eae358c376e7aae47355dee5"
+checksum = "61747896f5ce1a7c0ca84f4ebe16c13f4becc12638a628be040bf183d21b483c"
 dependencies = [
  "clap",
  "polydat-core",
@@ -3733,9 +3733,9 @@ dependencies = [
 
 [[package]]
 name = "polydat-core"
-version = "0.12.0"
+version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb76058facefb352a873a3be4b3ece4be354c2ba17d525bedeb7b0157549c8a4"
+checksum = "fcb19baff20f48cf6ec18121000689b6150768a8f333bee0b5c647e974fa227e"
 dependencies = [
  "base64 0.22.1",
  "cranelift-codegen",
@@ -3763,9 +3763,9 @@ dependencies = [
 
 [[package]]
 name = "polydat-derive"
-version = "0.12.0"
+version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "743db34bc13d463a36e1715e1031eeab7e828928214713796440ba625e04949b"
+checksum = "7f55d136db6b71f4514e8ee99722471c4411c9b5bec39c3b02355bc4f80bbc33"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3774,9 +3774,9 @@ dependencies = [
 
 [[package]]
 name = "polydat-grammar"
-version = "0.12.0"
+version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e27bb33091ac1ae84a09728ffcc539f7ba323eacf7a8501599f0ca53c5499201"
+checksum = "8bf2bf2ef3f278f82e4e8d6c721d3a4605020dfef7d66d674abc51bbc60ad817"
 dependencies = [
  "layout-rs",
  "serde",
@@ -3786,9 +3786,9 @@ dependencies = [
 
 [[package]]
 name = "polydat-nodes"
-version = "0.12.0"
+version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0141cd0b3d30551ac0c150db0ce0f48529996428394bbeee9e66b05715ae992"
+checksum = "06e169d6910a66ee9c7f9111fb8746a25386d4b9a3862e64a2c70b60d9914a7f"
 dependencies = [
  "base64 0.22.1",
  "data-encoding",

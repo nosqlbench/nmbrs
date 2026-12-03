@@ -266,7 +266,7 @@ scenarios:
 
   test_fknn:
     - tune_cluster
-    - for: "profile in {fknn_profile}, table in fknn_{profile}"
+    - for: "profile in fknn_profile, table in fknn_{profile}"
       phases:
         - teardown
         - schema

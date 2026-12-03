@@ -43,7 +43,7 @@ openapi = ["dep:nmbrs-adapter-openapi", "dep:openapiv3"]
 flamegraph = ["nmbrs-runtime/flamegraph"]
 
 [dependencies]
-polydat = "0.12.0"
+polydat = "0.13.1"
 # The sqlite metrics-access backend now lives in nmbrs-metrics (SRD-86
 # §"The metric-reader surface"); the CLI locates it via the queryapi.
 nmbrs-metrics = { workspace = true, features = ["sqlite"] }
@@ -114,7 +114,7 @@ regex = "1"
 # The small predicated dataset vectordata embeds, reached through
 # polydat: the fixture `vector_predicated_workload` runs the predicated
 # blueprint over (SRD-115).
-polydat = { version = "0.12.0", features = ["vectordata-fixtures"] }
+polydat = { version = "0.13.1", features = ["vectordata-fixtures"] }
 # SRD-100 P2 — the `tui_display_harness` example builds a
 # `PhaseRenderHandle` (whose `memo` is an `ArcSwap<String>`) to drive the
 # consumer-side status fold without a real activity.

@@ -246,7 +246,7 @@ scenarios:
   traverse:
     - connect
     # Shared measured target + its non-destructive sections.
-    - for: "profile in {fknn_profile}, table in vsuite_{dataset_tag}_{profile}"
+    - for: "profile in fknn_profile, table in vsuite_{dataset_tag}_{profile}"
       phases:
         - schema
         - load_train
@@ -269,7 +269,7 @@ scenarios:
             - filtered_probe
     # Streaming (own namespace; teardown resets it so the staged
     # fractions mean what they say on a fresh pass).
-    - for: "profile in {fknn_profile}, table in vsuite_stream_{dataset_tag}_{profile}"
+    - for: "profile in fknn_profile, table in vsuite_stream_{dataset_tag}_{profile}"
       phases:
         - teardown
         - schema
@@ -282,7 +282,7 @@ scenarios:
         - await_index
         - serial_probe
     # Churn (own namespace with its own idempotent load chain).
-    - for: "profile in {fknn_profile}, table in vsuite_churn_{dataset_tag}_{profile}"
+    - for: "profile in fknn_profile, table in vsuite_churn_{dataset_tag}_{profile}"
       phases:
         - schema
         - load_train
@@ -291,7 +291,7 @@ scenarios:
         - churn_delete
         - churn_probe
     # Capacity last: destructive to its namespace and unbounded.
-    - for: "profile in {fknn_profile}, table in vsuite_cap_{dataset_tag}_{profile}"
+    - for: "profile in fknn_profile, table in vsuite_cap_{dataset_tag}_{profile}"
       phases:
         - teardown
         - schema
@@ -300,7 +300,7 @@ scenarios:
   # ── Capacity ───────────────────────────────────────────────────
   capacity:
     - connect
-    - for: "profile in {fknn_profile}, table in vsuite_cap_{dataset_tag}_{profile}"
+    - for: "profile in fknn_profile, table in vsuite_cap_{dataset_tag}_{profile}"
       phases:
         - teardown
         - schema
@@ -310,7 +310,7 @@ scenarios:
   # is the indexed-readiness delay) ──────────────────────────────
   load_build:
     - connect
-    - for: "profile in {fknn_profile}, table in vsuite_{dataset_tag}_{profile}"
+    - for: "profile in fknn_profile, table in vsuite_{dataset_tag}_{profile}"
       phases:
         - teardown
         - schema
@@ -321,7 +321,7 @@ scenarios:
   # quiesced target FIRST, then the sweep) ───────────────────────
   search_perf:
     - connect
-    - for: "profile in {fknn_profile}, table in vsuite_{dataset_tag}_{profile}"
+    - for: "profile in fknn_profile, table in vsuite_{dataset_tag}_{profile}"
       phases:
         - teardown
         - schema
@@ -353,7 +353,7 @@ scenarios:
   # to full extent, builds, and probes the settled index. ────────
   streaming:
     - connect
-    - for: "profile in {fknn_profile}, table in vsuite_stream_{dataset_tag}_{profile}"
+    - for: "profile in fknn_profile, table in vsuite_stream_{dataset_tag}_{profile}"
       phases:
         - teardown
         - schema
@@ -371,7 +371,7 @@ scenarios:
   # (restart / idle window) per the protocol's target-side contract.
   cold_warm:
     - connect
-    - for: "profile in {fknn_profile}, table in vsuite_{dataset_tag}_{profile}"
+    - for: "profile in fknn_profile, table in vsuite_{dataset_tag}_{profile}"
       phases:
         - cold_probe
         - warm_probe
@@ -386,7 +386,7 @@ scenarios:
   # filtered grid's.
   recall_audit:
     - connect
-    - for: "profile in {fknn_profile}, table in vsuite_audit_{dataset_tag}_{profile}"
+    - for: "profile in fknn_profile, table in vsuite_audit_{dataset_tag}_{profile}"
       phases:
         - schema
         - fknn_rampup_data
@@ -410,7 +410,7 @@ scenarios:
   # ─────────────────────────────────────────────────
   churn:
     - connect
-    - for: "profile in {fknn_profile}, table in vsuite_churn_{dataset_tag}_{profile}"
+    - for: "profile in fknn_profile, table in vsuite_churn_{dataset_tag}_{profile}"
       phases:
         - schema
         - load_train
