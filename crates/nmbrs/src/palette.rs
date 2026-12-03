@@ -105,15 +105,20 @@ pub const PALETTES: &[(&str, Palette)] = &[
     ),
     (
         "wong",
+        // The eight Okabe-Ito colours, ordered for charts: blue and
+        // orange lead, so one series and two series read as colour;
+        // black comes last, where it marks an eighth series and is
+        // never the default ink of a single line. Yellow, the weakest
+        // on a white background, sits just ahead of it.
         &[
-            (0, 0, 0),
-            (230, 159, 0),
-            (86, 180, 233),
-            (0, 158, 115),
-            (240, 228, 66),
             (0, 114, 178),
+            (230, 159, 0),
+            (0, 158, 115),
             (213, 94, 0),
             (204, 121, 167),
+            (86, 180, 233),
+            (240, 228, 66),
+            (0, 0, 0),
         ],
     ),
 ];

@@ -98,9 +98,11 @@ pub fn list_workload_summary_names(workload_path: &Path) -> Vec<String> {
 /// `(name, spec_text)` pairs for every `table` item, in
 /// declaration order (SRD-46).
 fn load_workload_summaries(path: &Path) -> Result<Vec<(String, String)>, String> {
-    let workload =
-        nmbrs_workload::parse::parse_workload_from_path(path, &std::collections::HashMap::new())
-            .map_err(|e| format!("parse: {e}"))?;
+    let workload = nmbrs_runtime::runner::load_bound_workload_from_path(
+        path,
+        &std::collections::HashMap::new(),
+    )
+    .map_err(|e| format!("parse: {e}"))?;
     let entries: Vec<(String, String)> = workload
         .report
         .items()
@@ -446,12 +448,12 @@ fn render_metricsql_table(
             if name_l.contains("pct") || name_l.contains("percent") || name_l.contains("ratio") {
                 return None;
             }
-            let max_abs = by_group
-                .values()
-                .filter_map(|row| row[idx])
-                .filter(|v| v.is_finite())
-                .fold(0.0_f64, |m, v| m.max(v.abs()));
-            SiScale::for_max(max_abs)
+            // The prefix is chosen from the column's SMALLEST non-zero
+            // magnitude, so every cell reads as at least 1 in it. Chosen
+            // from the largest, a column holding 232 and 5796 became
+            // `0.232 K` beside `5.796 K`; now it is left unscaled, and
+            // one holding 12,000 and 480,000 still reads in K.
+            SiScale::for_cells(by_group.values().filter_map(|row| row[idx]))
         })
         .collect();
     let column_secs: Vec<bool> = cfg
@@ -508,6 +510,10 @@ fn render_metricsql_table(
                 return format!("{name} (UTC)");
             }
             match unit {
+                // The unit is shown once: a column already named for
+                // the unit it is displayed in (`serial_p99_ms`, in ms)
+                // does not get it a second time.
+                Some(u) if name_states_unit(&name, u.symbol) => name,
                 Some(u) => format!("{name} ({})", u.symbol),
                 None => match (column_secs[idx], column_si[idx]) {
                     (true, _) => format!("{name} (h:m:s)"),
@@ -754,6 +760,21 @@ fn is_seconds_domain_query(expr: &str) -> bool {
     false
 }
 
+/// Whether a column's name already ends in the unit it is displayed
+/// in: `p99_ms` for `ms`, `load_s` or `load_seconds` for `s`,
+/// `wait_us` for `µs`.
+fn name_states_unit(name: &str, symbol: &str) -> bool {
+    let suffixes: &[&str] = match symbol {
+        "s" => &["_s", "_sec", "_secs", "_seconds"],
+        "ms" => &["_ms", "_millis"],
+        "µs" => &["_us", "_micros"],
+        "ns" => &["_ns", "_nanos"],
+        _ => &[],
+    };
+    let lower = name.to_ascii_lowercase();
+    suffixes.iter().any(|suffix| lower.ends_with(suffix))
+}
+
 /// A magnitude shared by every cell in one column.
 ///
 /// Chosen from the column's largest value and then applied to ALL of its rows,
@@ -769,6 +790,16 @@ struct SiScale {
 }
 
 impl SiScale {
+    /// The prefix for a column of cells: the one its smallest non-zero
+    /// magnitude reaches, so every cell reads as at least 1 in it.
+    /// A column whose smallest value is under a thousand is not scaled.
+    fn for_cells(cells: impl Iterator<Item = f64>) -> Option<Self> {
+        let min_nonzero_abs = cells
+            .filter(|v| v.is_finite() && *v != 0.0)
+            .fold(f64::INFINITY, |m, v| m.min(v.abs()));
+        Self::for_max(min_nonzero_abs)
+    }
+
     fn for_max(max_abs: f64) -> Option<Self> {
         // Below a thousand there is nothing to gain: the number is already
         // readable and a suffix would only add a decimal point.
@@ -1607,6 +1638,42 @@ mod tests {
     /// A value already in seconds needs a time scale, not an SI one: the duration
     /// machinery elsewhere assumes nanoseconds, and SI alone renders a compaction
     /// that has run 2000 seconds as "2.00 (K)" — kiloseconds.
+    /// A prefix is used only when every cell reads as at least 1 in it.
+    #[test]
+    fn a_column_is_scaled_by_its_smallest_value() {
+        // 232 QPS at one level and 5796 at another: unscaled, not
+        // `0.232 K` beside `5.796 K`.
+        assert!(SiScale::for_cells([232.4, 5796.0].into_iter()).is_none());
+        assert_eq!(
+            SiScale::for_cells([12_000.0, 480_000.0].into_iter())
+                .unwrap()
+                .symbol,
+            "K"
+        );
+        // A zero cell does not hold the whole column unscaled.
+        assert_eq!(
+            SiScale::for_cells([0.0, 2_000_000.0, 3_500_000.0].into_iter())
+                .unwrap()
+                .symbol,
+            "M"
+        );
+        assert!(SiScale::for_cells(std::iter::empty()).is_none());
+    }
+
+    /// A column named for the unit it is displayed in shows it once.
+    #[test]
+    fn a_unit_in_the_column_name_is_not_repeated() {
+        assert!(name_states_unit("serial_p99_ms", "ms"));
+        assert!(name_states_unit("load_duration_s", "s"));
+        assert!(name_states_unit("insert_seconds", "s"));
+        assert!(name_states_unit("wait_us", "µs"));
+        // Displayed in another unit than the name states: the unit shows.
+        assert!(!name_states_unit("serial_p99_ms", "µs"));
+        assert!(!name_states_unit("latency", "ms"));
+        // `_s` is a suffix, not any trailing `s`.
+        assert!(!name_states_unit("rows", "s"));
+    }
+
     #[test]
     fn seconds_domain_columns_scale_as_time() {
         // A clock, not a scaled number: "4.50 (min)" makes the reader convert, and

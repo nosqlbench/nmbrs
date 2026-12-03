@@ -46,6 +46,7 @@ Contract" for the load-bearing version of this commitment.
 | Depth | Compiles? | Resolves for_each? | Builds SceneTree? | Runs cycles? | Creates adapters? |
 |-------|-----------|-------------------|-------------------|--------------|-------------------|
 | `phase` | Yes | Yes | Yes | No | No |
+| `op` | Yes | Yes | Yes | No | **Yes (real)** |
 | `cycle` | Yes | Yes | Yes | Yes (dry-run adapter) | Dry-run only |
 | `full` | Yes | Yes | Yes | Yes | Yes (normal) |
 
@@ -57,6 +58,18 @@ Contract" for the load-bearing version of this commitment.
   before creating adapters or running cycles. This is the
   depth pre-map runs at. Use for compile-time validation, GK
   explanation, and TUI plan-preview.
+
+- **`op`**: everything `phase` does, then builds each phase's
+  op dispensers. **This depth is not offline.** Building a
+  dispenser constructs the real adapter: it opens sessions to the
+  configured target, prepares statements there, and reads the
+  datasets the ops bind (a prebuffered dataset is fetched in
+  full). No op is executed. Use it to prove that statements
+  prepare and data resolves against a real target; use `phase`
+  for a check that touches nothing. Every adapter names the
+  target it opens before it opens it (the CQL adapter logs
+  `cql: opening a session to hosts=… port=… keyspace=…`), so a
+  dry run that reached a target says which.
 
 - **`cycle`**: enters `run_phase`, builds the wrapper stack with
   the **dryrun wrapper** at the leaf instead of the real adapter

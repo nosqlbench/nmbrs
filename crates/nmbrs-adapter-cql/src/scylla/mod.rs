@@ -72,6 +72,7 @@ pub struct ScyllaCqlAdapter {
 
 impl ScyllaCqlAdapter {
     pub async fn connect(config: &CqlConfig) -> Result<Self, String> {
+        config.announce_connect("scylla");
         let consistency = to_scylla_consistency(config.consistency);
 
         let mut builder = SessionBuilder::new();

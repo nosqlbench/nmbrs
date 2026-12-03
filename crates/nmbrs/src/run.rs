@@ -183,6 +183,12 @@ pub async fn run_command(args: &[String]) {
     // regardless of what the user asked for, with a log line
     // explaining the override.
     let user_tui = params.get("tui").map(|s| s.as_str());
+    if let Some(req) = user_tui
+        && let Err(e) = crate::completion::validate_tui_mode(req)
+    {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
     let tui_mode: &str = if adapter_pref == nmbrs_runtime::adapter::DisplayPreference::Off {
         if let Some(req) = user_tui
             && req != "off"
@@ -768,11 +774,30 @@ fn print_post_run_reports(
 /// `phase_count`, `scenario_count`, `workload_file`,
 /// `adapter`).
 fn auto_inject_details(session_dir: &std::path::Path) {
-    let db_path = session_dir.join("metrics.db");
+    inject_run_details(&session_dir.join("metrics.db"), session_dir, &[], true);
+}
+
+/// Write the Run Details section, from the facts the session stored,
+/// as the first section of every report file under `out_dir`: the
+/// default `summary.md`, each file a persisted report item targets,
+/// and each of `also_files` (the targets of a report being rendered
+/// now, which the persisted items may not name).
+///
+/// A re-render calls this as the run does, so a re-rendered file
+/// carries the same block. A file that does not exist is not created,
+/// except `summary.md` when `create_summary` is set, which the run's
+/// own render does: every session has one.
+pub(crate) fn inject_run_details(
+    db_path: &std::path::Path,
+    out_dir: &std::path::Path,
+    also_files: &[String],
+    create_summary: bool,
+) {
+    let session_dir = out_dir;
     if !db_path.exists() {
         return;
     }
-    let conn = match rusqlite::Connection::open(&db_path) {
+    let conn = match rusqlite::Connection::open(db_path) {
         Ok(c) => c,
         Err(_) => return,
     };
@@ -833,8 +858,14 @@ fn auto_inject_details(session_dir: &std::path::Path) {
         }
     }
 
+    files.extend(also_files.iter().cloned());
+
     for f in &files {
         let path = session_dir.join(f);
+        // A target that no item rendered into is not a report file.
+        if !path.exists() && !(create_summary && f == "summary.md") {
+            continue;
+        }
         if let Err(e) =
             crate::report::write_named_section_first(&path, "run_details", "Run Details", &body)
         {

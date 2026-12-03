@@ -348,7 +348,7 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
                     std::process::exit(2);
                 }
                 Some(p) => {
-                    match nmbrs_workload::parse::parse_workload_from_path(
+                    match nmbrs_runtime::runner::load_bound_workload_from_path(
                         p,
                         &std::collections::HashMap::new(),
                     )
@@ -431,6 +431,17 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
             }
         }
     };
+
+    // Run Details is written on every render, from the session's stored
+    // facts, into each file this report targets: a re-rendered file
+    // carries the block the run's own render gave it (SRD-46).
+    {
+        let db = session_db
+            .clone()
+            .unwrap_or_else(|| session_root.join("metrics.db"));
+        let targets: Vec<String> = items.iter().filter_map(|i| i.target_file.clone()).collect();
+        crate::run::inject_run_details(&db, &output_root, &targets, false);
+    }
 
     // Closing file inventory: everything new or modified under the
     // output root since dispatch (index.md excluded — it is rewritten
@@ -1423,7 +1434,11 @@ pub(crate) fn resolve_items(
         if !resolved.exists() {
             return Err(format!("workload '{}' not found", resolved.display()));
         }
-        let workload = nmbrs_workload::parse::parse_workload_from_path(
+        // The workload a report reads is the bound workload: an
+        // implementation is resolved into its blueprint exactly as
+        // `nmbrs run` resolves it (SRD-108), so the items are the ones
+        // the run of this same file rendered.
+        let workload = nmbrs_runtime::runner::load_bound_workload_from_path(
             &resolved,
             &std::collections::HashMap::new(),
         )?;

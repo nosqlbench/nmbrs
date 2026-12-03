@@ -79,6 +79,47 @@ Plus management subcommands:
 There are no top-level `nmbrs plot` / `nmbrs table` commands; the
 kind-filtered forms are `nmbrs report plot|table` (SRD-46). No aliases.
 
+### 2.0 Amendment 2026-12-02 (bound workload, Run Details and directive help implemented; `--out`, `--clean`, `--to html` and `stat` are not)
+
+**The workload a report reads is the bound workload.** When
+`workload=` names an implementation, `nmbrs report` resolves its
+`implements:` and `extends:` chains exactly as `nmbrs run` does
+and reads the report of the result (SRD-108). The items listed and
+the files written are those of the run of that same file.
+
+**One output location per report.** A workload's declared report
+renders into the session directory, the same directory the run's
+automatic rendering wrote to, whichever of its files is named
+(blueprint or implementation) and whether or not one is named. A
+*synthesized* report (SRD-113, a workload with no `report:` block)
+keeps its own `report/` subdirectory, as before. The two were
+confused only because an unbound implementation looked like a
+workload with no report. Single-item scratch renders keep
+`scratch/` (§5.1).
+
+**Run Details on every render.** The Run Details block is written
+from the session's stored facts on a re-render as on the run.
+
+**New flags**, on `all`, `<glob>`, `figure` and the kind forms:
+
+| Flag | Effect |
+| --- | --- |
+| `--out <dir>` | Write the rendering into `<dir>` and leave the session directory untouched. The directory is created; existing files in it that this render does not write are left alone. |
+| `--clean` | Before rendering, remove this session's report artifacts that the current report no longer declares, printing each path. Only files recorded in the session's report manifest are candidates: the metrics database, logs, checkpoints and anything nmbrs did not render are never touched. With `--out`, it applies to `<dir>` and that directory's own manifest. |
+| `--to html` | The HTML destination of SRD-116 §7, beside the existing `--to` vocabulary. |
+
+The manifest is `report_manifest.json` in the directory rendered
+into: the path and item name of every file a render wrote. Each
+render rewrites it. A session rendered before the manifest existed
+has none, and `--clean` on it removes nothing and says why.
+
+**A `stat` kind** joins the table above (`nmbrs report stat <name>
+…`), per SRD-116 §4.
+
+**Help is the grammar.** `nmbrs report <kind> --help` lists every
+directive the kind accepts, with values and one line each, from the
+vocabulary table of §3. Usage alone is not help.
+
 ### 2.1 Component-name positional
 
 Every render subcommand takes the component **name** as a

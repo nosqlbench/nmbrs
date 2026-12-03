@@ -470,6 +470,7 @@ fn process_resource_snapshot() -> String {
 
 impl CqlAdapter {
     pub async fn connect(config: &CqlConfig) -> Result<Self, String> {
+        config.announce_connect("cassandra-cpp");
         let mut cluster = cass::Cluster::default();
         cluster
             .set_contact_points(&config.hosts)

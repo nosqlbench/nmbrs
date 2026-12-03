@@ -5004,14 +5004,14 @@ fn render_plot(
         if log && min > 0.0 {
             min / 1.05
         } else {
-            min - ((max - min) * 0.05).max(1e-9)
+            min - linear_axis_pad(min, max)
         }
     };
     let pad_hi = |min: f64, max: f64, log: bool| -> f64 {
         if log && max > 0.0 {
             max * 1.05
         } else {
-            max + ((max - min) * 0.05).max(1e-9)
+            max + linear_axis_pad(min, max)
         }
     };
     let x_lo = opts.x_min.unwrap_or_else(|| pad_lo(x_min, x_max, x_log));
@@ -7261,9 +7261,46 @@ fn strip_line_comments(s: &str) -> String {
     out
 }
 
+/// How far a linear axis extends past its data on each side.
+///
+/// Ordinarily 5% of the data's span. Flat or nearly flat data (a span
+/// under one part in a thousand of its magnitude) would give an axis
+/// so narrow that every tick prints the same number, so it is given a
+/// span of 1% of the magnitude around the data: recall of 0.99836 at
+/// every level draws on an axis from about 0.9934 to 1.0034. Data
+/// that is all zero gets one unit either side.
+fn linear_axis_pad(min: f64, max: f64) -> f64 {
+    let span = max - min;
+    let magnitude = min.abs().max(max.abs());
+    if magnitude == 0.0 {
+        1.0
+    } else if span < magnitude * 1e-3 {
+        magnitude * 0.005
+    } else {
+        span * 0.05
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Flat data keeps an axis wide enough for its ticks to differ.
+    #[test]
+    fn a_flat_series_gets_a_readable_axis() {
+        // Recall of 0.99836 at every level.
+        let pad = linear_axis_pad(0.99836, 0.99836);
+        assert!((pad - 0.0049918).abs() < 1e-9, "{pad}");
+        // Nearly flat counts the same way.
+        assert!(linear_axis_pad(1000.0, 1000.5) >= 5.0);
+        // Ordinary data keeps the 5% margin.
+        assert!((linear_axis_pad(0.0, 200.0) - 10.0).abs() < 1e-12);
+        assert!((linear_axis_pad(100.0, 200.0) - 5.0).abs() < 1e-12);
+        // All zero: one unit either side.
+        assert_eq!(linear_axis_pad(0.0, 0.0), 1.0);
+        // Negative data is judged by magnitude.
+        assert!(linear_axis_pad(-5.0, -5.0) > 0.0);
+    }
 
     #[test]
     fn report_query_coalesces_across_executions() {

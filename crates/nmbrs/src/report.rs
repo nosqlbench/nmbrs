@@ -194,17 +194,17 @@ pub fn write_named_section_first(
         // Insert after the first `# ` doc-header block (which
         // may span multiple lines until a blank line) and
         // before the first `## ` section.
-        let insertion = current
-            .find("\n## ")
-            .map(|p| p + 1) // land on the `#` of the heading
-            .or_else(|| {
-                current.find("\n# ").and({
-                    // no `## ` yet — append after the header
-                    // paragraph (look for the second `\n\n`)
-                    None
-                })
-            })
-            .unwrap_or(current.len());
+        // A section is its anchor line and then its heading, so the
+        // first section starts at whichever of the two comes first.
+        // Landing on the heading alone would put the new section
+        // between another section's anchor and that section's
+        // heading, leaving the anchor pointing at this one.
+        let first_heading = current.find("\n## ").map(|p| p + 1);
+        let first_anchor = current.find("\n<a id=\"").map(|p| p + 1);
+        let insertion = match (first_anchor, first_heading) {
+            (Some(a), Some(h)) => a.min(h),
+            (a, h) => a.or(h).unwrap_or(current.len()),
+        };
         // Step back to the start of any blank-line padding so
         // the new section is preceded by exactly one blank.
         let mut prefix = current[..insertion].to_string();
@@ -668,6 +668,43 @@ mod tests {
     }
 
     use super::*;
+
+    /// A section forced first goes ahead of the existing first
+    /// section's anchor, not between that anchor and its heading.
+    #[test]
+    fn a_first_section_does_not_split_an_anchor_from_its_heading() {
+        let dir =
+            std::env::temp_dir().join(format!("nmbrs_report_first_section_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.md");
+        write_named_section(
+            &path,
+            "by_round",
+            "By Round",
+            "| round |\n",
+            WriteMode::Update,
+        )
+        .unwrap();
+        write_named_section_first(&path, "run_details", "Run Details", "| Field |\n").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let details = text
+            .find("<a id=\"run_details\"></a>\n## Run Details")
+            .unwrap();
+        let round = text.find("<a id=\"by_round\"></a>\n## By Round").unwrap();
+        assert!(details < round, "{text}");
+        // Upserting the other section again leaves one copy of each.
+        write_named_section(
+            &path,
+            "by_round",
+            "By Round",
+            "| round | again |\n",
+            WriteMode::Update,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("## By Round").count(), 1, "{text}");
+        assert_eq!(text.matches("## Run Details").count(), 1, "{text}");
+    }
 
     fn tmp_path(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("nmbrs_report_test_{}", std::process::id()));

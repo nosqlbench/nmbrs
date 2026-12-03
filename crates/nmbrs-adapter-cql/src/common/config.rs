@@ -110,6 +110,20 @@ impl Default for CqlConfig {
 }
 
 impl CqlConfig {
+    /// Say where a session is about to be opened, before it is. Every
+    /// run that reaches a target names it in the log, including a
+    /// `dryrun=` level that opens sessions without executing ops, so
+    /// which target was touched is never a matter of inference.
+    pub fn announce_connect(&self, engine: &str) {
+        nmbrs_runtime::diag!(
+            nmbrs_runtime::observer::LogLevel::Info,
+            "cql: opening a session to hosts={} port={} keyspace={} ({engine} engine)",
+            self.hosts,
+            self.port,
+            self.keyspace
+        );
+    }
+
     /// SRD-35 Push B — derive the pool resource key from
     /// the *instance-shaping* params (cluster contact
     /// info, keyspace, auth). Timeout / reconnection tuning

@@ -967,6 +967,13 @@ pub struct Activity {
     /// error so the user doesn't have to grep the per-cycle
     /// log to learn what actually stopped the run.
     pub stop_reason: Arc<std::sync::Mutex<Option<String>>>,
+    /// SRD-75 — the phase poll's named wait metric, set when the
+    /// poll's predicate is satisfied: the metric's name and the
+    /// elapsed wait in the unit that name states. Published as a
+    /// gauge with the phase's final metrics. A poll satisfied on its
+    /// first check has a wait near zero, and that is what it
+    /// publishes; a poll that ran never leaves the metric absent.
+    pub phase_poll_wait: Arc<std::sync::Mutex<Option<(String, f64)>>>,
     /// SRD-83 Part 5 — the two-axis Outcome of the FIRST stop-condition
     /// trip that stopped this phase, latched together with `stop_reason`
     /// (same first-stopper-wins discipline, written inside the same slot
@@ -1270,6 +1277,7 @@ impl Activity {
             walk_stop: None,
             daemon_stop: None,
             stop_reason: Arc::new(std::sync::Mutex::new(None)),
+            phase_poll_wait: Arc::new(std::sync::Mutex::new(None)),
             stop_outcome: Arc::new(std::sync::Mutex::new(None)),
             phase_errors: Arc::new(std::sync::Mutex::new(Vec::new())),
             validation_frame: Arc::new(std::sync::Mutex::new(None)),
@@ -3982,6 +3990,23 @@ impl Activity {
             }
         }
 
+        // SRD-75 — the phase poll's named wait metric joins the
+        // phase's final frame, whether or not validation produced one.
+        let poll_wait = activity
+            .phase_poll_wait
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some((name, value)) = poll_wait {
+            let now = Instant::now();
+            activity
+                .validation_frame
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(|| MetricSet::at(now, Duration::ZERO))
+                .insert_gauge(name, activity.labels.clone(), value, now);
+        }
+
         // NOTE: this is the `stopped` RETURN that `run_phase` reads to
         // decide whether the phase FAILED — so it must reflect only
         // abnormal stops (the error-handler `stop_flag`, Ctrl-C, a walk
@@ -4437,14 +4462,19 @@ async fn executor_task(
                         .unwrap_or(false)
                     };
                     if satisfied {
-                        // SRD-75 metric_name emission is wired
-                        // when the per-fiber mutable kernel handle
-                        // Elapsed time goes to the metric (when one
-                        // is configured); operators read it there.
-                        // Logging it at INFO every loop is just
-                        // narrating the happy path.
+                        // The elapsed wait is the poll's named metric
+                        // (SRD-75): recorded here, published as a gauge
+                        // with the phase's final metrics. Satisfied on
+                        // the first check is a wait near zero, recorded
+                        // like any other.
                         if let Some(name) = &pp.metric_name {
                             let elapsed = pp.started_at.elapsed().as_secs_f64();
+                            let value = crate::wrappers::poll::duration_value_for_metric_name(
+                                name, elapsed,
+                            );
+                            if let Ok(mut slot) = activity.phase_poll_wait.lock() {
+                                *slot = Some((name.clone(), value));
+                            }
                             crate::diag!(
                                 crate::observer::LogLevel::Debug,
                                 "phase-poll: predicate satisfied; {name}={elapsed:.3}s",

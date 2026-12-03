@@ -414,6 +414,19 @@ phase's metrics component with the conventional unit-
 suffix decode (`_s`, `_ms`, etc.) — same as per-op
 poll's `metric_name`.
 
+**Clarification (2026-12-02, implemented).** Until this date the
+phase-level poll logged its wait and published no metric at
+all. "When the loop terminates
+successfully" includes the loop whose predicate is already
+true on its first evaluation. The gauge is then written
+with the elapsed time of that one iteration, which may
+round to 0. A poll that had nothing to wait for has a
+wait of zero, not a missing value; a report column over
+the metric must never render `-` for a phase that ran.
+The same holds for the per-op poll. The phase's whole
+wall-clock time is separately available as
+`phase_duration` (SRD-76).
+
 If captures emit metrics (per the workload's
 `metrics:` block), those metrics carry the phase's
 scope-coord labels automatically per SRD-40b §6 —

@@ -1686,8 +1686,68 @@ fn static_profiler_callgraph(partial: &str, _ctx: &[&str]) -> Vec<String> {
     filter_prefix(&["fp", "dwarf", "lbr"], partial)
 }
 
+/// The display modes `tui=` accepts, each with what it does. The one
+/// table the run command validates against, completion offers, and
+/// `nmbrs run --help` prints.
+pub(crate) const TUI_MODES: &[(&str, &str)] = &[
+    ("on", "the full-screen dashboard (raw-mode terminal)"),
+    (
+        "terminal",
+        "line-mode status on an interactive terminal; the default there",
+    ),
+    (
+        "formatted",
+        "append-only periodic status lines, no cursor control; the default when output is piped",
+    ),
+    (
+        "off",
+        "no status display: log lines and adapter output only",
+    ),
+];
+
+/// Refuse a `tui=` value that names no display mode.
+pub(crate) fn validate_tui_mode(value: &str) -> Result<(), String> {
+    if TUI_MODES.iter().any(|(name, _)| *name == value) {
+        return Ok(());
+    }
+    Err(format!(
+        "tui={value}: no such display mode; one of: {}",
+        TUI_MODES
+            .iter()
+            .map(|(name, what)| format!("{name} ({what})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
 fn static_tui(partial: &str, _ctx: &[&str]) -> Vec<String> {
-    filter_prefix(&["on", "off"], partial)
+    let names: Vec<&str> = TUI_MODES.iter().map(|(name, _)| *name).collect();
+    filter_prefix(&names, partial)
+}
+
+/// What a `key=` param of the run grammar means, for the ones whose
+/// values are a closed set that help should spell out. Keys without an
+/// entry are still listed by `--help`, by name.
+pub(crate) fn kv_param_help(key: &str) -> Option<String> {
+    match key {
+        "tui=" => Some(
+            TUI_MODES
+                .iter()
+                .map(|(name, what)| format!("{name}: {what}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        ),
+        "dryrun=" => Some(format!(
+            "plan or exercise without a full run (`phase` touches nothing; `op` and \
+             deeper open adapter sessions to the target); one or more of: {}",
+            static_dryrun("", &[]).join(", ")
+        )),
+        "profiler=" => Some(format!("one of: {}", static_profiler("", &[]).join(", "))),
+        "workload=" => Some("the workload to run: a file, or a bundled workload's name".into()),
+        "scenario=" => Some("the scenario of that workload to run (default: `default`)".into()),
+        "impl=" => Some("the implementation to bind into a blueprint workload".into()),
+        _ => None,
+    }
 }
 
 /// Closed-set value provider for `format=` (the stdout adapter's render
