@@ -610,6 +610,49 @@ push 6 closes the loop with the regression test.
 
 ---
 
+## Phase facts as metrics (amendment 2026-12-02, not yet implemented)
+
+A phase's outcome is recorded in `phase_outcomes`, which a report
+query cannot reach: reports read metrics through MetricsQL and
+nothing else. Workloads have filled the gap with hand-made gauges
+(`insert_seconds`, `build_time_s`) that restate what the executor
+already knows, and that go missing when the hand-made path does
+not fire. The executor now publishes the facts itself.
+
+At phase end, in the same step that installs the `PhaseOutcome`,
+every phase writes two gauges to its own metrics component:
+
+| Metric | Value | Labels |
+|---|---|---|
+| `phase_duration` | wall-clock time from phase start to phase end, **nanoseconds** | the phase's labels (name, scope coordinates, `exec_id`) |
+| `phase_outcome` | `1` | the same, plus `status="Completed"` \| `"Failed"` \| `"Skipped"` \| `"CursorSuspended"` |
+
+- They are written for every phase, whatever its status. A
+  skipped phase has `phase_duration` 0 and
+  `phase_outcome{status="Skipped"}`.
+- They carry the scope coordinates every other metric of the phase
+  carries, so they group by iteration variable and by anchor view
+  (SRD-113) like anything else.
+- `phase_duration` is nanoseconds per the project's standard for
+  stored times; the report renderer reads it as a duration and
+  picks the display unit.
+- The cycle count is already a metric (`cycles_total`), and is not
+  duplicated.
+- `phase_duration` is wall-clock from the outcome. `span()`
+  (SRD-113) is active time summed from sample intervals. They
+  differ for a phase that waits, and a report says which it means
+  by which it queries.
+- The values are the outcome's values. `phase_outcomes` stays the
+  store that replay and resume read; the gauges are its projection
+  into the query surface, written from the same struct so the two
+  cannot disagree.
+
+The bundled suites drop their hand-made duration gauges in favour
+of these: `max(insert_seconds{phase="load_train"})` becomes
+`max(phase_duration{phase="load_train"})`.
+
+---
+
 ## Invariants
 
 1. **Exactly one outcome per phase identity per

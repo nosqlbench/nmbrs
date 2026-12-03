@@ -120,6 +120,59 @@ scenarios:
 - The spine table is always synthesized; anchored sub-trees appear on the
   spine as a one-line reference to their view.
 
+## Anchor views in explicit reports (amendment 2026-12-02, not yet implemented)
+
+An anchor names a view, and a view has a coordinate label set.
+Until now only the synthesized report used it. An explicit
+`report:` item may now refer to a view by name, written
+`@<view>`, wherever it names labels:
+
+```yaml
+scenarios:
+  matrix:
+    - for: 'ds in ["small", "large"], tier in ["1m", "10m"]'
+      anchor: cell
+      phases:
+        - scenario: search_perf
+
+report:
+  defaults:
+    group_by: "@cell"
+```
+
+- `@cell` stands for the coordinate labels of the view `cell`
+  (`ds, tier` above), in clause order. A view no scenario node
+  declares is a report error listing the views that exist.
+- In `group_by:`, the labels become row keys of a table, ahead of
+  the keys the item already names (`group_by: @cell, conc`).
+- In `series:`, they become series keys of a plot.
+- In `split_by:` (new, tables and plots), the item is rendered
+  once per distinct label tuple, each rendering titled with its
+  tuple and restricted to it. Every rendering stays in the item's
+  own file, as a section of its own; a plot's image files carry
+  the tuple in their names (SRD-116).
+- Wherever a view's labels are added to an item, they are also
+  added to the `by (…)` list of every aggregation in that item's
+  queries, and nothing else in the query changes. A table written
+  for one run (`max(phase_duration{phase="load_train"})`) is
+  thereby correct per cell without being rewritten. An aggregation
+  written `without (…)` is left alone and must not list a view
+  label; one that does is a report error.
+- Nothing is grouped that did not ask. A report with no `@view`
+  reference reads the whole execution, as before. `group_by`,
+  `series` and `split_by` cascade through `defaults` like any
+  other directive, so one line at the report's root applies a
+  view to every table, and one line in a group to that group.
+- The view's labels are present on a metric only for phases that
+  ran beneath the anchor. An item that takes a view and reads a
+  phase outside it (a `teardown` after the loop) has no value for
+  those labels; its rows render under an empty key, and the
+  report says so once per item, naming the phase.
+
+This is the explicit-report counterpart of an anchored synthesized
+table: the same label set, the same join, chosen by the author
+item by item.
+
 ## The spine contract
 
 The SRD-91 outcome instruments carry **contract-level default

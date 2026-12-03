@@ -26,6 +26,23 @@ Plot and table items are *figures* — they carry data and earn
 a figure number. Text is prose; file is meta. Neither
 participates in figure numbering.
 
+> **Amended 2026-12-02.** SRD-116 extends
+> this model: a reserved `document` key (title, frame, heading
+> style), `column` blocks for table presentation (replacing
+> `header <col>:`), computed values in text, a fifth item kind
+> `stat`, additions to the plot grammar, and an `html`
+> destination. SRD-113 adds `@<view>` label sets and `split_by:`
+> to explicit items. SRD-108 and SRD-72 give the merge rule for
+> a report declared by an implementation or a child, including
+> `none` to drop an inherited group. Two points of this SRD are
+> restated there because the implementation did not honour
+> them until 2026-12-02: a `file` directive is a scope, not a
+> named item, so two groups may name the same file (§"Shared
+> file targets"); and Run Details is written on every render,
+> not only at the end of a run. The report merge, the `none`
+> form and both of these points are implemented; the rest of
+> SRD-116 and the `@<view>` label sets are not.
+
 Reports replace the legacy split between `plot:` and
 `summary:` blocks. The terms *summary* and *plot-spec*
 no longer name top-level concepts in the workload schema.
@@ -113,7 +130,11 @@ the section heading.
 `file` items are scope directives, not renderable artifacts.
 They appear in the listing and in persistence (so the round-
 trip is faithful) but render nothing themselves; the items
-they scope produce all the output.
+they scope produce all the output. A `file` directive has no
+canonical name and takes no part in the name-uniqueness rule:
+its persistence key is its position (group and ordinal), so
+the same filename in two groups is two scopes onto one file,
+never a duplicate item.
 
 ### Shared file targets — the "net" rule
 
