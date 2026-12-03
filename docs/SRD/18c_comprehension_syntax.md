@@ -262,6 +262,65 @@ k in 10, 100, limit in 10, 20, 30 where {k} * {limit} < 1000
 Both lower to the same `Comprehension { mode: Cartesian(...),
 filter: Some("{k} * {limit} < 1000") }`.
 
+### A filter that keeps nothing is an error (amendment 2026-12-02, implemented)
+
+A comprehension whose source yields tuples and whose `where:`
+keeps none of them is refused. Before this amendment the node
+iterated zero times, its phases never ran, and the run ended
+"phases: none executed" with exit status 0: a mistyped filter
+looked like a successful run.
+
+- The check is made where the comprehension is evaluated. For a
+  comprehension whose source and filter resolve from params and
+  constants, that is the pre-map walk, so the run is refused
+  before any phase starts and `dryrun=phase` reports it too.
+- The error names the scenario node, the filter as written and as
+  expanded for the first tuple, the number of tuples tested, and
+  the first few of them:
+
+  ```text
+  scenario 'matrix': `where: str_eq(size, "1m")` kept none of 4
+  tuples. First tuple: ds="small", size="1m"; the filter read
+  `str_eq(size, "1m")` and its value was None.
+  ```
+
+- The comprehension is judged as a whole. A list-form `for:` is a
+  union of sub-spaces, and a filter that empties some of them is
+  what selecting part of a matrix looks like; only an empty union
+  is the error.
+- A source that yields no tuples by itself (a dataset with no
+  matching profiles, an empty list param) is not this error. It
+  is reported by whatever rule governs that source.
+- There is no marker that permits an empty result. A scenario
+  that must tolerate one writes the condition on the phases
+  (`if:`), where a skip is recorded as a skip.
+
+Two name rules of the filter made the empty result easy to reach
+(polydat spec §5 V3, §10.9.1). They were tested against polydat
+0.12.0 on 2026-12-02:
+
+- **A bare word in a predicate** (`str_eq(size, "1m")`) is a name
+  the predicate does not have; it reads None and the filter keeps
+  nothing. polydat already reports it: `validate::unresolved_names`
+  returns the read, marked `bare`, for any comprehension a host
+  hands it. nmbrs was not asking. It now calls it for every
+  scenario comprehension when the workload loads, with the scope's
+  names as the surface, and a name bound nowhere in a `where:` is
+  a load error that shows the `{name}` and quoted-string forms.
+  This is nmbrs's to fix; nothing is asked of polydat.
+- **A `{name}` that is a call argument** was substituted as text
+  under 0.12.0. With `size` bound to the string `1m`,
+  `regex_match({size}, "^(1m)$")` evaluated `regex_match(1m, …)`,
+  where `1m` is the number 0.001, and kept nothing without an
+  error. polydat 0.13.0, which nmbrs builds on, reads a placeholder
+  that is a whole operand of a predicate as its value with its
+  type (polydat spec §3.1.5), so
+  `regex_match({size}, {select_sizes})` tests the strings. The
+  quoted form `regex_match("{size}", "{select_sizes}")` is
+  unchanged and equivalent. A call argument in a *source*
+  (`x in f({name})`) is still text; a string argument there is
+  quoted by the author.
+
 ---
 
 ## Layer 5: Set operators (planned)

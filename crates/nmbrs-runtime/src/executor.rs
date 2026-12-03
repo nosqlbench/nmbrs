@@ -2404,9 +2404,23 @@ fn runtime_iterate(
     // The evaluator reads names through `Lookup` — the parent kernel
     // is the scope; the canonical program is only needed below, to
     // materialise each tuple's per-iteration kernel.
+    // A filter that reads a name nothing binds would read None and keep
+    // no tuple; polydat names each such read, and here it is an error.
+    crate::comprehension_checks::check_filter_names(comprehension, parent.as_ref())?;
+
     let (evaluated, none_reads) =
         evaluate_for_iteration_with_none_reads(comprehension, parent.as_ref())
             .map_err(|e| e.to_string())?;
+
+    // A filter that kept nothing is refused, not run as an empty loop
+    // (SRD-18c). An empty source is the clause policy's, below.
+    if let Some(msg) = crate::comprehension_checks::empty_filter_error(
+        comprehension,
+        evaluated.tuples.len(),
+        &evaluated.clauses,
+    ) {
+        return Err(msg);
+    }
 
     // A source that reads a name nothing binds yields nothing (polydat's
     // none semantics), and polydat reports each such read by the name as

@@ -77,6 +77,7 @@ pub mod checkpoint;
 /// SRD-92 / ExecUnification Step 5a — the unified child-stream contract
 /// (`ChildSource` + `Realizability`). Additive; callers land in 5b+.
 pub(crate) mod child_source;
+mod comprehension_checks;
 pub mod concurrent;
 pub mod control_catalog;
 pub(crate) mod daemon_pool;
