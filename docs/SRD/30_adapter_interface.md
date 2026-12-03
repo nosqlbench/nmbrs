@@ -289,6 +289,32 @@ Workloads can override this via a `status:` field on phases.
 
 ---
 
+## Seeing ops before the run: `PreMapHook`
+
+An adapter whose shared resource must know its whole configuration
+before first use, or must exist before the first phase, submits a
+`PreMapHook` (inventory). The pre-map walk shows it every op that
+resolves to the adapter, in walk order, with the session's params,
+and calls it once more when the walk ends. The hook is given a
+`PreMapContext`: the session's resource pool, its params, whether the
+run is a dry one, the session directory, and the session's checkpoint
+log for positions of the adapter's own.
+
+An op the hook cannot read yet, because a field uses a name only a
+phase binds, is the hook's to pass over; `map_op` sees it later with
+that scope. An error from the hook stops the run before any phase.
+
+What must outlive a phase under a key of the adapter's own goes in
+the pool's extensions (`ResourcePool::extension`, SRD-35). The
+logfile adapter is the first user of all of this
+([SRD-117](117_logfile_adapter.md) §9.1).
+
+An adapter that publishes instrument families on a component of its
+own names them in an `AdapterMetricFamilies` entry, so the workload
+lint does not take a `metric(…)` read of one for a misspelling.
+
+---
+
 ## CQL Batch Support
 
 The CQL adapter provides `CqlBatchDispenser` for grouping

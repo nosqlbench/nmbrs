@@ -181,3 +181,30 @@ This file should never grow indefinitely. If something has
 been here for a year without movement, ask whether the
 shape we sketched is still right or whether the item should
 be retired entirely.
+
+## Brace groups in text op fields that are not bind points
+
+Found 2026-12-03 while building the logfile adapter
+([SRD-117](117_logfile_adapter.md) §12).
+
+`nmbrs_workload::bindpoints::extract_bind_points` reads every
+`{…}` in a text op field as a bind point. A group whose content is
+neither a name nor an expression is still taken as a reference:
+`\d{8}` in a field is read as a reference to `8` and the field is
+rewritten to `\d8`, with no diagnostic. `{2,3}` fails to compile as
+an expression, which at least stops the run.
+
+Two things are wrong. A reference whose name is not an identifier
+should be an error naming the field, not a substitution. And there is
+no way to write a literal brace in a text op field: `scan_one` (the
+iteration-source scanner) honours `\{` and `\}`, and
+`extract_bind_points` and the renderers behind it
+(`wires::substitute_via_wires` and the adapters' own statement
+walkers) do not.
+
+The fix is one escape rule applied by every scanner and renderer of
+op-field text, and a refusal of non-identifier references. It touches
+every adapter's rendering path, so it is its own change. Until then
+an adapter field that must hold braces of its own takes a mapping, as
+the logfile adapter's `file:` does.
+

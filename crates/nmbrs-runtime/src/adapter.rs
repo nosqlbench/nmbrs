@@ -1093,6 +1093,93 @@ pub struct SharedDriverRegistration {
 
 inventory::collect!(SharedDriverRegistration);
 
+/// The instrument families an adapter publishes on a component of its
+/// own, outside any activity (SRD-117 §6).
+///
+/// A `stop_when:` or `poll:` predicate reads any registered family
+/// through `metric(…)`. The workload lint warns on a family it does
+/// not know, since an unregistered family reads 0.0 with no error; an
+/// adapter names its families here so reading one is not mistaken for
+/// a misspelling.
+pub struct AdapterMetricFamilies {
+    pub adapter: &'static str,
+    /// Families the adapter always publishes.
+    pub families: &'static [&'static str],
+    /// A prefix under which the adapter publishes families named by
+    /// the workload (the logfile adapter's `logfile_<rule>_<field>`).
+    pub prefix: Option<&'static str>,
+}
+
+inventory::collect!(AdapterMetricFamilies);
+
+/// Whether some adapter declares `family` as one it publishes.
+pub fn adapter_publishes_family(family: &str) -> bool {
+    inventory::iter::<AdapterMetricFamilies>
+        .into_iter()
+        .any(|declared| {
+            declared.families.contains(&family)
+                || declared
+                    .prefix
+                    .is_some_and(|prefix| family.starts_with(prefix))
+        })
+}
+
+/// Where an adapter keeps a resumable position in the session's own
+/// checkpoint log (SRD-117 §9.6). The payload is the adapter's.
+pub trait AdapterPositions: Send + Sync {
+    /// Record a position for `adapter` under `key`.
+    fn record(&self, adapter: &str, key: &str, position: serde_json::Value);
+    /// The latest position this session recorded for `adapter` under
+    /// `key`, when the session is a resumed one. `None` otherwise.
+    fn resumed(&self, adapter: &str, key: &str) -> Option<serde_json::Value>;
+}
+
+/// What a [`PreMapHook`] is given: the session as it stands after the
+/// pre-map walk and before the first phase.
+pub struct PreMapContext<'a> {
+    /// The session's resource pool. An adapter keeps what must outlive
+    /// a phase in the pool's extensions
+    /// ([`crate::resource_pool::ResourcePool::extension`]).
+    pub pool: &'a std::sync::Arc<crate::resource_pool::ResourcePool>,
+    /// The session's params: the workload's, overlaid by the command
+    /// line's.
+    pub params: &'a std::collections::HashMap<String, String>,
+    /// The run executes no op against its target (`dryrun=`, or a
+    /// depth short of cycles). A hook opens nothing in that case.
+    pub dry_run: bool,
+    /// The session's directory.
+    pub session_dir: Option<&'a std::path::Path>,
+    /// The session's checkpoint log, for an adapter's own positions.
+    pub positions: Option<std::sync::Arc<dyn AdapterPositions>>,
+}
+
+/// SRD-117 §9.1 — lets an adapter see every op template the scenario
+/// will reach before the first phase runs.
+///
+/// The pre-map walk already visits every phase to count each shared
+/// resource's uses. An adapter that submits one of these is also
+/// shown each op that resolves to it, and is called once more when
+/// the walk ends. That is how a shared resource learns its whole
+/// configuration before first use (the logfile adapter gathers every
+/// rule of a tail), and how one comes to exist before the first phase
+/// instead of at its first attach.
+///
+/// An op the hook cannot judge yet, because a field reads a name only
+/// a phase's scope binds, is the hook's to pass over: `map_op` sees
+/// the same op later with that scope.
+pub struct PreMapHook {
+    /// The adapter whose ops the hook is shown.
+    pub adapter: &'static str,
+    /// Called for each op of each phase the walk reaches, in walk
+    /// order. An error stops the run before any phase starts.
+    pub op:
+        fn(&PreMapContext<'_>, phase: &str, &nmbrs_workload::model::ParsedOp) -> Result<(), String>,
+    /// Called once when the walk ends, whether or not any op was seen.
+    pub finish: fn(&PreMapContext<'_>) -> Result<(), String>,
+}
+
+inventory::collect!(PreMapHook);
+
 /// Look up the shared registration for a `(adapter, driver)`
 /// pair. Returns `None` when the driver hasn't migrated to
 /// the pool-shared shape — the executor falls back to the

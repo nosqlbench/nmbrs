@@ -323,6 +323,34 @@ pub fn read(path: &Path) -> Result<Option<Checkpoint>, String> {
     Ok(Some(doc))
 }
 
+/// The latest position an adapter recorded under `key` in the log at
+/// `path` (SRD-117 §9.6), or `None` when it recorded none or the log
+/// is not there.
+pub fn latest_adapter_position(
+    path: &Path,
+    adapter: &str,
+    key: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    let Some(events) = iter_events(path)? else {
+        return Ok(None);
+    };
+    let mut latest = None;
+    for event in events.flatten() {
+        if let CheckpointData::AdapterPosition {
+            adapter: a,
+            key: k,
+            position,
+            ..
+        } = event
+            && a == adapter
+            && k == key
+        {
+            latest = Some(position);
+        }
+    }
+    Ok(latest)
+}
+
 fn discriminator(e: &CheckpointData) -> &'static str {
     match e {
         CheckpointData::SessionStart { .. } => "session_start",
@@ -335,6 +363,7 @@ fn discriminator(e: &CheckpointData) -> &'static str {
         CheckpointData::PhaseHash { .. } => "phase_hash",
         CheckpointData::ScopeEnter { .. } => "scope_enter",
         CheckpointData::ScopeExit { .. } => "scope_exit",
+        CheckpointData::AdapterPosition { .. } => "adapter_position",
     }
 }
 
@@ -452,6 +481,12 @@ fn apply_event(
         CheckpointData::ScopeEnter { at, .. } | CheckpointData::ScopeExit { at, .. } => {
             // Push 3 territory — fold to nothing today; the
             // event lives on disk for forensic replay.
+            doc.checkpoint_at = at;
+        }
+        CheckpointData::AdapterPosition { at, .. } => {
+            // The adapter reads its own positions back
+            // ([`latest_adapter_position`]); the folded document
+            // carries none of them.
             doc.checkpoint_at = at;
         }
     }

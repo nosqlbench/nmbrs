@@ -551,11 +551,26 @@ atomic-rename pattern:
 
 ### Push 4 (optional) — operator tooling
 
-- `nmbrs checkpoint show <session>` — pretty-print the
+- `nmbrs checkpoint show [<session>]` — pretty-print the
   event stream.
-- `nmbrs checkpoint fold <session>` — emit the folded
+- `nmbrs checkpoint fold [<session>]` — emit the folded
   document (the old `checkpoint.json` shape) for diff /
   inspection.
+
+An `adapter_position` event carries an adapter's own resumable
+position: the adapter's name, a key of its choosing, and a payload
+only it reads. The fold keeps none of it. A resumed session hands the
+latest one per adapter and key back to the adapter
+(`storage::latest_adapter_position`). The logfile adapter records
+where each tail has read to ([SRD-117](117_logfile_adapter.md) §3.6).
+
+`<session>` is a session id, a session directory, or a path to
+a `checkpoint.jsonl`. With none given, every checkpoint
+subcommand reads the session the `latest` link points at: the
+one running now, or else the last one run (a dry run never
+claims `latest`). The session chosen is named on stderr, so
+stdout stays the command's output. With no session given and
+none to read, the command is an error that says so.
 
 ---
 

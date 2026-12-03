@@ -6,12 +6,12 @@
 //!
 //! Two read-only subcommands:
 //!
-//! - `nmbrs checkpoint show <session>` — pretty-print the
+//! - `nmbrs checkpoint show [<session>]` — pretty-print the
 //!   per-line event stream from `<session>/checkpoint.jsonl`.
 //!   Bad lines log a warning to stderr and are skipped (the
 //!   reader keeps going, matching the storage layer's
 //!   forward-compat policy).
-//! - `nmbrs checkpoint fold <session>` — emit the folded
+//! - `nmbrs checkpoint fold [<session>]` — emit the folded
 //!   `Checkpoint` document — the equivalent of the legacy
 //!   `checkpoint.json` shape — as pretty-printed JSON for
 //!   diff / inspection.
@@ -19,7 +19,10 @@
 //! Session resolution mirrors `nmbrs-runtime::runner::run`:
 //! a session arg can be a file (used directly), a directory
 //! (we append `checkpoint.jsonl`), or a bare session id
-//! (resolved as `logs/<id>/checkpoint.jsonl`).
+//! (resolved as `logs/<id>/checkpoint.jsonl`). With no session arg,
+//! every subcommand reads the session the `latest` link points at:
+//! the one running now, or else the last one run. The choice is named
+//! on stderr.
 
 use std::path::PathBuf;
 
@@ -48,10 +51,32 @@ fn resolve_checkpoint_path(arg: &str) -> PathBuf {
     }
 }
 
-/// `nmbrs checkpoint show <session>` — pretty-print the JSONL
+/// The `checkpoint.jsonl` a subcommand reads: the one `session`
+/// names, or, with no session given, the one in the session the
+/// `latest` link points at (the running session, or else the last
+/// one). The session chosen that way is named on stderr, so stdout
+/// stays the command's output.
+fn checkpoint_path_for(command: &str, session: Option<&str>) -> Result<PathBuf, String> {
+    match session {
+        Some(arg) => Ok(resolve_checkpoint_path(arg)),
+        None => {
+            let dir = nmbrs_runtime::session::resolve_active(&[]).map_err(|_| {
+                format!(
+                    "{command}: no <session> was given and there is no latest session to read; \
+                     run a workload first, or name a session id, a session directory or a \
+                     checkpoint.jsonl file"
+                )
+            })?;
+            eprintln!("{command}: reading session '{}'", dir.display());
+            Ok(dir.join("checkpoint.jsonl"))
+        }
+    }
+}
+
+/// `nmbrs checkpoint show [<session>]` — pretty-print the JSONL
 /// event stream one event per line.
-pub fn show_command(session: &str) -> Result<(), String> {
-    let path = resolve_checkpoint_path(session);
+pub fn show_command(session: Option<&str>) -> Result<(), String> {
+    let path = checkpoint_path_for("nmbrs checkpoint show", session)?;
     let iter = storage::iter_events(&path)?;
     let Some(iter) = iter else {
         return Err(format!("checkpoint log not found at '{}'", path.display(),));
@@ -78,11 +103,11 @@ pub fn show_command(session: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `nmbrs checkpoint fold <session>` — emit the folded
+/// `nmbrs checkpoint fold [<session>]` — emit the folded
 /// `Checkpoint` document as pretty JSON. Equivalent of the
 /// legacy `checkpoint.json` shape.
-pub fn fold_command(session: &str) -> Result<(), String> {
-    let path = resolve_checkpoint_path(session);
+pub fn fold_command(session: Option<&str>) -> Result<(), String> {
+    let path = checkpoint_path_for("nmbrs checkpoint fold", session)?;
     match storage::read(&path)? {
         None => {
             eprintln!(
@@ -236,6 +261,16 @@ pub fn render_event(e: &CheckpointData) -> String {
             "scope_enter",
             &format!("kind={kind} coords={}", format_coords_map(coords)),
         ),
+        CheckpointData::AdapterPosition {
+            at,
+            adapter,
+            key,
+            position,
+        } => row(
+            at,
+            "adapter_position",
+            &format!("adapter={adapter} key={key} position={position}"),
+        ),
         CheckpointData::ScopeExit {
             at,
             kind,
@@ -325,17 +360,11 @@ pub fn spec() -> crate::cli_spec::Command {
     }
 
     fn handle_show(p: ParsedCommand) -> Result<(), String> {
-        let session = p
-            .positional(0)
-            .ok_or_else(|| "checkpoint show: missing <session> argument".to_string())?;
-        show_command(session)
+        show_command(p.positional(0))
     }
 
     fn handle_fold(p: ParsedCommand) -> Result<(), String> {
-        let session = p
-            .positional(0)
-            .ok_or_else(|| "checkpoint fold: missing <session> argument".to_string())?;
-        fold_command(session)
+        fold_command(p.positional(0))
     }
 
     Command {
@@ -361,9 +390,9 @@ pub fn spec() -> crate::cli_spec::Command {
                 dynamic_options: None,
                 positionals: vec![Positional {
                     name: "session",
-                    help: "Session id (under logs/), session dir, or path to checkpoint.jsonl.",
+                    help: "Session id, session dir, or path to checkpoint.jsonl. Default: the latest session.",
                     value: crate::completion::SESSION_NAME_VALUE,
-                    kind: PositionalKind::One,
+                    kind: PositionalKind::ZeroOrOne,
                 }],
                 subcommands: Vec::new(),
                 handler: Some(Handler::Sync(handle_show)),
@@ -380,9 +409,9 @@ pub fn spec() -> crate::cli_spec::Command {
                 dynamic_options: None,
                 positionals: vec![Positional {
                     name: "session",
-                    help: "Session id (under logs/), session dir, or path to checkpoint.jsonl.",
+                    help: "Session id, session dir, or path to checkpoint.jsonl. Default: the latest session.",
                     value: crate::completion::SESSION_NAME_VALUE,
-                    kind: PositionalKind::One,
+                    kind: PositionalKind::ZeroOrOne,
                 }],
                 subcommands: Vec::new(),
                 handler: Some(Handler::Sync(handle_fold)),
@@ -394,14 +423,15 @@ pub fn spec() -> crate::cli_spec::Command {
 }
 
 fn print_checkpoint_usage() {
-    eprintln!("Usage: nmbrs checkpoint <subcommand> <session>");
+    eprintln!("Usage: nmbrs checkpoint <subcommand> [<session>]");
     eprintln!();
     eprintln!("Subcommands:");
-    eprintln!("  show <session>   Pretty-print the checkpoint event stream.");
-    eprintln!("  fold <session>   Emit the folded checkpoint document as JSON.");
+    eprintln!("  show [<session>]   Pretty-print the checkpoint event stream.");
+    eprintln!("  fold [<session>]   Emit the folded checkpoint document as JSON.");
     eprintln!();
-    eprintln!("<session> may be a session id under logs/, an absolute session");
-    eprintln!("directory, or a direct path to a checkpoint.jsonl file.");
+    eprintln!("<session> may be a session id, a session directory, or a direct");
+    eprintln!("path to a checkpoint.jsonl file. With none given, the latest");
+    eprintln!("session is read: the one running now, or else the last one run.");
 }
 
 // ── tests ─────────────────────────────────────────────────────

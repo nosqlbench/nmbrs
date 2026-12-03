@@ -427,6 +427,19 @@ impl CheckpointWriter {
         });
     }
 
+    /// Record an adapter's own resumable position (SRD-117 §9.6).
+    /// Write-and-go, like the scope events: the fold keeps none of it,
+    /// and the adapter reads it back with
+    /// [`super::storage::latest_adapter_position`] on resume.
+    pub fn adapter_position(&self, adapter: &str, key: &str, position: serde_json::Value) {
+        self.append_event(CheckpointData::AdapterPosition {
+            at: now_rfc3339(),
+            adapter: adapter.to_string(),
+            key: key.to_string(),
+            position,
+        });
+    }
+
     /// Force a `fdatasync(2)` on the underlying log. Per SRD-44a
     /// §"Writer behaviour", lifecycle records (start / completed
     /// / failed) deserve a per-event sync; the periodic

@@ -137,6 +137,18 @@ pub enum CheckpointData {
         path: Vec<std::collections::BTreeMap<String, serde_json::Value>>,
         outcome: String,
     },
+
+    /// An adapter's own resumable position (SRD-117 §9.6): where a
+    /// shared resource of `adapter`, known to it by `key`, had got to.
+    /// The payload is the adapter's to define and read back. A resumed
+    /// session hands the latest one per `(adapter, key)` back to the
+    /// adapter; the fold ignores it.
+    AdapterPosition {
+        at: String,
+        adapter: String,
+        key: String,
+        position: serde_json::Value,
+    },
 }
 
 impl CheckpointData {
@@ -154,7 +166,8 @@ impl CheckpointData {
             | Self::PhaseFailed { at, .. }
             | Self::PhaseHash { at, .. }
             | Self::ScopeEnter { at, .. }
-            | Self::ScopeExit { at, .. } => at,
+            | Self::ScopeExit { at, .. }
+            | Self::AdapterPosition { at, .. } => at,
         }
     }
 
@@ -182,6 +195,8 @@ impl CheckpointData {
             Self::PhaseHash { .. } => None,
             Self::ScopeEnter { .. } => Some(EventType::ScopeStart),
             Self::ScopeExit { .. } => Some(EventType::ScopeEnd),
+            // An adapter's own bookkeeping — no lifecycle fire point.
+            Self::AdapterPosition { .. } => None,
         }
     }
 }

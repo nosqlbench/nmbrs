@@ -552,6 +552,21 @@ fn emit_event(level: LogLevel, name: &str, entry: &Entry, extra: &str) {
 /// per-phase `DriverAdapter` shell and detaches on drop.
 pub struct ResourcePool {
     inner: Mutex<PoolInner>,
+    /// Session-lived state adapters keep here, one value per type
+    /// ([`Self::extension`]). Closed at [`Self::shutdown`].
+    extensions: Mutex<HashMap<std::any::TypeId, Arc<dyn PoolExtension>>>,
+}
+
+/// Session-lived state an adapter keeps in the pool
+/// ([`ResourcePool::extension`]).
+pub trait PoolExtension: Any + Send + Sync {
+    /// The session is ending. Release what the extension holds: stop
+    /// threads, close files. Called once, off the async workers, so it
+    /// may block. Other holders of the extension may outlive this
+    /// call, which is why it is a call and not a drop.
+    fn close(&self);
+    /// The extension as `Any`, for the pool to hand it back typed.
+    fn as_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
 }
 
 struct PoolInner {
@@ -573,7 +588,29 @@ impl ResourcePool {
                 entries_by_key: HashMap::new(),
                 total_attaches: 0,
             }),
+            extensions: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The session's one value of type `T`, made by `init` on first
+    /// use.
+    ///
+    /// The pool's entries are adapters, keyed by adapter params and
+    /// closed when their last phase detaches. This is for what an
+    /// adapter must keep across phases under a key of its own: the
+    /// logfile adapter's tails, which are named by an op field and
+    /// must see the log through phases that do not use them
+    /// (SRD-117 §3.9). The value is closed at [`Self::shutdown`].
+    pub fn extension<T: PoolExtension>(&self, init: impl FnOnce() -> T) -> Arc<T> {
+        let mut extensions = self.extensions.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = extensions
+            .entry(std::any::TypeId::of::<T>())
+            .or_insert_with(|| Arc::new(init()) as Arc<dyn PoolExtension>);
+        entry
+            .clone()
+            .as_any()
+            .downcast::<T>()
+            .unwrap_or_else(|_| unreachable!("an extension is stored under its own type"))
     }
 
     /// Total attach count since pool construction. Useful
@@ -611,6 +648,18 @@ impl ResourcePool {
     /// logged and accounted, but the pool always finishes
     /// the drain so the executor can move on.
     pub async fn shutdown(self: &Arc<Self>) {
+        // Extensions first: closing one may stop a thread and wait
+        // for it, which must not happen on an async worker.
+        let extensions =
+            std::mem::take(&mut *self.extensions.lock().unwrap_or_else(|e| e.into_inner()));
+        if !extensions.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for extension in extensions.values() {
+                    extension.close();
+                }
+            })
+            .await;
+        }
         // Snapshot the entries, then drop the lock so the
         // close futures can run unblocked.
         let entries: Vec<Arc<Entry>> = {
@@ -1585,6 +1634,52 @@ pub fn pre_map_pending_uses(
         pool.declare_pending_use(key, default_policy_for(reg.share_capability));
     }
     Ok(())
+}
+
+/// SRD-117 §9.1 — show every op the scenario will reach to the
+/// [`crate::adapter::PreMapHook`] of the adapter it resolves to, then
+/// tell each hook the walk has ended.
+///
+/// An op's adapter is its own `adapter:` when it has one, else its
+/// phase's, else the session default: the resolution
+/// `executor::run_phase` makes.
+pub fn pre_map_adapter_ops(
+    tree: &crate::scene_tree::SceneTree,
+    phases: &std::collections::HashMap<String, nmbrs_workload::model::WorkloadPhase>,
+    default_driver: &str,
+    ctx: &crate::adapter::PreMapContext<'_>,
+) -> Result<(), String> {
+    for node in tree.dfs_phases() {
+        let Some(phase) = phases.get(&node.name) else {
+            continue;
+        };
+        let phase_adapter = phase.adapter.as_deref().unwrap_or(default_driver);
+        for op in &phase.ops {
+            let adapter = op
+                .params
+                .get("adapter")
+                .and_then(|v| v.as_str())
+                .unwrap_or(phase_adapter);
+            for hook in inventory::iter::<crate::adapter::PreMapHook> {
+                if hook.adapter == adapter {
+                    (hook.op)(ctx, &node.name, op)?;
+                }
+            }
+        }
+    }
+    for hook in inventory::iter::<crate::adapter::PreMapHook> {
+        (hook.finish)(ctx)?;
+    }
+    Ok(())
+}
+
+/// The pool of the session now running, when there is one. An adapter
+/// reaches its [`ResourcePool::extension`] through this at `map_op`.
+pub fn active_pool() -> Option<Arc<ResourcePool>> {
+    ACTIVE_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .upgrade()
 }
 
 // =================================================================

@@ -147,10 +147,12 @@ fn lint_metric_families(src: &str, known: &[String], ctx: &str, warnings: &mut V
         if family.contains('{') {
             continue; // interpolated — resolved later
         }
-        if !known.iter().any(|k| k == &family) {
+        if !known.iter().any(|k| k == &family) && !crate::adapter::adapter_publishes_family(&family)
+        {
             warnings.push(format!(
                 "{ctx}: `metric()` selector names family '{family}', which is \
-                 not a built-in instrument family or a declared phase metric — \
+                 not a built-in instrument family, a declared phase metric, or a \
+                 family an adapter publishes — \
                  an unregistered family reads 0.0 silently; check the spelling \
                  (predicate: {src})"
             ));

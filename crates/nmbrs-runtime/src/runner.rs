@@ -1894,6 +1894,38 @@ async fn run_execution(
     // phases. See [`nmbrs_workload::model::Workload::synthesize_default_phase`].
     workload.synthesize_default_phase();
 
+    // `{workload_dir}`: the directory the workload file is in, so a
+    // workload can name a file kept beside it (the logfile adapter's
+    // fixture logs, SRD-117 §3.2). It is supplied as a param, and only
+    // to a workload that reads it, so every scope resolves it as it
+    // does any param and a workload that never mentions it is
+    // untouched. A workload that declares the name itself keeps its
+    // own value. Bundled and inline workloads have no directory of
+    // their own and get the working directory, as relative paths in
+    // them already do.
+    if !workload.params.contains_key(WORKLOAD_DIR_PARAM)
+        && collect_param_references(&workload)
+            .placeholders
+            .contains(WORKLOAD_DIR_PARAM)
+    {
+        let dir = workload_file
+            .as_deref()
+            .filter(|_| !workload_is_bundled)
+            .and_then(|file| std::path::Path::new(file).parent())
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map_or_else(|| ".".to_string(), |dir| dir.to_string_lossy().into_owned());
+        workload.params.insert(WORKLOAD_DIR_PARAM.to_string(), dir);
+        if !workload
+            .declared_params
+            .iter()
+            .any(|p| p == WORKLOAD_DIR_PARAM)
+        {
+            workload
+                .declared_params
+                .push(WORKLOAD_DIR_PARAM.to_string());
+        }
+    }
+
     let merged_params = workload.params.clone();
 
     // A workload's own `driver:` param is not an adapter selector
@@ -3885,6 +3917,26 @@ async fn run_execution(
                 &driver,
                 &merged_params,
             )?;
+            // SRD-117 §9.1 — show each adapter that asks every op the
+            // scenario will reach, so a shared resource can know its
+            // whole configuration, and exist, before the first phase.
+            let positions: Arc<dyn crate::adapter::AdapterPositions> =
+                Arc::new(crate::checkpoint::SessionPositions::new(
+                    checkpoint_writer.clone(),
+                    resume_plan.is_resume,
+                ));
+            crate::resource_pool::pre_map_adapter_ops(
+                tree,
+                &phases,
+                &driver,
+                &crate::adapter::PreMapContext {
+                    pool: &resource_pool,
+                    params: &merged_params,
+                    dry_run: dry_run.is_some() || diag.depth < ExecDepth::Cycle,
+                    session_dir: checkpoint_writer.path().parent(),
+                    positions: Some(positions),
+                },
+            )?;
         }
 
         // ─── Unified walker: execution pass ──────────────────────────
@@ -4875,6 +4927,9 @@ fn scan_expression_idents(body: &str, out: &mut std::collections::HashSet<String
 /// phases, bindings, and scenario tree. Returns both direct
 /// refs and composite templates so the validator can recognize
 /// dynamic-name-composition references like `{k_{k}_limits}`.
+/// The param a workload reads for the directory its own file is in.
+pub const WORKLOAD_DIR_PARAM: &str = "workload_dir";
+
 fn collect_param_references(workload: &nmbrs_workload::model::Workload) -> ParamRefs {
     let mut refs = ParamRefs::default();
 
@@ -4888,10 +4943,11 @@ fn collect_param_references(workload: &nmbrs_workload::model::Workload) -> Param
     // landed in `condition` rather than `op.op`, so the
     // workload param `cassandra_dialect` looked unreferenced).
     fn scan_op(op: &nmbrs_workload::model::ParsedOp, refs: &mut ParamRefs) {
+        // An op field may be a mapping or a list (the logfile
+        // adapter's `rules:` and `file:`), and a param read inside one
+        // is as much a reference as one in a string field.
         for value in op.op.values() {
-            if let serde_json::Value::String(s) = value {
-                scan_param_refs(s, refs);
-            }
+            scan_json_for_refs(value, refs);
         }
         // `if:` and `delay:` accept either `{name}` placeholders
         // (caught by `scan_param_refs`) or bare wire names like

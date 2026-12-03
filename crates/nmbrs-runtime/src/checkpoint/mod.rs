@@ -218,3 +218,33 @@ pub(crate) fn ancestor_chain_hash(
         .collect();
     Some(head.instance_hash(&tail))
 }
+
+/// The session's checkpoint log as an adapter sees it
+/// ([`crate::adapter::AdapterPositions`], SRD-117 §9.6).
+pub struct SessionPositions {
+    writer: std::sync::Arc<CheckpointWriter>,
+    /// Whether this invocation resumes an earlier one. Only then does
+    /// the log hold positions worth handing back.
+    resumed: bool,
+}
+
+impl SessionPositions {
+    pub fn new(writer: std::sync::Arc<CheckpointWriter>, resumed: bool) -> Self {
+        Self { writer, resumed }
+    }
+}
+
+impl crate::adapter::AdapterPositions for SessionPositions {
+    fn record(&self, adapter: &str, key: &str, position: serde_json::Value) {
+        self.writer.adapter_position(adapter, key, position);
+    }
+
+    fn resumed(&self, adapter: &str, key: &str) -> Option<serde_json::Value> {
+        if !self.resumed {
+            return None;
+        }
+        storage::latest_adapter_position(self.writer.path(), adapter, key)
+            .ok()
+            .flatten()
+    }
+}

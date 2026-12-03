@@ -119,6 +119,24 @@ The released 0.6.0 workloads predate the rule: the vector suite's
 0.001 and named the table `vsuite_<tag>_0.001`. The suite now
 writes the bare name, which is right under either polydat.
 
+### `workload_dir`: the directory the workload file is in
+
+A workload that reads `{workload_dir}` is given a param of that name
+whose value is the directory its own file is in, so it can name a
+file kept beside it:
+
+```yaml
+file: { dir: "{workload_dir}/fixtures/rotated", name: 'app\.log(\.(\d+))?' }
+```
+
+It is an ordinary param from then on: every scope resolves it as it
+does any other, and a command line may set it. It is supplied only to
+a workload that reads it, so one that never mentions it is unchanged.
+A workload that declares `workload_dir` in its own `params:` keeps
+its own value. A bundled workload and one given inline have no
+directory of their own and get the working directory, which is what
+relative paths in them already resolve against.
+
 ### Explicit layering with Polydat helpers
 
 Closest-wins covers the common case, but workloads sometimes

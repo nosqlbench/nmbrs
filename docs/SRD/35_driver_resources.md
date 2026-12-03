@@ -1056,6 +1056,23 @@ Three pushes, each independently shippable:
 
 ---
 
+## Pool extensions
+
+The pool's entries are adapters: keyed by adapter params, shared
+across the phases whose params agree, closed when the last predicted
+phase detaches. Some session-lived state does not fit that shape. A
+logfile tail ([SRD-117](117_logfile_adapter.md)) is keyed by an op
+field, and must keep reading through phases that do not use it.
+
+`ResourcePool::extension::<T>(init)` gives the session's one value of
+type `T`, made on first use. `T` implements `PoolExtension`, whose
+`close` is called once at `shutdown`, off the async workers, so it
+may stop a thread and wait for it. It is a call and not a drop
+because other holders of the value may outlive the pool.
+
+`resource_pool::active_pool()` gives the running session's pool, for
+an adapter that reaches its extension at `map_op`.
+
 ## Out of scope
 
 - Actual *connection pooling inside* a driver instance. That's
