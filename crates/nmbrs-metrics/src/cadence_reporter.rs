@@ -1286,7 +1286,17 @@ fn fanout_owner(
             // escalate the stall timeout — the same policy the bounded
             // channel had when it filled. Keeps a wedged sink from piling
             // up unbounded `lock().await` waiters.
-            if sub.state.pending() >= sub.opts.channel_capacity as u64 {
+            //
+            // A sealed window is never dropped. A quiesce, a scope close
+            // and the shutdown flush each seal one window per path, all
+            // at once, and those windows are the last (for a short run,
+            // the only) record of their paths: dropping the ones past
+            // capacity lost whole series whenever more paths sealed
+            // together than the capacity. Their number is bounded by the
+            // paths, not by time, so they cannot pile up as a steady
+            // stream behind a wedged sink can.
+            let sealed = snapshot.close_reason().is_some();
+            if !sealed && sub.state.pending() >= sub.opts.channel_capacity as u64 {
                 let drops = sub.state.consecutive_drops.fetch_add(1, Ordering::Relaxed) + 1;
                 if let Some(timeout) = sub.opts.timeout {
                     let last = sub
@@ -1780,6 +1790,36 @@ mod tests {
         assert!(
             count.load(Ordering::Relaxed) > after_first,
             "subscriber must remain alive + receiving after quiesce"
+        );
+    }
+
+    /// Every path's sealed window reaches the subscriber, however many
+    /// paths seal at once. Forty paths against a capacity of eight used
+    /// to deliver about eight and drop the rest without a word.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_sealed_window_is_delivered_past_the_capacity() {
+        const PATHS: u64 = 40;
+        let cadences = Cadences::new(&[Duration::from_secs(60)]).unwrap();
+        let reporter = Arc::new(CadenceReporter::new(CadenceTree::plan_default(cadences)));
+        let count = Arc::new(AtomicU64::new(0));
+        let _id = reporter
+            .subscribe(
+                Duration::from_secs(60),
+                Box::new(CountingReporter {
+                    count: count.clone(),
+                }),
+                SubscriptionOpts::default(),
+            )
+            .unwrap();
+        for path in 0..PATHS {
+            let labels = Labels::of("device", format!("d{path}"));
+            reporter.ingest(&labels, counter_set(Duration::from_millis(100), 1));
+        }
+        reporter.quiesce(Duration::from_secs(5)).await;
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            PATHS,
+            "one sealed window per path must be delivered"
         );
     }
 
