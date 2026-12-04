@@ -16,9 +16,9 @@
 # `file:` is written here as a mapping. The name is a pattern, and
 # this one has a decimal-digit group: with several matching files
 # (`flush-1.log`, `flush-2.log`, …) the group gives the order they are
-# read in. As a mapping the pattern keeps its own braces, so a
-# quantifier such as `\d{2}` can be written; as plain text it could
-# not, since braces in a text field are bind points.
+# read in. A brace of the pattern's own, such as a quantifier, is
+# written escaped (`\d\{2\}`): an unescaped brace group in op text is
+# a bind point.
 #
 #@ case one_cycle_per_event
 #@   session cwd

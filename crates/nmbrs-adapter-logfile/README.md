@@ -70,13 +70,18 @@ decimal-digit groups, compared as numbers: `order: ascending` (the default)
 reads the lowest first, `order: descending` the highest, and a file in which a
 digit group took no part, such as the unnumbered live file, is read last.
 
-Written as text, `file:` is a template like any op field, so braces in it are
-bind points. A name pattern with a brace quantifier is written as a mapping,
-which keeps the pattern's own braces:
+`file:` can also be written as a mapping, which gives the directory and the
+name pattern separately:
 
 ```yaml
-file: { dir: "{logdir}", name: 'app-(\d{8})-(\d+)\.log' }
+file: { dir: "{logdir}", name: 'app-(\d\{8\})-(\d+)\.log' }
 ```
+
+Every text in an op is a template, here and in `rules:`: `{name}` is a bind
+point. A brace that belongs to a pattern, such as a quantifier, is written
+`\{` and `\}`. A brace group that is neither a name nor an expression is
+refused when the workload loads, so an unescaped `\d{8}` is an error and is
+never rewritten.
 
 `{workload_dir}` in `dir:` is the directory the workload file is in.
 

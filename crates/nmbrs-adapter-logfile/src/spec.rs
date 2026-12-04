@@ -235,30 +235,31 @@ impl Start {
     }
 }
 
-/// Replace each `{name}` in `text` whose content is an identifier.
-/// Braces around anything else (`\d{8}`, `{2,3}`) are left as written.
+/// The final text of an op field: each `{name}` is replaced by what
+/// `lookup` answers for it, and each `\{` and `\}` is written as the
+/// brace alone, so a pattern's own braces are written escaped
+/// (`\d\{8\}`). The text is divided as the core divides it
+/// (`nmbrs_workload::op_text`).
+///
+/// The core refuses a brace group that is neither a name nor an
+/// expression when the workload loads, so any other group here is
+/// kept as written.
 pub fn substitute(
     text: &str,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<String, Unresolved> {
+    use nmbrs_workload::op_text::Piece;
+
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        match after.find('}') {
-            Some(close) if is_identifier(&after[..close]) => {
-                let name = &after[..close];
-                out.push_str(&lookup(name).ok_or_else(|| Unresolved(name.to_string()))?);
-                rest = &after[close + 1..];
+    for piece in nmbrs_workload::op_text::pieces(text) {
+        match piece {
+            Piece::Brace(brace) => out.push(brace),
+            Piece::Group { body, .. } if is_identifier(body) => {
+                out.push_str(&lookup(body).ok_or_else(|| Unresolved(body.to_string()))?);
             }
-            _ => {
-                out.push('{');
-                rest = after;
-            }
+            other => other.as_written(&mut out),
         }
     }
-    out.push_str(rest);
     Ok(out)
 }
 

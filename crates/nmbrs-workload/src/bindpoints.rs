@@ -9,6 +9,8 @@
 
 use polydat::ast::PortType;
 
+use crate::op_text::Piece;
+
 /// Namespace qualifier for a bind point reference.
 ///
 /// Each namespace has one qualifier word, written lower-case:
@@ -134,111 +136,157 @@ pub fn classify_field(value: &str) -> Result<FieldType, String> {
 
 /// Extract all bind points from a string.
 ///
-/// Fails when a bind point is malformed: a `{name:<type>}` lvalue
-/// assertion whose type is a spelling polydat retired or a type a
-/// workload may not assert (see [`split_lvalue_spec`]). The error
-/// quotes the bind point; a caller that knows the op and field
+/// The text is divided by [`crate::op_text::pieces`]: `\{` and `\}`
+/// are literal braces, and a brace that opens a quoted map is literal.
+/// Each `{{ … }}` is an inline definition and each `{ … }` group is
+/// what [`classify_group`] says it is.
+///
+/// Fails when a group is not a bind point (see [`classify_group`]).
+/// The error quotes the group; a caller that knows the op and field
 /// prefixes them.
 pub fn extract_bind_points(value: &str) -> Result<Vec<BindPoint>, String> {
     let mut points = Vec::new();
-    let chars: Vec<char> = value.chars().collect();
-    let mut i = 0;
-
-    while i < chars.len() {
-        if chars[i] == '{' {
-            if i + 1 < chars.len() && chars[i + 1] == '{' {
-                // Inline definition: {{expr}}
-                i += 2;
-                let start = i;
-                while i + 1 < chars.len() && !(chars[i] == '}' && chars[i + 1] == '}') {
-                    i += 1;
-                }
-                if i + 1 < chars.len() {
-                    let expr: String = chars[start..i].iter().collect();
-                    points.push(BindPoint::InlineDefinition(expr.trim().to_string()));
-                    i += 2; // skip }}
-                }
-            } else {
-                // Single brace: {name}, {:=expr}, {:=expr:=}, or {expr}
-                // First, peek ahead to check if this is a CQL map literal
-                // (starts with ' or ", possibly after whitespace — covers
-                // multi-line CQL maps where the opening `{` sits on its
-                // own line). If so, skip just the opening brace and
-                // continue scanning — inner {name} refs are still valid.
-                let next_nonspace = chars[i + 1..].iter().find(|c| !c.is_whitespace()).copied();
-                if matches!(next_nonspace, Some(c) if is_literal_start(c)) {
-                    // CQL map literal: {'key': '{value}'} — skip the opening {
-                    // but continue scanning so inner bind points are found.
-                    i += 1;
-                    continue;
-                }
-
-                i += 1;
-                let start = i;
-                let mut depth = 1u32;
-                while i < chars.len() {
-                    if chars[i] == '{' {
-                        depth += 1;
-                    }
-                    if chars[i] == '}' {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    i += 1;
-                }
-                if i < chars.len() {
-                    let raw: String = chars[start..i].iter().collect();
-                    let raw = raw.trim();
-
-                    if is_literal_content(raw) {
-                        // Fallback: content has quotes — literal text, not a bind point.
-                        i += 1;
-                    } else if let Some(expr) = raw.strip_prefix(":=") {
-                        // Explicit {:=expr} or {:=expr:=} syntax
-                        let expr = expr.strip_suffix(":=").unwrap_or(expr).trim();
-                        points.push(BindPoint::InlineDefinition(expr.to_string()));
-                        i += 1;
-                    } else if let Some((name_part, spec)) = extract_lvalue_spec(raw)? {
-                        // Lvalue-asserted reference: `{name:*}` (wildcard)
-                        // or `{name:<typename>}` (explicit polydat type).
-                        // Detected BEFORE `is_expression` so the `:*` /
-                        // `:type` suffix doesn't get misclassified as
-                        // an operator. The body still routes through
-                        // `parse_qualified_ref` for completeness, though
-                        // qualifier+spec composition is not currently
-                        // supported (the lvalue-spec detector only
-                        // matches when `name_part` is a bare identifier).
-                        let (qualifier, name) = parse_qualified_ref(name_part)?;
-                        points.push(BindPoint::Reference {
-                            name,
-                            qualifier,
-                            lvalue_spec: Some(spec),
-                        });
-                        i += 1;
-                    } else if is_expression(raw) {
-                        // Content has operators/parens — treat as inline expression
-                        points.push(BindPoint::InlineDefinition(raw.to_string()));
-                        i += 1;
-                    } else {
-                        // Simple identifier — reference bind point
-                        let (qualifier, name) = parse_qualified_ref(raw)?;
-                        points.push(BindPoint::Reference {
-                            name,
-                            qualifier,
-                            lvalue_spec: None,
-                        });
-                        i += 1;
-                    }
-                }
+    for piece in crate::op_text::pieces(value) {
+        match piece {
+            Piece::Text(_) | Piece::Brace(_) => {}
+            Piece::Inline { body, .. } => {
+                points.push(BindPoint::InlineDefinition(body.to_string()));
             }
-        } else {
-            i += 1;
+            Piece::Group { body, .. } => points.push(classify_group(body)?),
         }
     }
-
     Ok(points)
+}
+
+/// What a `{ … }` group in an op field is, from its trimmed body:
+///
+/// - `{:=expr}` or `{:=expr:=}`: an inline definition.
+/// - `{name:*}` or `{name:<type>}`: a reference with an lvalue
+///   assertion.
+/// - a body with a call or an operator (`{mod(cycle, 10)}`,
+///   `{a + b}`): an inline definition.
+/// - `{name}`, `{a.b}`, `{input:name}`, `{k_{k}_limits}`: a
+///   reference.
+///
+/// Anything else is refused: a group that is none of these is text
+/// the workload meant literally (a regex quantifier `{8}`, a set
+/// `{0, 1}`, a format spec `{:5.2}`), and reading it as a bind point
+/// would rewrite the field. The error says how to write it as text
+/// and how to write it as an expression.
+///
+/// Also fails on a `{name:<type>}` assertion whose type is a spelling
+/// polydat retired or a type a workload may not assert (see
+/// [`split_lvalue_spec`]), and on a retired qualifier spelling.
+pub fn classify_group(body: &str) -> Result<BindPoint, String> {
+    if let Some(expr) = body.strip_prefix(":=") {
+        let expr = expr.strip_suffix(":=").unwrap_or(expr).trim();
+        return Ok(BindPoint::InlineDefinition(expr.to_string()));
+    }
+    // An lvalue assertion is detected before `is_expression`, so the
+    // `*` of `{name:*}` is not read as multiplication.
+    if let Some((name_part, spec)) = extract_lvalue_spec(body)? {
+        let (qualifier, name) = parse_qualified_ref(name_part)?;
+        return Ok(BindPoint::Reference {
+            name,
+            qualifier,
+            lvalue_spec: Some(spec),
+        });
+    }
+    if is_expression(body) {
+        return Ok(BindPoint::InlineDefinition(body.to_string()));
+    }
+    let (qualifier, name) = parse_qualified_ref(body)?;
+    if !is_reference_name(&name) {
+        return Err(format!(
+            "`{{{body}}}` is not a bind point: its content is neither a name nor \
+             an expression. Write `\\{{{body}\\}}` for literal braces, or \
+             `{{{{{body}}}}}` for an expression"
+        ));
+    }
+    Ok(BindPoint::Reference {
+        name,
+        qualifier,
+        lvalue_spec: None,
+    })
+}
+
+/// Rewrite each inline definition in an op field's text as a
+/// reference: `{{expr}}`, `{:=expr}`, `{:=expr:=}` and a `{expr}`
+/// group [`classify_group`] reads as an expression each become
+/// `{name}`, where `name` is what `name_for` answers for the
+/// expression. A definition `name_for` has no name for, and
+/// everything else, is kept as written, escaped braces included.
+pub fn rewrite_inline_definitions(
+    text: &str,
+    mut name_for: impl FnMut(&str) -> Option<String>,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    for piece in crate::op_text::pieces(text) {
+        let expr = match piece {
+            Piece::Inline { body, .. } => Some(body.to_string()),
+            Piece::Group { body, .. } => match classify_group(body) {
+                Ok(BindPoint::InlineDefinition(expr)) => Some(expr),
+                _ => None,
+            },
+            Piece::Text(_) | Piece::Brace(_) => None,
+        };
+        match expr.and_then(|expr| name_for(&expr)) {
+            Some(name) => {
+                out.push('{');
+                out.push_str(&name);
+                out.push('}');
+            }
+            None => piece.as_written(&mut out),
+        }
+    }
+    out
+}
+
+/// True when `s` can name a wire in a `{ … }` reference: an
+/// identifier (`name`), a dotted chain of them (`q.cursor.idx`), or
+/// either with `{name}` groups inside it that are filled in before
+/// the name is looked up (`k_{k}_limits`).
+pub fn is_reference_name(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut at = 0;
+    // True where a segment starts: at the beginning and after a dot.
+    let mut segment_start = true;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'{' => {
+                let Some(close) = s[at..].find('}') else {
+                    return false;
+                };
+                if !is_bare_identifier(&s[at + 1..at + close]) {
+                    return false;
+                }
+                at += close + 1;
+                segment_start = false;
+            }
+            b'.' => {
+                if segment_start {
+                    return false;
+                }
+                at += 1;
+                segment_start = true;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                at += 1;
+                segment_start = false;
+            }
+            b if b.is_ascii_digit() => {
+                if segment_start {
+                    return false;
+                }
+                at += 1;
+            }
+            _ => return false,
+        }
+    }
+    !segment_start
 }
 
 /// Detect whether bind point content is a Polydat expression (not a simple name).
@@ -351,34 +399,23 @@ pub(crate) fn is_bare_identifier(s: &str) -> bool {
 }
 
 fn is_expression(s: &str) -> bool {
-    // Simple identifiers: [a-zA-Z_][a-zA-Z0-9_-]*
-    // Hyphens are valid in identifiers (e.g. my-variable), so only treat
-    // `-` as an expression indicator when it is a unary minus (first char
-    // followed by a digit) which marks a negative numeric literal.
-    s.contains('(') || s.contains(')') ||
-    s.contains('+') || s.contains('*') || s.contains('/') ||
-    s.contains('%') || s.contains('^') || s.contains('&') ||
-    s.contains('|') || s.contains('!') || s.contains('<') ||
-    s.contains('>') ||
-    // Numeric literal (starts with digit)
-    s.starts_with(|c: char| c.is_ascii_digit()) ||
-    // Negative literal: starts with - followed by digit
-    (s.starts_with('-') && s.len() > 1 && s.as_bytes()[1].is_ascii_digit())
-}
-
-/// Content between `{` and `}` that is clearly literal text — not a
-/// binding name or Polydat expression. If the content starts with a quote
-/// character, it's a literal value (e.g. CQL map `{'class': ...}`),
-/// never a bind point or expression.
-fn is_literal_content(s: &str) -> bool {
-    s.starts_with('\'') || s.starts_with('"')
-}
-
-/// Check if a character indicates the start of a CQL map/JSON literal
-/// after an opening brace. `{'key': ...}` and `{"key": ...}` are
-/// literal map content, not bind points.
-fn is_literal_start(c: char) -> bool {
-    c == '\'' || c == '"'
+    // A call or an operator. `-` is not one of them: `a-b` reads as a
+    // hyphenated word, which is neither a name nor an expression, and
+    // a subtraction is written `{{a - b}}`. A bare number is not an
+    // expression either: `{8}` is a regex quantifier far more often
+    // than it is the constant 8.
+    s.contains('(')
+        || s.contains(')')
+        || s.contains('+')
+        || s.contains('*')
+        || s.contains('/')
+        || s.contains('%')
+        || s.contains('^')
+        || s.contains('&')
+        || s.contains('|')
+        || s.contains('!')
+        || s.contains('<')
+        || s.contains('>')
 }
 
 /// Parse a qualified reference like "input:cycle" or just "cycle".
@@ -806,17 +843,64 @@ mod tests {
         assert!(!is_expression("user_id"));
     }
 
+    /// A bare number is not an expression: `{8}` is a regex
+    /// quantifier, not the constant 8.
     #[test]
-    fn is_expression_rejects_hyphenated_names() {
-        assert!(!is_expression("my-variable"));
-        assert!(!is_expression("some-long-name"));
+    fn a_bare_number_is_not_an_expression() {
+        assert!(!is_expression("42"));
+        assert!(!is_expression("3.14"));
+        assert!(!is_expression("-5"));
+        assert!(is_expression("2 * n"));
+    }
+
+    /// A group that is neither a name nor an expression is refused,
+    /// with both ways to write what was meant.
+    #[test]
+    fn a_group_that_is_not_a_bind_point_is_refused() {
+        for body in [
+            "8",
+            "2,3",
+            "0, 1, 2",
+            ":5.2",
+            "my-variable",
+            "a b",
+            "a - b",
+            "host:auth_token",
+        ] {
+            let err = extract_bind_points(&format!("x {{{body}}} y")).unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "`{{{body}}}` is not a bind point: its content is neither a name nor \
+                     an expression. Write `\\{{{body}\\}}` for literal braces, or \
+                     `{{{{{body}}}}}` for an expression"
+                ),
+            );
+        }
+    }
+
+    /// `\{` and `\}` are literal braces: what is between them is not
+    /// a bind point, and a bind point beside them still is.
+    #[test]
+    fn escaped_braces_hold_no_bind_point() {
+        assert_eq!(classify_field(r"^\d\{8\}$").unwrap(), FieldType::Static);
+        assert_eq!(
+            referenced_bindings(r"^\d\{2,3\}-{node}\.log$").unwrap(),
+            vec!["node"]
+        );
+        assert_eq!(classify_field(r"\{name\}").unwrap(), FieldType::Static);
     }
 
     #[test]
-    fn is_expression_detects_numeric_literals() {
-        assert!(is_expression("42"));
-        assert!(is_expression("3.14"));
-        assert!(is_expression("-5"));
+    fn reference_names() {
+        for name in ["a", "_a1", "q.cursor.idx", "k_{k}_limits", "{profile}_rows"] {
+            assert!(is_reference_name(name), "{name}");
+        }
+        for name in [
+            "", "8", "a-b", "a b", ".a", "a.", "a..b", "a.1", "k_{k", "k_{1}", ":x",
+        ] {
+            assert!(!is_reference_name(name), "{name}");
+        }
     }
 
     #[test]
@@ -929,21 +1013,6 @@ mod tests {
             BindPoint::Reference {
                 name: "user_id".into(),
                 qualifier: BindQualifier::Bind,
-                lvalue_spec: None,
-            }
-        );
-    }
-
-    #[test]
-    fn unknown_qualifier_becomes_unqualified() {
-        // "host" is not a qualifier — treated as unqualified
-        let points = extract_bind_points("{host:auth_token}").unwrap();
-        assert_eq!(points.len(), 1);
-        assert_eq!(
-            points[0],
-            BindPoint::Reference {
-                name: "host:auth_token".into(),
-                qualifier: BindQualifier::None,
                 lvalue_spec: None,
             }
         );

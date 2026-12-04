@@ -571,18 +571,21 @@ pub static NULL_WIRES: NullWireSource = NullWireSource;
 /// per SRD-68 Push 5 — replaces the synthesis-layer
 /// `substitute_bind_points*` text-mutation pass.
 ///
-/// Honors the standard placeholder escape rules established by
-/// `nmbrs_workload::bindpoints`:
-/// - `\{` / `\}` — literal brace, passes through unchanged.
+/// The text is divided by `nmbrs_workload::op_text::pieces`, and
+/// this is the reader that produces final text:
+/// - `\{` / `\}` — written as the brace alone.
 /// - `{{...}}` — inline-expression form, reserved for the
 ///   `{{<polydat-expr>}}` desugar surface; passes through unchanged
 ///   (compiled into bindings before reaching cycle time).
 /// - Qualifier-prefixed forms (`{bind:name}` / `{capture:name}`
 ///   / `{input:name}`) — the current Push 5 contract is bare
 ///   `{name}` only; qualifier-prefixed references error.
-/// - `{` followed by non-identifier text — passes through (CQL
-///   map literals like `{'class': 'SimpleStrategy'}`, JSON object
-///   literals like `{"a": 1}`, format specs like `{:5.2}`).
+/// - a brace that opens a quoted map (`{'class': …}`, `{"a": 1}`)
+///   is literal, and a bind point inside the map is resolved.
+/// - a group whose body is not a name passes through unchanged. A
+///   workload cannot write one (the bind-point scanner refuses it at
+///   load); it reaches here only inside a value an earlier pass wrote
+///   into the text.
 ///
 /// Returns `Err` with a descriptive message when a bare `{name}`
 /// reference doesn't resolve through `wires` — SRD-68 invariant
@@ -590,92 +593,25 @@ pub static NULL_WIRES: NullWireSource = NullWireSource;
 /// dispatch error path) surface this as a phase-stopping
 /// diagnostic.
 pub fn substitute_via_wires(template: &str, wires: &dyn WireSource) -> Result<String, String> {
-    // Mirror the brace-handling algorithm of
-    // `nmbrs_workload::bindpoints::extract_bind_points`: when `{` is
-    // followed by a literal-start character (`'` or `"`), emit the
-    // brace and continue scanning so nested `{name}` placeholders
-    // INSIDE CQL map / JSON object literals still get resolved.
-    // Track brace depth so a top-level `{name}` whose body itself
-    // contains balanced braces (rare) isn't truncated at the first
-    // closing brace.
-    let chars: Vec<char> = template.chars().collect();
-    let n = chars.len();
+    use nmbrs_workload::op_text::Piece;
+
     let mut out = String::with_capacity(template.len());
-    let mut i = 0;
-    while i < n {
-        // `\{` / `\}` — pass through, two chars.
-        if chars[i] == '\\' && i + 1 < n && (chars[i + 1] == '{' || chars[i + 1] == '}') {
-            out.push(chars[i]);
-            out.push(chars[i + 1]);
-            i += 2;
-            continue;
-        }
-        // `{{ ... }}` — inline-expression form. Reserved for the
-        // Polydat desugar surface; passes through unchanged at cycle
-        // time (compiled into bindings before reaching this
-        // path).
-        if i + 1 < n && chars[i] == '{' && chars[i + 1] == '{' {
-            let start = i;
-            let mut j = i + 2;
-            while j + 1 < n && !(chars[j] == '}' && chars[j + 1] == '}') {
-                j += 1;
+    for piece in nmbrs_workload::op_text::pieces(template) {
+        let (raw, body) = match piece {
+            Piece::Text(text) => {
+                out.push_str(text);
+                continue;
             }
-            let end = (j + 2).min(n);
-            out.extend(&chars[start..end]);
-            i = end;
-            continue;
-        }
-        if chars[i] != '{' {
-            out.push(chars[i]);
-            i += 1;
-            continue;
-        }
-        // CQL map / JSON object literal: `{` followed by
-        // (whitespace?) `'`/`"`. Emit just the `{` and
-        // continue scanning so any nested `{name}` placeholders
-        // inside still resolve. Whitespace tolerance covers
-        // multi-line CQL maps written with the opening brace
-        // on its own line (e.g. `compaction = {\n  'class':
-        // …\n}`).
-        let next_nonspace = chars[i + 1..].iter().find(|c| !c.is_whitespace()).copied();
-        if matches!(next_nonspace, Some('\'') | Some('"')) {
-            out.push('{');
-            i += 1;
-            continue;
-        }
-        // Single `{...}` form: depth-track to find the matching
-        // `}` so balanced inner braces don't truncate the body.
-        let body_start = i + 1;
-        let mut j = body_start;
-        let mut depth: u32 = 1;
-        while j < n {
-            if chars[j] == '{' {
-                depth += 1;
+            Piece::Brace(brace) => {
+                out.push(brace);
+                continue;
             }
-            if chars[j] == '}' {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
+            Piece::Inline { raw, .. } => {
+                out.push_str(raw);
+                continue;
             }
-            j += 1;
-        }
-        if j >= n {
-            // Unterminated — treat as literal char.
-            out.push('{');
-            i += 1;
-            continue;
-        }
-        let body: String = chars[body_start..j].iter().collect();
-        let body = body.trim();
-        let after = j + 1;
-        // Empty body — pass through.
-        if body.is_empty() {
-            out.push('{');
-            out.push('}');
-            i = after;
-            continue;
-        }
+            Piece::Group { raw, body } => (raw, body),
+        };
         // Qualifier-prefixed form (`{bind:name}`, `{capture:name}`,
         // `{input:name}`) — SRD-68 Push 5 contract is bare names
         // only at cycle time.
@@ -690,18 +626,13 @@ pub fn substitute_via_wires(template: &str, wires: &dyn WireSource) -> Result<St
         // (`q.cursor.idx`) follow the field-access wire
         // convention and resolve through their flattened
         // spelling (`q__cursor__idx`) — same rule the DSL
-        // compiler and kernel lookup apply. Everything else
-        // (format specs `{:5.2}`, expressions `{a+b}`, etc.)
-        // passes through unchanged.
+        // compiler and kernel lookup apply.
         let wire_name: std::borrow::Cow<'_, str> = if is_bare_ident(body) {
             std::borrow::Cow::Borrowed(body)
         } else if is_dotted_ident(body) {
             std::borrow::Cow::Owned(body.replace('.', "__"))
         } else {
-            out.push('{');
-            out.push_str(body);
-            out.push('}');
-            i = after;
+            out.push_str(raw);
             continue;
         };
         let body = wire_name.as_ref();
@@ -770,7 +701,6 @@ pub fn substitute_via_wires(template: &str, wires: &dyn WireSource) -> Result<St
                 ));
             }
         }
-        i = after;
     }
     Ok(out)
 }

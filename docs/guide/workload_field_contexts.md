@@ -41,8 +41,18 @@ Inside a *string-via-template* field:
   surrounding text) preserves the typed value — useful for
   binding typed params like vectors to adapter ops without
   CSV stringification.
-- Bare braces inside CQL maps or JSON object literals (`{'k':
-  'v'}`, `{"a": 1}`) pass through verbatim.
+- A brace that opens a CQL map or a JSON object literal (`{'k':
+  'v'}`, `{"a": 1}`) is literal: a `{` whose next character is a
+  quote is not a bind point.
+- `\{` and `\}` are literal braces. A brace of your own, such as a
+  regex quantifier, is written this way: `'\d\{8\}'` reaches the
+  adapter as `\d{8}`.
+- Any other `{ … }` must be a name or an expression. `{8}`, `{2,3}`
+  and `{a - b}` are refused when the workload loads, with the escaped
+  form and the `{{ … }}` form to write instead.
+
+These rules hold for every text in an op, including text nested in a
+mapping or a list (SRD-21 §"Braces in op text").
 
 Inside a *GK-expression* or *wire-reference* field:
 

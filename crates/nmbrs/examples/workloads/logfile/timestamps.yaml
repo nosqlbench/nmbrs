@@ -6,9 +6,10 @@
 #   compactions   `await:` with `cycles: 2` consumes the log's two
 #                 compaction lines, one per cycle, in the order they
 #                 were logged. The rule is a `regex:`; its named groups
-#                 are the fields, typed by `fields:`. Because the rule
-#                 sits in a mapping, the expression keeps its own
-#                 braces, as in `\d{1,2}`.
+#                 are the fields, typed by `fields:`. A brace of the
+#                 expression's own is written escaped, as in
+#                 `\d\{1,2\}`: an unescaped brace group in op text
+#                 is a bind point.
 #
 #   inspect       `observe:` reads what every rule has found. Each
 #                 match carries two times: `<rule>_at` is the line's own
@@ -47,7 +48,7 @@ phases:
         timezone: UTC
         rules:
           compacted:
-            regex: 'Compacted (?P<inputs>\d{1,2}) sstables to (?P<outputs>\d+), (?P<bytes>\d+) bytes'
+            regex: 'Compacted (?P<inputs>\d\{1,2\}) sstables to (?P<outputs>\d+), (?P<bytes>\d+) bytes'
             fields: { inputs: u64, outputs: u64, bytes: u64 }
             record: { bytes: counter }
           fault:

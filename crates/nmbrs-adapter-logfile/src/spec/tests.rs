@@ -59,10 +59,10 @@ fn a_defining_op_is_read_with_its_defaults_and_rules() {
 }
 
 #[test]
-fn file_as_a_mapping_keeps_the_patterns_own_braces() {
+fn file_as_a_mapping_joins_a_directory_and_a_name_pattern() {
     let spec = read_op(
         &op(json!({
-            "file": { "dir": "{logdir}/", "name": r"app-(\d{8})-x{2,3}\.log" },
+            "file": { "dir": "{logdir}/", "name": r"app-(\d\{8\})-x\{2,3\}\.log" },
             "observe": "all",
         })),
         &params,
@@ -96,10 +96,14 @@ fn an_op_that_only_names_a_tail_defines_nothing() {
 }
 
 #[test]
-fn quantifier_braces_are_not_names() {
+fn escaped_braces_are_the_patterns_own() {
     assert_eq!(
-        substitute(r"app-\d{8}-x{2,3}.log", &params).unwrap(),
+        substitute(r"app-\d\{8\}-x\{2,3\}.log", &params).unwrap(),
         r"app-\d{8}-x{2,3}.log"
+    );
+    assert_eq!(
+        substitute(r"\{logdir\}/{logdir}", &params).unwrap(),
+        "{logdir}//var/log/server"
     );
     assert_eq!(
         substitute("{logdir}/a", &params).unwrap(),

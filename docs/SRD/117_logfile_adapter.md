@@ -184,28 +184,28 @@ dot.
 `file:` has a second form, a mapping:
 
 ```yaml
-file: { dir: "{logdir}", name: 'app-(\d{8})-(\d+)\.log' }
+file: { dir: "{logdir}", name: 'app-(\d\{8\})-(\d+)\.log' }
 ```
 
 `{workload_dir}` in `dir:` is the directory the workload file is in
 ([SRD-21](21_parameters.md)), for a log kept beside the workload.
 
-The mapping form exists because of braces. Text in an op field is a template, and
-the core reads every brace group in it as a bind point
-([SRD-21](21_parameters.md)), so a name pattern with a brace
-quantifier cannot be written as text: `\d{8}` would be read as a
-reference to something named `8`. A mapping is not a template. In it
-only a `{name}` that is an identifier is replaced, by the adapter,
-and every other brace is the pattern's own. The same holds inside
-`rules:`, which is a mapping too, so a rule's `regex:` keeps its
-quantifiers.
+The mapping form gives the directory and the name pattern separately.
+It changes nothing about braces. Every text in an op is a template
+([SRD-21](21_parameters.md) §"Braces in op text"), in `file:` in
+either form and in `rules:`: `{name}` is a bind point, and a brace
+that belongs to a pattern is written `\{` and `\}`, so a quantifier
+is `\d\{8\}`. A brace group that is neither a name nor an expression
+is refused when the workload loads; an unescaped `\d{8}` is an error,
+never a rewrite.
 
 The files the pattern matches are the tail's **file set**. They are
 one log, cut into pieces by rotation, and they are read as one stream.
 
 **The order comes from the pattern's decimal-digit groups.** Every
 capture group whose own expression can match only decimal digits
-(`(\d+)`, `(\d{8})`, `([0-9]+)`) is an ordering key. Each file's keys
+(`(\d+)`, `(\d{8})`, `([0-9]+)`; in a workload the second is written
+`(\d\{8\})`) is an ordering key. Each file's keys
 are read as integers and compared left to right. Other groups are
 grouping syntax and play no part.
 
@@ -1007,14 +1007,17 @@ Still open:
 
 ## 12. What the build settled
 
-- **Braces in `file:`.** The core reads every brace group in a text
-  op field as a bind point, so a brace quantifier in a name pattern
-  written as text was silently rewritten (`\d{8}` became `\d8`).
-  `file:` therefore has the mapping form of §3.2. The core's own
-  handling is recorded in [SRD-98](98_todo_deferred.md): a brace
-  group whose content is not a name or an expression should be
-  refused or passed through, and `\{` should be an escape in every
-  field as it already is in iteration sources.
+- **Braces in patterns.** As first built, the core read every brace
+  group in a text op field as a bind point, so a brace quantifier in
+  a name pattern written as text was silently rewritten (`\d{8}`
+  became `\d8`), and `file:` gained its mapping form to carry such a
+  pattern. The core has since been given one rule for braces
+  ([SRD-21](21_parameters.md) §"Braces in op text"): `\{` and `\}`
+  are literal in every op text, nested ones included, and a group
+  that is neither a name nor an expression is refused. Patterns are
+  written with escaped braces in both forms of `file:` and in
+  `rules:`; the mapping form stays as a way to give the directory and
+  the name separately.
 - **Always linked, not a feature.** The adapter is small and has no
   system dependency, like `stdout` and `http`.
 - **A tail stops at session end**, not when its last phase finishes.

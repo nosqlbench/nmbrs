@@ -235,6 +235,67 @@ ops:
     prepared: "UPDATE users SET tag = {capture:username} WHERE id = {bind:user_id}"
 ```
 
+### Braces in op text
+
+Every text in an op is read by one set of rules, a top-level field
+and a text nested in a mapping or a list alike. The division is made
+by `nmbrs_workload::op_text::pieces`, which every reader of op text
+uses: the bind-point scanner, the scope resolver, the inline
+expression rewriter, the cycle-time renderer
+(`wires::substitute_via_wires`) and the CQL statement walker. At each
+position, in this order:
+
+| Written | Is |
+|---------|----|
+| `\{`, `\}` | one literal brace |
+| `{{ expr }}` | an inline expression |
+| `{` then, after any whitespace, `'` or `"` | a literal brace: the opening of a CQL map or JSON object. The text after it is still read, so `{'class': '{strategy}'}` holds one bind point |
+| `{ body }` with balanced braces and a body that is not blank | a group |
+| any other `{` | a literal brace |
+
+A backslash before anything but a brace is an ordinary character, so
+`\d`, `\.` and `\n` in a pattern are untouched.
+
+A group is one of these, decided by `bindpoints::classify_group`:
+
+| Group | Is |
+|-------|----|
+| `{:=expr}`, `{:=expr:=}` | an inline expression |
+| `{name:*}`, `{name:<type>}` | a reference with an lvalue assertion |
+| a body with a call or an operator: `( ) + * / % ^ & \| ! < >` | an inline expression |
+| `{name}`, `{a.b.c}`, `{input:name}`, `{k_{k}_limits}` | a reference |
+
+**A group that is none of these is refused when the workload loads**,
+with the op and field named:
+
+```
+`{8}` is not a bind point: its content is neither a name nor an
+expression. Write `\{8\}` for literal braces, or `{{8}}` for an
+expression
+```
+
+This is what a regex quantifier (`\d{8}`, `x{2,3}`), a set (`{0, 1}`)
+or a format spec (`{:5.2}`) written without escapes gets. Before this
+rule such a group was read as a bind point or as the constant
+expression `8`, and the field was rewritten (`\d{8}` became `\d8`)
+with no diagnostic. A bare number is therefore not an expression, and
+neither is a body whose only operator-like character is `-` or `=`:
+`{a - b}` and `{a == b}` are written `{{a - b}}` and `{{a == b}}`.
+
+Escapes are kept by every reader that passes text on and are removed
+once, by the reader that produces the final text: the renderer for a
+field with bind points, and `op_text::unescape` for an adapter that
+reads a field itself. A pattern is written
+`'^app-(\d\{8\})\.log$'` and the adapter receives
+`^app-(\d{8})\.log$`.
+
+Two limits are known. A literal backslash directly before a bind
+point (`\{name}` meaning a backslash and then the value) cannot be
+written in text; an inline expression supplies it. And a value the
+scope resolver writes into a field is read again as op text by the
+readers after it, so a param whose value holds a brace group is
+subject to these rules where it lands.
+
 ### Workload Params vs Polydat Bindings
 
 Workload params are expanded **before** Polydat compilation. GK

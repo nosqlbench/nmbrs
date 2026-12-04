@@ -65,19 +65,10 @@ pub fn synthesize_inline_workload(op_template: &str) -> Result<Workload, String>
     let mut inline_exprs: Vec<String> = Vec::new();
     let mut expr_index: HashMap<String, usize> = HashMap::new();
 
-    // First pass: discover all inline expressions across all segments.
-    // Sources: {{expr}} (double-brace), {expr} (detected expression),
-    // {:=expr}, {:=expr:=}
+    // First pass: discover all inline expressions across all segments:
+    // `{{expr}}`, `{:=expr}`, `{:=expr:=}` and a `{expr}` group the
+    // bind-point scanner reads as an expression.
     for seg in &segments {
-        // Double-brace {{expr}}
-        for expr in extract_inline_exprs(&seg.template) {
-            if !expr_index.contains_key(&expr) {
-                let idx = inline_exprs.len();
-                expr_index.insert(expr.clone(), idx);
-                inline_exprs.push(expr);
-            }
-        }
-        // Single-brace expressions detected by bind point parser
         for bp in crate::bindpoints::extract_bind_points(&seg.template)? {
             if let crate::bindpoints::BindPoint::InlineDefinition(expr) = bp
                 && !expr_index.contains_key(&expr)
@@ -371,168 +362,13 @@ fn parse_segment(s: &str) -> OpSegment {
     }
 }
 
-/// Extract all `{{expr}}` occurrences from a template string.
-fn extract_inline_exprs(template: &str) -> Vec<String> {
-    let mut exprs = Vec::new();
-    let bytes = template.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i + 1 < len {
-        if bytes[i] == b'{' && bytes[i + 1] == b'{' {
-            // Find matching }}.
-            let start = i + 2;
-            let mut depth = 1u32;
-            let mut j = start;
-            while j + 1 < len {
-                if bytes[j] == b'{' && bytes[j + 1] == b'{' {
-                    depth += 1;
-                    j += 2;
-                } else if bytes[j] == b'}' && bytes[j + 1] == b'}' {
-                    depth -= 1;
-                    if depth == 0 {
-                        let expr = template[start..j].trim().to_string();
-                        if !expr.is_empty() {
-                            exprs.push(expr);
-                        }
-                        i = j + 2;
-                        break;
-                    }
-                    j += 2;
-                } else {
-                    j += 1;
-                }
-            }
-            if depth > 0 {
-                // Unmatched {{ — skip past it.
-                i += 2;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    exprs
-}
-
-/// Rewrite a template by replacing inline expressions with `{__inline_N}`.
-/// Handles both `{{expr}}` (double-brace) and single-brace expressions
-/// ({:=expr}, {:=expr:=}, and auto-detected {expr}).
+/// Rewrite a template by replacing each inline expression with
+/// `{__inline_N}`.
 fn rewrite_template(template: &str, expr_index: &HashMap<String, usize>) -> String {
-    // First pass: rewrite {{expr}} double-brace forms
-    let after_double = rewrite_double_brace(template, expr_index);
-    // Second pass: rewrite single-brace expressions {expr}, {:=expr}, {:=expr:=}
-    rewrite_single_brace_exprs(&after_double, expr_index)
+    crate::bindpoints::rewrite_inline_definitions(template, |expr| {
+        expr_index.get(expr).map(|idx| format!("__inline_{idx}"))
+    })
 }
-
-fn rewrite_single_brace_exprs(template: &str, expr_index: &HashMap<String, usize>) -> String {
-    let mut result = String::with_capacity(template.len());
-    let chars: Vec<char> = template.chars().collect();
-    let mut i = 0;
-
-    while i < chars.len() {
-        if chars[i] == '{' && (i + 1 >= chars.len() || chars[i + 1] != '{') {
-            let start = i + 1;
-            let mut depth = 1u32;
-            let mut j = start;
-            while j < chars.len() {
-                if chars[j] == '{' {
-                    depth += 1;
-                }
-                if chars[j] == '}' {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                j += 1;
-            }
-            if j < chars.len() {
-                let raw: String = chars[start..j].iter().collect();
-                let raw = raw.trim();
-
-                // Check for {:=expr} or {:=expr:=}
-                let expr = if let Some(e) = raw.strip_prefix(":=") {
-                    Some(e.strip_suffix(":=").unwrap_or(e).trim())
-                } else if crate::bindpoints::is_expression_public(raw) {
-                    Some(raw)
-                } else {
-                    None
-                };
-
-                if let Some(expr) = expr {
-                    if let Some(&idx) = expr_index.get(expr) {
-                        result.push_str(&format!("{{__inline_{idx}}}"));
-                    } else {
-                        // Not in index — preserve as-is
-                        result.push('{');
-                        result.push_str(raw);
-                        result.push('}');
-                    }
-                } else {
-                    // Simple reference — preserve
-                    result.push('{');
-                    result.push_str(raw);
-                    result.push('}');
-                }
-                i = j + 1;
-            } else {
-                result.push(chars[i]);
-                i += 1;
-            }
-        } else {
-            result.push(chars[i]);
-            i += 1;
-        }
-    }
-    result
-}
-
-fn rewrite_double_brace(template: &str, expr_index: &HashMap<String, usize>) -> String {
-    let mut result = String::with_capacity(template.len());
-    let bytes = template.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        if i + 1 < len && bytes[i] == b'{' && bytes[i + 1] == b'{' {
-            let start = i + 2;
-            let mut depth = 1u32;
-            let mut j = start;
-            while j + 1 < len {
-                if bytes[j] == b'{' && bytes[j + 1] == b'{' {
-                    depth += 1;
-                    j += 2;
-                } else if bytes[j] == b'}' && bytes[j + 1] == b'}' {
-                    depth -= 1;
-                    if depth == 0 {
-                        let expr = template[start..j].trim().to_string();
-                        if let Some(&idx) = expr_index.get(&expr) {
-                            result.push_str(&format!("{{__inline_{idx}}}"));
-                        } else {
-                            // Should not happen, but preserve original.
-                            result.push_str(&template[i..j + 2]);
-                        }
-                        i = j + 2;
-                        break;
-                    }
-                    j += 2;
-                } else {
-                    j += 1;
-                }
-            }
-            if depth > 0 {
-                result.push_str(&template[i..]);
-                break;
-            }
-        } else {
-            result.push(bytes[i] as char);
-            i += 1;
-        }
-    }
-    result
-}
-
-// ─── Tests ──────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

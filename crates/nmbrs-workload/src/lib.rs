@@ -97,6 +97,7 @@ pub mod magnitude;
 pub mod metric_format;
 pub mod model;
 pub mod op_templates;
+pub mod op_text;
 pub mod parse;
 pub mod polydat_matter;
 /// Type names a workload writes, resolved to polydat `PortType`s.

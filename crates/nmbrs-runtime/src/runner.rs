@@ -4794,7 +4794,14 @@ fn scan_json_for_refs(v: &serde_json::Value, refs: &mut ParamRefs) {
 fn scan_param_refs(text: &str, refs: &mut ParamRefs) {
     let bytes = text.as_bytes();
     let mut i = 0;
+    // `\{` and `\}` are literal braces (`nmbrs_workload::op_text`).
+    let escaped =
+        |at: usize| bytes[at] == b'\\' && matches!(bytes.get(at + 1), Some(b'{') | Some(b'}'));
     while i < bytes.len() {
+        if escaped(i) {
+            i += 2;
+            continue;
+        }
         if bytes[i] != b'{' {
             i += 1;
             continue;
@@ -4804,6 +4811,10 @@ fn scan_param_refs(text: &str, refs: &mut ParamRefs) {
         let mut depth = 1;
         let mut j = body_start;
         while j < bytes.len() && depth > 0 {
+            if escaped(j) {
+                j += 2;
+                continue;
+            }
             match bytes[j] {
                 b'{' => depth += 1,
                 b'}' => depth -= 1,

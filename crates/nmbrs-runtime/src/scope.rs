@@ -3511,82 +3511,29 @@ fn resolve_placeholders_in_json(
 /// per-cycle binding set also pass through. Anything else is
 /// returned as an error in the `Err` Vec, with the field path
 /// for context.
+///
+/// The text is divided by `nmbrs_workload::op_text::pieces`. A later
+/// reader renders what this one returns, so `\{` and `\}` are kept
+/// as written.
 fn resolve_placeholders_in_string(
     s: &str,
     kernel: &dyn polydat::Kernel,
     per_cycle_names: &[String],
     field_path: &str,
 ) -> Result<String, Vec<String>> {
-    let bytes = s.as_bytes();
-    let n = bytes.len();
-    let mut out = String::with_capacity(n);
+    use nmbrs_workload::op_text::Piece;
+
+    let mut out = String::with_capacity(s.len());
     let mut errors: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < n {
-        // `\{` and `\}` are escapes — passthrough one char.
-        if bytes[i] == b'\\' && i + 1 < n && (bytes[i + 1] == b'{' || bytes[i + 1] == b'}') {
-            out.push(bytes[i] as char);
-            out.push(bytes[i + 1] as char);
-            i += 2;
+    for piece in nmbrs_workload::op_text::pieces(s) {
+        let Piece::Group { raw, body } = piece else {
+            piece.as_written(&mut out);
             continue;
-        }
-        // `{{ ... }}` is an inline expression — passthrough.
-        if i + 1 < n && bytes[i] == b'{' && bytes[i + 1] == b'{' {
-            // Find the matching `}}`.
-            let start = i;
-            let mut j = i + 2;
-            while j + 1 < n && !(bytes[j] == b'}' && bytes[j + 1] == b'}') {
-                j += 1;
-            }
-            let end = (j + 2).min(n);
-            out.push_str(&s[start..end]);
-            i = end;
-            continue;
-        }
-        if bytes[i] != b'{' {
-            out.push(bytes[i] as char);
-            i += 1;
-            continue;
-        }
-        // Find the matching `}` for this `{`.
-        let body_start = i + 1;
-        let mut j = body_start;
-        while j < n && bytes[j] != b'}' {
-            j += 1;
-        }
-        if j >= n {
-            // Unterminated `{` — treat as literal char and move on.
-            out.push('{');
-            i += 1;
-            continue;
-        }
-        let body = &s[body_start..j];
-        let after = j + 1;
-
-        // Qualified references stay as-is for downstream.
-        if body.contains(':') {
-            out.push('{');
-            out.push_str(body);
-            out.push('}');
-            i = after;
-            continue;
-        }
-
-        // Empty body — leave as-is, validator catches.
-        if body.is_empty() {
-            out.push('{');
-            out.push_str(body);
-            out.push('}');
-            i = after;
-            continue;
-        }
-
-        // Not a bare identifier — pass through (could be a format spec).
+        };
+        // Qualified references, composed names and expressions stay
+        // as written for the readers downstream.
         if !is_bare_ident(body) {
-            out.push('{');
-            out.push_str(body);
-            out.push('}');
-            i = after;
+            out.push_str(raw);
             continue;
         }
 
@@ -3597,10 +3544,7 @@ fn resolve_placeholders_in_string(
         // kernel here would bake in iteration 0's value (0) and
         // every subsequent iteration would emit the same string.
         if per_cycle_names.iter().any(|n| n == body) {
-            out.push('{');
-            out.push_str(body);
-            out.push('}');
-            i = after;
+            out.push_str(raw);
             continue;
         }
         // Bare ident — try kernel lookup. Computed outputs
@@ -3617,9 +3561,7 @@ fn resolve_placeholders_in_string(
             None if kernel.output_index(body).is_some() => {
                 // Defer to per-cycle resolution. Emit the
                 // placeholder unchanged.
-                out.push('{');
-                out.push_str(body);
-                out.push('}');
+                out.push_str(raw);
             }
             None => {
                 errors.push(format!(
@@ -3629,12 +3571,9 @@ fn resolve_placeholders_in_string(
                 // Still push the placeholder as-is so the rest of
                 // the string remains parseable for further error
                 // collection on the same field.
-                out.push('{');
-                out.push_str(body);
-                out.push('}');
+                out.push_str(raw);
             }
         }
-        i = after;
     }
 
     if errors.is_empty() {
@@ -3775,14 +3714,9 @@ pub fn rewrite_inline_exprs(ops: &mut [ParsedOp]) -> Result<HashMap<String, Stri
 
         // Rewrite this op's fields using its own mapping only.
         let rewrite = |s: &str| -> String {
-            let mut rewritten = s.to_string();
-            for (expr, name) in op_map {
-                rewritten = rewritten.replace(&format!("{{{{{expr}}}}}"), &format!("{{{name}}}"));
-                rewritten = rewritten.replace(&format!("{{:={expr}:=}}"), &format!("{{{name}}}"));
-                rewritten = rewritten.replace(&format!("{{:={expr}}}"), &format!("{{{name}}}"));
-                rewritten = rewritten.replace(&format!("{{{expr}}}"), &format!("{{{name}}}"));
-            }
-            rewritten
+            nmbrs_workload::bindpoints::rewrite_inline_definitions(s, |expr| {
+                op_map.get(expr).cloned()
+            })
         };
         for value in op.op.values_mut() {
             if let Some(s) = value.as_str() {

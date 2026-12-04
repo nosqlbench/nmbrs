@@ -13,13 +13,11 @@ use crate::units::parse_size;
 
 /// Read `file:`, in either of its forms.
 ///
-/// As text it is a path whose last component is the name pattern. Text
-/// in an op field is a template, in which the core reads every brace
-/// group as a bind point, so a name pattern with a brace quantifier
-/// (`\d{8}`) cannot be written that way. The mapping form
-/// `{ dir: <path>, name: <pattern> }` is not a template: only a
-/// `{name}` that is an identifier is replaced in it, and other braces
-/// are the pattern's own.
+/// As text it is a path whose last component is the name pattern. The
+/// mapping form `{ dir: <path>, name: <pattern> }` gives the two
+/// separately. Either way the text is a template like any op field: a
+/// `{name}` is a bind point, and a brace of the pattern's own is
+/// written escaped (`\d\{8\}`).
 pub(super) fn read_file(fields: &Fields<'_>) -> Result<Option<String>, SpecError> {
     let Some(Value::Object(parts)) = fields.op.get("file") else {
         return fields.text("file");

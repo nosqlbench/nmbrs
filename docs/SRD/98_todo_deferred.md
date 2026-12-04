@@ -182,29 +182,26 @@ been here for a year without movement, ask whether the
 shape we sketched is still right or whether the item should
 be retired entirely.
 
-## Brace groups in text op fields that are not bind points
+## Values written into op text are read again as op text
 
-Found 2026-12-03 while building the logfile adapter
-([SRD-117](117_logfile_adapter.md) §12).
+Found 2026-12-04 while giving op text one rule for braces
+([SRD-21](21_parameters.md) §"Braces in op text").
 
-`nmbrs_workload::bindpoints::extract_bind_points` reads every
-`{…}` in a text op field as a bind point. A group whose content is
-neither a name nor an expression is still taken as a reference:
-`\d{8}` in a field is read as a reference to `8` and the field is
-rewritten to `\d8`, with no diagnostic. `{2,3}` fails to compile as
-an expression, which at least stops the run.
+The scope resolver (`scope::resolve_placeholders_in_string`) writes a
+phase-constant value into a field as plain text, and the readers after
+it (the bind-point scanner an adapter runs at dispenser construction,
+the cycle-time renderer, the CQL statement walker) divide the whole
+field again. A value that holds a brace group is therefore read as op
+text where it lands: a param `pattern: '\d{8}'` used as `"{pattern}"`
+reaches the later readers as `\d{8}`, which the renderer passes
+through and the bind-point scanner refuses. The same holds for a
+value that holds `\{`.
 
-Two things are wrong. A reference whose name is not an identifier
-should be an error naming the field, not a substitution. And there is
-no way to write a literal brace in a text op field: `scan_one` (the
-iteration-source scanner) honours `\{` and `\}`, and
-`extract_bind_points` and the renderers behind it
-(`wires::substitute_via_wires` and the adapters' own statement
-walkers) do not.
-
-The fix is one escape rule applied by every scanner and renderer of
-op-field text, and a refusal of non-identifier references. It touches
-every adapter's rendering path, so it is its own change. Until then
-an adapter field that must hold braces of its own takes a mapping, as
-the logfile adapter's `file:` does.
-
+A value is data and should never be read as a template. The fix is
+for the resolver to write values escaped (`{` as `\{`), which needs
+every consumer of a resolved field to be a reader that removes
+escapes; several adapters and phase-level settings read resolved
+fields directly today. Until then a value that needs a brace group is
+written in the field itself, escaped, and not passed through a param.
+The CQL map case (`{'class': …}` in a param) is unaffected: a brace
+before a quote is literal to every reader.
