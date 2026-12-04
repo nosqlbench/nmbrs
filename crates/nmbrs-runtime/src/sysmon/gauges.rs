@@ -10,38 +10,44 @@ use std::sync::{Arc, RwLock};
 use nmbrs_metrics::component::Component;
 use nmbrs_metrics::instruments::gauge::ValueGauge;
 
-use super::{Categories, SysmonSample};
+use nmbrs_host::category::Categories;
+
+use super::SysmonSample;
 
 /// One gauge family the sampler publishes.
 pub struct Family {
     pub name: &'static str,
     /// True when the category that publishes it is enabled.
     enabled: fn(&Categories) -> bool,
-    /// The label its series are told apart by, for a family with one
-    /// series per device, core, mount, interface or process. `None`
-    /// for a family that describes the host as a whole.
-    pub subject: Option<&'static str>,
+    /// The labels its series are told apart by, outermost first, for
+    /// a family with one series per device, core, mount, interface,
+    /// process or control group. Empty for a family that describes
+    /// the host as a whole.
+    pub subject: &'static [&'static str],
 }
 
 const fn host(name: &'static str, enabled: fn(&Categories) -> bool) -> Family {
     Family {
         name,
         enabled,
-        subject: None,
+        subject: &[],
     }
 }
 
 const fn per(
     name: &'static str,
-    subject: &'static str,
+    subject: &'static [&'static str],
     enabled: fn(&Categories) -> bool,
 ) -> Family {
     Family {
         name,
         enabled,
-        subject: Some(subject),
+        subject,
     }
 }
+
+/// A control group's I/O is told apart by the group and the device.
+const GROUP_DEVICE: &[&str] = &["cgroup", "device"];
 
 /// Every family, by category. This table is what is registered, and
 /// SRD-118 §4 lists the same families.
@@ -50,28 +56,42 @@ pub const FAMILIES: &[Family] = &[
     host("sysmon_cpu_core_p25", |c| c.cpu),
     host("sysmon_cpu_core_p50", |c| c.cpu),
     host("sysmon_cpu_core_p75", |c| c.cpu),
-    per("sysmon_cpu_core_max", "core", |c| c.cpu),
-    per("sysmon_io_util", "device", |c| c.io),
-    per("sysmon_io_read_bytes_per_s", "device", |c| c.io),
-    per("sysmon_io_write_bytes_per_s", "device", |c| c.io),
-    per("sysmon_io_read_ops_per_s", "device", |c| c.io),
-    per("sysmon_io_write_ops_per_s", "device", |c| c.io),
+    per("sysmon_cpu_core_max", &["core"], |c| c.cpu),
+    per("sysmon_io_util", &["device"], |c| c.io),
+    per("sysmon_io_read_bytes_per_s", &["device"], |c| c.io),
+    per("sysmon_io_write_bytes_per_s", &["device"], |c| c.io),
+    per("sysmon_io_read_ops_per_s", &["device"], |c| c.io),
+    per("sysmon_io_write_ops_per_s", &["device"], |c| c.io),
     host("sysmon_ram_util", |c| c.ram),
     host("sysmon_ram_util_cached", |c| c.ram),
     host("sysmon_rambw_util", |c| c.rambw),
-    per("sysmon_storage_util", "mount", |c| c.storage),
-    per("sysmon_net_rx_bytes_per_s", "iface", |c| c.net),
-    per("sysmon_net_tx_bytes_per_s", "iface", |c| c.net),
+    per("sysmon_storage_util", &["mount"], |c| c.storage),
+    per("sysmon_net_rx_bytes_per_s", &["iface"], |c| c.net),
+    per("sysmon_net_tx_bytes_per_s", &["iface"], |c| c.net),
     host("sysmon_pressure_cpu", |c| c.pressure),
     host("sysmon_pressure_mem", |c| c.pressure),
     host("sysmon_pressure_mem_full", |c| c.pressure),
     host("sysmon_pressure_io", |c| c.pressure),
     host("sysmon_pressure_io_full", |c| c.pressure),
-    per("sysmon_proc_cpu_cores", "proc", |c| c.proc),
-    per("sysmon_proc_rss_bytes", "proc", |c| c.proc),
-    per("sysmon_proc_threads", "proc", |c| c.proc),
-    per("sysmon_proc_read_bytes_per_s", "proc", |c| c.proc),
-    per("sysmon_proc_write_bytes_per_s", "proc", |c| c.proc),
+    per("sysmon_proc_cpu_cores", &["proc"], |c| c.proc),
+    per("sysmon_proc_rss_bytes", &["proc"], |c| c.proc),
+    per("sysmon_proc_threads", &["proc"], |c| c.proc),
+    per("sysmon_proc_read_bytes_per_s", &["proc"], |c| c.proc),
+    per("sysmon_proc_write_bytes_per_s", &["proc"], |c| c.proc),
+    per("sysmon_cgroup_cpu_cores", &["cgroup"], |c| c.cgroup),
+    per("sysmon_cgroup_mem_bytes", &["cgroup"], |c| c.cgroup),
+    per("sysmon_cgroup_io_read_bytes_per_s", GROUP_DEVICE, |c| {
+        c.cgroup
+    }),
+    per("sysmon_cgroup_io_write_bytes_per_s", GROUP_DEVICE, |c| {
+        c.cgroup
+    }),
+    per("sysmon_cgroup_io_read_ops_per_s", GROUP_DEVICE, |c| {
+        c.cgroup
+    }),
+    per("sysmon_cgroup_io_write_ops_per_s", GROUP_DEVICE, |c| {
+        c.cgroup
+    }),
 ];
 
 /// A gauge family whose series are one-per-SUBJECT — the device, core, or
@@ -88,30 +108,44 @@ pub const FAMILIES: &[Family] = &[
 /// anonymous series whose subject silently changes.
 struct SubjectGauge {
     family: &'static str,
-    /// The dimension this family's subject occupies (`device`, `core`,
-    /// `mount`).
-    label_key: &'static str,
+    /// The dimensions this family's subject occupies (`device`, `core`,
+    /// `mount`; `cgroup` and `device` together).
+    label_keys: &'static [&'static str],
     parent: Arc<RwLock<Component>>,
-    /// Instruments already materialised, by subject value.
-    instances: std::collections::HashMap<String, Arc<ValueGauge>>,
+    /// Instruments already materialised, by subject values.
+    instances: std::collections::HashMap<Vec<String>, Arc<ValueGauge>>,
 }
 
 impl SubjectGauge {
-    fn new(family: &'static str, label_key: &'static str, parent: Arc<RwLock<Component>>) -> Self {
+    fn new(
+        family: &'static str,
+        label_keys: &'static [&'static str],
+        parent: Arc<RwLock<Component>>,
+    ) -> Self {
         Self {
             family,
-            label_key,
+            label_keys,
             parent,
             instances: Default::default(),
         }
     }
 
-    fn set(&mut self, subject: &str, value: f64) {
-        if let Some(g) = self.instances.get(subject) {
+    /// Set the gauge of one subject, given as one value for each of
+    /// the family's subject labels.
+    fn set(&mut self, subject: &[&str], value: f64) {
+        let key: Vec<String> = subject.iter().map(|s| s.to_string()).collect();
+        if let Some(g) = self.instances.get(&key) {
             g.set(value);
             return;
         }
-        let coord = nmbrs_metrics::labels::Labels::of(self.label_key, subject);
+        let mut pairs = self.label_keys.iter().zip(subject);
+        let Some((first_key, first_value)) = pairs.next() else {
+            return;
+        };
+        let coord = pairs.fold(
+            nmbrs_metrics::labels::Labels::of(*first_key, *first_value),
+            |labels, (k, v)| labels.with(*k, *v),
+        );
         let cell = nmbrs_metrics::cells::resolve_under(&self.parent, &coord);
         let labels = {
             let guard = cell.read().unwrap_or_else(|e| e.into_inner());
@@ -131,11 +165,12 @@ impl SubjectGauge {
             crate::diag!(
                 crate::observer::LogLevel::Warn,
                 "sysmon: {family} cell {subject}: {e}",
-                family = self.family
+                family = self.family,
+                subject = key.join("/")
             );
         }
         g.set(value);
-        self.instances.insert(subject.to_string(), g);
+        self.instances.insert(key, g);
     }
 }
 
@@ -168,13 +203,13 @@ impl Gauges {
         let labels = guard.effective_labels().clone();
         for family in FAMILIES.iter().filter(|f| (f.enabled)(&cats)) {
             match family.subject {
-                Some(label_key) => {
+                label_keys if !label_keys.is_empty() => {
                     gauges.subject.insert(
                         family.name,
-                        SubjectGauge::new(family.name, label_key, component.clone()),
+                        SubjectGauge::new(family.name, label_keys, component.clone()),
                     );
                 }
-                None => {
+                _ => {
                     let g = Arc::new(ValueGauge::new(labels.with("family", family.name)));
                     guard.register_instrument(
                         family.name,
@@ -197,6 +232,11 @@ impl Gauges {
 
     /// Set one subject's gauge, likewise.
     fn set_for(&mut self, family: &str, subject: &str, value: f64) {
+        self.set_at(family, &[subject], value);
+    }
+
+    /// Set the gauge of a subject with several labels, likewise.
+    fn set_at(&mut self, family: &str, subject: &[&str], value: f64) {
         if let Some(g) = self.subject.get_mut(family) {
             g.set(subject, value);
         }
@@ -268,6 +308,30 @@ impl Gauges {
                 self.set_for("sysmon_proc_write_bytes_per_s", name, write);
             }
         }
+        for group in &sample.cgroups {
+            let name = group.name.as_str();
+            if let Some(cores) = group.cpu_cores {
+                self.set_for("sysmon_cgroup_cpu_cores", name, cores);
+            }
+            if let Some(bytes) = group.mem_bytes {
+                self.set_for("sysmon_cgroup_mem_bytes", name, bytes);
+            }
+            for io in &group.io {
+                let at = [name, io.device.as_str()];
+                self.set_at(
+                    "sysmon_cgroup_io_read_bytes_per_s",
+                    &at,
+                    io.read_bytes_per_s,
+                );
+                self.set_at(
+                    "sysmon_cgroup_io_write_bytes_per_s",
+                    &at,
+                    io.write_bytes_per_s,
+                );
+                self.set_at("sysmon_cgroup_io_read_ops_per_s", &at, io.read_ops_per_s);
+                self.set_at("sysmon_cgroup_io_write_ops_per_s", &at, io.write_ops_per_s);
+            }
+        }
     }
 }
 
@@ -284,10 +348,10 @@ mod tests {
             nmbrs_metrics::labels::Labels::of("session", "s1"),
             std::collections::HashMap::new(),
         )));
-        let mut g = SubjectGauge::new("sysmon_io_util", "device", session.clone());
-        g.set("nvme1n1", 0.97);
-        g.set("nvme2n1", 0.40);
-        g.set("nvme1n1", 0.98);
+        let mut g = SubjectGauge::new("sysmon_io_util", &["device"], session.clone());
+        g.set(&["nvme1n1"], 0.97);
+        g.set(&["nvme2n1"], 0.40);
+        g.set(&["nvme1n1"], 0.98);
 
         let guard = session.read().unwrap();
         assert_eq!(
@@ -299,7 +363,9 @@ mod tests {
         assert_eq!(g.instances.len(), 2);
         // The series carries session + device + family — the session's
         // identity refined by the subject, never replaced.
-        let labels = g.instances["nvme1n1"].labels().to_prometheus();
+        let labels = g.instances[&vec!["nvme1n1".to_string()]]
+            .labels()
+            .to_prometheus();
         for owned in ["session=", "device=\"nvme1n1\"", "family="] {
             assert!(labels.contains(owned), "{owned} missing from {labels}");
         }
@@ -324,7 +390,7 @@ mod tests {
         gauges.publish(&SysmonSample {
             ram: Some((0.25, 0.5)),
             pressure: Some(Default::default()),
-            net: vec![super::super::net::NetRate {
+            net: vec![nmbrs_host::net::NetRate {
                 iface: "eth0".into(),
                 rx_bytes_per_s: 10.0,
                 tx_bytes_per_s: 20.0,
@@ -333,8 +399,51 @@ mod tests {
         });
         assert_eq!(gauges.host["sysmon_ram_util"].get(), 0.25);
         assert_eq!(
-            gauges.subject["sysmon_net_tx_bytes_per_s"].instances["eth0"].get(),
+            gauges.subject["sysmon_net_tx_bytes_per_s"].instances[&vec!["eth0".to_string()]].get(),
             20.0
+        );
+    }
+
+    /// A control group's I/O is one series per group and device, each
+    /// carrying both labels.
+    #[test]
+    fn a_groups_io_is_dimensioned_by_group_and_device() {
+        let session = Arc::new(RwLock::new(nmbrs_metrics::component::Component::new(
+            nmbrs_metrics::labels::Labels::of("session", "s1"),
+            std::collections::HashMap::new(),
+        )));
+        let cats = Categories {
+            cgroup: true,
+            ..Categories::default()
+        };
+        let mut gauges = Gauges::register(&session, cats).unwrap();
+        gauges.publish(&SysmonSample {
+            cgroups: vec![nmbrs_host::cgroup::CgroupReading {
+                name: "node".into(),
+                cpu_cores: Some(1.5),
+                mem_bytes: None,
+                io: vec![nmbrs_host::cgroup::CgroupIoRate {
+                    device: "md0".into(),
+                    read_bytes_per_s: 1.0,
+                    write_bytes_per_s: 2.0,
+                    read_ops_per_s: 3.0,
+                    write_ops_per_s: 4.0,
+                }],
+            }],
+            ..SysmonSample::default()
+        });
+        let key = vec!["node".to_string(), "md0".to_string()];
+        let written = &gauges.subject["sysmon_cgroup_io_write_bytes_per_s"].instances[&key];
+        assert_eq!(written.get(), 2.0);
+        let labels = written.labels().to_prometheus();
+        for owned in ["cgroup=\"node\"", "device=\"md0\""] {
+            assert!(labels.contains(owned), "{owned} missing from {labels}");
+        }
+        // The controller that was off has no series.
+        assert!(
+            gauges.subject["sysmon_cgroup_mem_bytes"]
+                .instances
+                .is_empty()
         );
     }
 

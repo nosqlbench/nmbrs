@@ -79,7 +79,7 @@ pub fn pressure_between(prev: PressureTotals, cur: PressureTotals, dt_s: f64) ->
 /// Read the three pressure files. `None` when any is missing: the
 /// kernel was built without PSI, or it is turned off (`psi=0`), or a
 /// container hides it.
-pub(super) fn read_pressure() -> Option<PressureTotals> {
+pub fn read_pressure() -> Option<PressureTotals> {
     let read = |resource: &str| -> Option<StallTotals> {
         parse_pressure(&std::fs::read_to_string(format!("/proc/pressure/{resource}")).ok()?)
     };

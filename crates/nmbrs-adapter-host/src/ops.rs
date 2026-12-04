@@ -4,9 +4,10 @@
 //! The adapter and its op (SRD-118 §6).
 //!
 //! A `dir:` op walks its directory each time it runs and returns
-//! what it holds. The walk reads the filesystem, so it runs on a
-//! blocking thread and the op's fiber waits for it without holding a
-//! worker.
+//! what it holds. A `read:` op reads the host's counters each time it
+//! runs and returns them. Either reads the filesystem, so it runs on
+//! a blocking thread and the op's fiber waits for it without holding
+//! a worker.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -21,8 +22,10 @@ use nmbrs_runtime::adapter::{
 use nmbrs_workload::model::ParsedOp;
 use serde_json::json;
 
-use crate::du::{self, Usage};
-use crate::spec::{KNOWN_FIELDS, Missing, OpSpec, Unreadable, read_op};
+use nmbrs_host::du::{self, Usage};
+use nmbrs_host::snapshot::Snapshot;
+
+use crate::spec::{DirSpec, KNOWN_FIELDS, Missing, OpSpec, Unreadable, read_op};
 
 /// The adapter's name in a workload.
 pub const ADAPTER: &str = "host";
@@ -57,6 +60,10 @@ impl DriverAdapter for HostAdapter {
                     .or_else(|| self.params.get(name).cloned())
             };
             let spec = read_op(&template.name, &template.op, &lookup)
+                .and_then(|spec| match &spec {
+                    OpSpec::Read(read) => read.check_host().map(|()| spec),
+                    OpSpec::Dir(_) => Ok(spec),
+                })
                 .map_err(|e| format!("op '{}': {e}", template.name))?;
             Ok(Box::new(HostDispenser {
                 op: template.name.clone(),
@@ -72,7 +79,7 @@ impl DriverAdapter for HostAdapter {
     }
 }
 
-/// One measurement, as the op returns it.
+/// One directory measurement, as the op returns it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Measured {
     pub usage: Usage,
@@ -83,7 +90,7 @@ pub struct Measured {
 }
 
 /// Measure the directory an op names, as the op is told to.
-pub fn measure(spec: &OpSpec) -> Result<Measured, String> {
+pub fn measure(spec: &DirSpec) -> Result<Measured, String> {
     let started = Instant::now();
     let skip = spec.unreadable == Unreadable::Skip;
     let usage = match du::measure(&spec.dir, skip) {
@@ -115,9 +122,78 @@ pub struct HostDispenser {
     op: String,
     spec: OpSpec,
     /// The op's last measurement, which its gauges report.
-    latest: Mutex<Option<Measured>>,
+    latest: Mutex<Option<Latest>>,
     /// The op-template kernel the op was mapped against.
     kernel: Arc<dyn Kernel>,
+}
+
+/// What an op last measured.
+#[derive(Debug, Clone)]
+enum Latest {
+    Dir(Measured),
+    Read(Snapshot),
+}
+
+impl HostDispenser {
+    fn keep(&self, latest: Latest) {
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(latest);
+    }
+
+    /// Run a measurement on a blocking thread.
+    async fn blocking<T: Send + 'static>(
+        &self,
+        measurement: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, ExecutionError> {
+        tokio::task::spawn_blocking(measurement)
+            .await
+            .map_err(|e| op_error("host_measure_failed", format!("op '{}': {e}", self.op)))
+    }
+
+    async fn measure_dir(&self, spec: &DirSpec) -> Result<serde_json::Value, ExecutionError> {
+        let owned = spec.clone();
+        let measured = self.blocking(move || measure(&owned)).await?.map_err(|e| {
+            op_error(
+                "host_dir_unreadable",
+                format!("op '{}': cannot measure {e}", self.op),
+            )
+        })?;
+        self.keep(Latest::Dir(measured));
+        let usage = measured.usage;
+        let mut body = json!({
+            "path": spec.dir.display().to_string(),
+            "bytes": usage.bytes,
+            "apparent_bytes": usage.apparent_bytes,
+            "files": usage.files,
+            "dirs": usage.dirs,
+            "unreadable": usage.unreadable,
+            "elapsed_ns": measured.elapsed_ns,
+        });
+        if let Some((total, available)) = measured.filesystem {
+            body["fs_total_bytes"] = total.into();
+            body["fs_available_bytes"] = available.into();
+        }
+        Ok(body)
+    }
+
+    async fn read_host(
+        &self,
+        spec: &crate::spec::ReadSpec,
+    ) -> Result<serde_json::Value, ExecutionError> {
+        let owned = spec.clone();
+        let snapshot = self
+            .blocking(move || nmbrs_host::snapshot::read(owned.cats, &owned.procs, &owned.cgroups))
+            .await?;
+        for absent in &snapshot.absent {
+            nmbrs_runtime::diag!(
+                nmbrs_runtime::observer::LogLevel::Warn,
+                "host: op '{}': {absent}; it has no measure in this reading",
+                self.op
+            );
+        }
+        let body = crate::reading::body(&snapshot);
+        self.keep(Latest::Read(snapshot));
+        Ok(body)
+    }
 }
 
 fn op_error(name: &str, message: String) -> ExecutionError {
@@ -141,31 +217,10 @@ impl OpDispenser for HostDispenser {
         Box<dyn std::future::Future<Output = Result<OpResult, ExecutionError>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let spec = self.spec.clone();
-            let measured = tokio::task::spawn_blocking(move || measure(&spec))
-                .await
-                .map_err(|e| op_error("host_measure_failed", format!("op '{}': {e}", self.op)))?
-                .map_err(|e| {
-                    op_error(
-                        "host_dir_unreadable",
-                        format!("op '{}': cannot measure {e}", self.op),
-                    )
-                })?;
-            *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(measured);
-            let usage = measured.usage;
-            let mut body = json!({
-                "path": self.spec.dir.display().to_string(),
-                "bytes": usage.bytes,
-                "apparent_bytes": usage.apparent_bytes,
-                "files": usage.files,
-                "dirs": usage.dirs,
-                "unreadable": usage.unreadable,
-                "elapsed_ns": measured.elapsed_ns,
-            });
-            if let Some((total, available)) = measured.filesystem {
-                body["fs_total_bytes"] = total.into();
-                body["fs_available_bytes"] = available.into();
-            }
+            let body = match &self.spec {
+                OpSpec::Dir(spec) => self.measure_dir(spec).await?,
+                OpSpec::Read(spec) => self.read_host(spec).await?,
+            };
             Ok(OpResult {
                 body: Some(Box::new(JsonBody(body))),
                 skipped: false,
@@ -173,13 +228,21 @@ impl OpDispenser for HostDispenser {
         })
     }
 
-    /// The last measurement as gauges, labelled with the measurement's
-    /// label. Nothing before the op has run.
+    /// The last measurement as gauges: a directory's under its label,
+    /// a reading's under each measure's subject. Nothing before the op
+    /// has run.
     fn adapter_metrics(&self) -> Vec<(String, Labels, MetricValue)> {
-        let Some(measured) = *self.latest.lock().unwrap_or_else(|e| e.into_inner()) else {
-            return Vec::new();
+        let latest = self
+            .latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (measured, spec) = match (latest, &self.spec) {
+            (Some(Latest::Read(snapshot)), _) => return crate::reading::gauges(&snapshot),
+            (Some(Latest::Dir(measured)), OpSpec::Dir(spec)) => (measured, spec),
+            _ => return Vec::new(),
         };
-        let labels = Labels::of("dir", self.spec.label.as_str());
+        let labels = Labels::of("dir", spec.label.as_str());
         let usage = measured.usage;
         let mut gauges = vec![
             ("host_dir_bytes", usage.bytes),
@@ -204,10 +267,13 @@ impl OpDispenser for HostDispenser {
     }
 
     fn describe(&self) -> Option<String> {
-        Some(format!(
-            "measure the directory {} as '{}'",
-            self.spec.dir.display(),
-            self.spec.label
-        ))
+        Some(match &self.spec {
+            OpSpec::Dir(spec) => format!(
+                "measure the directory {} as '{}'",
+                spec.dir.display(),
+                spec.label
+            ),
+            OpSpec::Read(spec) => format!("read the host's {}", spec.cats.names()),
+        })
     }
 }

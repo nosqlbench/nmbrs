@@ -190,7 +190,7 @@ fn dispatch(line: &str, handle: &RunStateHandle) -> bool {
             };
             let (disk, cpu, maxcore, mem, cache) = (f(), f(), f(), f(), f());
             handle.send(RunStateCmd::Sysmon(nmbrs_runtime::sysmon::SysmonSample {
-                cpu: Some(nmbrs_runtime::sysmon::CpuReading {
+                cpu: Some(nmbrs_host::cpu::CpuReading {
                     mean: cpu,
                     max_core: maxcore,
                     top_core: 7,

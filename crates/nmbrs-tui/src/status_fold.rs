@@ -715,7 +715,7 @@ mod tests {
         assert_eq!(base_lines.split('\n').count(), base_gutters.len());
 
         with.sysmon = Some(nmbrs_runtime::sysmon::SysmonSample {
-            cpu: Some(nmbrs_runtime::sysmon::CpuReading {
+            cpu: Some(nmbrs_host::cpu::CpuReading {
                 mean: 0.34,
                 max_core: 0.89,
                 top_core: 7,
@@ -765,7 +765,7 @@ mod tests {
     #[test]
     fn strip_and_body_agree_on_every_glyph() {
         let sample = nmbrs_runtime::sysmon::SysmonSample {
-            cpu: Some(nmbrs_runtime::sysmon::CpuReading {
+            cpu: Some(nmbrs_host::cpu::CpuReading {
                 mean: 0.02,
                 max_core: 0.70,
                 top_core: 5,
@@ -807,7 +807,7 @@ mod tests {
     #[test]
     fn disabled_categories_appear_in_neither_strip_nor_body() {
         let sample = nmbrs_runtime::sysmon::SysmonSample {
-            cpu: Some(nmbrs_runtime::sysmon::CpuReading {
+            cpu: Some(nmbrs_host::cpu::CpuReading {
                 mean: 0.5,
                 max_core: 0.5,
                 top_core: 0,
@@ -832,7 +832,7 @@ mod tests {
     #[test]
     fn sysmon_strip_omits_unavailable_bandwidth() {
         let mut sample = nmbrs_runtime::sysmon::SysmonSample {
-            cpu: Some(nmbrs_runtime::sysmon::CpuReading {
+            cpu: Some(nmbrs_host::cpu::CpuReading {
                 mean: 0.2,
                 max_core: 0.3,
                 top_core: 0,

@@ -13,6 +13,7 @@ readme = "README.md"
 ratatui = "0.30"
 crossterm = "0.29"
 libc = "0.2"
+nmbrs-host = { workspace = true }
 nmbrs-metrics = { workspace = true }
 nmbrs-runtime = { workspace = true }
 # Needed for SRD 23 §"TUI surface" — session-root lookup and

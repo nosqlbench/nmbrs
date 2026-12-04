@@ -46,6 +46,7 @@ flamegraph = ["nmbrs-runtime/flamegraph"]
 polydat = "0.13.1"
 # The sqlite metrics-access backend now lives in nmbrs-metrics (SRD-86
 # §"The metric-reader surface"); the CLI locates it via the queryapi.
+nmbrs-host = { workspace = true }
 nmbrs-metrics = { workspace = true, features = ["sqlite"] }
 nmbrs-metricsql = { workspace = true, features = ["runtime", "polydat-nodes"] }
 nmbrs-workload = { workspace = true }

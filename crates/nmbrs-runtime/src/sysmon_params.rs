@@ -2,15 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The sampler's session params (SRD-118 §2): `sysmon`,
-//! `sysmon_interval`, `sysmon_membw_gbps` and `sysmon_procs`, read
-//! from the session's params whether they came from the command line
-//! or from the workload's `params:`.
+//! `sysmon_interval`, `sysmon_membw_gbps`, `sysmon_procs` and
+//! `sysmon_cgroups`, read from the session's params whether they came
+//! from the command line or from the workload's `params:`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use nmbrs_metrics::component::Component;
+
+use nmbrs_host::category::Categories;
 
 use crate::sysmon::{self, Selection, SysmonConfig};
 
@@ -20,6 +22,7 @@ pub const PARAMS: &[&str] = &[
     "sysmon_interval",
     "sysmon_membw_gbps",
     "sysmon_procs",
+    "sysmon_cgroups",
 ];
 
 /// The default sample window.
@@ -78,12 +81,32 @@ pub fn read(params: &HashMap<String, String>) -> Result<Option<(Selection, Sysmo
     };
     let procs = match params.get("sysmon_procs") {
         None => Vec::new(),
-        Some(v) => sysmon::process::parse_procs(v)?,
+        Some(v) => nmbrs_host::process::parse_procs(v).map_err(|e| format!("sysmon_procs: {e}"))?,
     };
+    let cgroups = match params.get("sysmon_cgroups") {
+        None => Vec::new(),
+        Some(v) => {
+            nmbrs_host::cgroup::parse_cgroups(v).map_err(|e| format!("sysmon_cgroups: {e}"))?
+        }
+    };
+    // `cgroup` asked for by name has to have something to watch. Under
+    // `all` and `any` it is on with the rest, and `start` says when it
+    // watches nothing.
+    let named_cgroup = setting
+        .split(',')
+        .any(|token| token.trim().eq_ignore_ascii_case("cgroup"));
+    if named_cgroup && cgroups.is_empty() {
+        return Err(
+            "sysmon: the `cgroup` category watches the control groups `sysmon_cgroups=` \
+             names, and none is named; write `sysmon_cgroups=<name>:<path>` (the path of \
+             a group under /sys/fs/cgroup)"
+                .to_string(),
+        );
+    }
     let cats = match selection {
         Selection::Cats(cats) => cats,
         // Decided against the host by `start`.
-        Selection::Any => sysmon::Categories::ALL,
+        Selection::Any => Categories::ALL,
     };
     Ok(Some((
         selection,
@@ -92,6 +115,7 @@ pub fn read(params: &HashMap<String, String>) -> Result<Option<(Selection, Sysmo
             interval,
             membw_peak_bytes_per_s,
             procs,
+            cgroups,
         },
     )))
 }
@@ -128,6 +152,13 @@ pub fn start(
         // point — the same is true of every config error raised from
         // here, and the next run gets its own directory.
         Selection::Cats(_) => sysmon::check_requirements(&config)?,
+    }
+    if config.cats.cgroup && config.cgroups.is_empty() {
+        crate::diag!(
+            crate::observer::LogLevel::Info,
+            "sysmon: the cgroup category has no control group to watch; name them with \
+             `sysmon_cgroups=<name>:<path>`"
+        );
     }
     let (names, interval) = (config.cats.names(), config.interval);
     sysmon::spawn(config, component.clone(), observer.clone())?;
@@ -166,12 +197,27 @@ mod tests {
             ("sysmon_interval", "0.5"),
             ("sysmon_membw_gbps", "80"),
             ("sysmon_procs", "server:42"),
+            ("sysmon_cgroups", "node:system.slice/db.service"),
         ]))
         .unwrap()
         .unwrap();
         assert_eq!(config.interval, Duration::from_millis(500));
         assert_eq!(config.membw_peak_bytes_per_s, Some(80e9));
         assert_eq!(config.procs.len(), 1);
+        assert_eq!(
+            config.cgroups[0].dir,
+            std::path::PathBuf::from("/sys/fs/cgroup/system.slice/db.service")
+        );
+    }
+
+    /// `cgroup` named with nothing to watch is refused; under `all` it
+    /// is on with the rest.
+    #[test]
+    fn a_named_cgroup_category_needs_a_group() {
+        let err = read(&params(&[("sysmon", "cpu,cgroup")])).unwrap_err();
+        assert!(err.contains("sysmon_cgroups=<name>:<path>"), "{err}");
+        let (_, config) = read(&params(&[("sysmon", "all")])).unwrap().unwrap();
+        assert!(config.cats.cgroup && config.cgroups.is_empty());
     }
 
     #[test]
@@ -201,6 +247,7 @@ mod tests {
             ("sysmon_interval", "0"),
             ("sysmon_membw_gbps", "fast"),
             ("sysmon_procs", "server"),
+            ("sysmon_cgroups", "node"),
         ] {
             let err = read(&params(&[("sysmon", "cpu"), (key, value)])).unwrap_err();
             assert!(err.contains(key), "{key}={value}: {err}");

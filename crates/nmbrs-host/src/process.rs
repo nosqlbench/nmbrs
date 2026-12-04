@@ -7,8 +7,8 @@
 //!
 //! nmbrs itself is always one of the processes, named `nmbrs`: how
 //! much of the host the load generator takes is part of reading any
-//! result. `sysmon_procs=` names others, such as a server under test
-//! on the same host.
+//! result. The sampler's `sysmon_procs=` and the host op's `procs:`
+//! name others, such as a server under test on the same host.
 
 use std::path::PathBuf;
 
@@ -34,44 +34,41 @@ pub struct ProcTarget {
     pub source: ProcSource,
 }
 
-/// Parse `sysmon_procs=`: a comma list of `name:pid` or
+/// Parse a list of processes: a comma list of `name:pid` or
 /// `name:/path/to/pidfile`. A name is letters, digits, `_` and `-`,
-/// is given once, and is not `nmbrs`.
+/// is given once, and is not `nmbrs`. An error does not name the
+/// setting it was read from; the caller does.
 pub fn parse_procs(value: &str) -> Result<Vec<ProcTarget>, String> {
     let mut targets: Vec<ProcTarget> = Vec::new();
     for item in value.split(',').map(str::trim).filter(|i| !i.is_empty()) {
         let Some((name, source)) = item.split_once(':') else {
             return Err(format!(
-                "sysmon_procs: '{item}' is not `name:pid` or `name:/path/to/pidfile`"
+                "'{item}' is not `name:pid` or `name:/path/to/pidfile`"
             ));
         };
         let (name, source) = (name.trim(), source.trim());
-        if name.is_empty()
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
+        if !crate::is_subject_name(name) {
             return Err(format!(
-                "sysmon_procs: '{name}' is not a name; a name is letters, digits, `_` and `-`"
+                "'{name}' is not a name; a name is letters, digits, `_` and `-`"
             ));
         }
         if name == OWN_NAME {
             return Err(format!(
-                "sysmon_procs: `{OWN_NAME}` names nmbrs's own process, which is always watched"
+                "`{OWN_NAME}` names nmbrs's own process, which is always watched"
             ));
         }
         if targets.iter().any(|t| t.name == name) {
-            return Err(format!("sysmon_procs: the name '{name}' is given twice"));
+            return Err(format!("the name '{name}' is given twice"));
         }
         let source = if source.is_empty() {
-            return Err(format!("sysmon_procs: '{name}' has no pid or pidfile"));
+            return Err(format!("'{name}' has no pid or pidfile"));
         } else if let Ok(pid) = source.parse::<u32>() {
             ProcSource::Pid(pid)
         } else if source.starts_with('/') {
             ProcSource::PidFile(PathBuf::from(source))
         } else {
             return Err(format!(
-                "sysmon_procs: '{source}' (for '{name}') is neither a process id nor an \
+                "'{source}' (for '{name}') is neither a process id nor an \
                  absolute path to a pidfile"
             ));
         };
@@ -162,7 +159,7 @@ pub fn reading(
 
 /// A watched process between samples: the process it was last found
 /// as, and that process's counters then.
-pub(super) struct Watched {
+pub struct Watched {
     pub target: ProcTarget,
     last: Option<(u32, ProcCounters)>,
     /// True once the process was reported missing, so it is said once
@@ -178,7 +175,7 @@ fn sysconf(name: libc::c_int, fallback: f64) -> f64 {
 }
 
 /// Clock ticks per second and bytes per page.
-pub(super) fn units() -> (f64, f64) {
+pub fn units() -> (f64, f64) {
     #[cfg(unix)]
     {
         (
@@ -192,6 +189,31 @@ pub(super) fn units() -> (f64, f64) {
     }
 }
 
+/// The process id a source stands for now. `None` when a pidfile
+/// cannot be read or does not hold a number.
+pub fn resolve_pid(source: &ProcSource) -> Option<u32> {
+    match source {
+        ProcSource::Own => Some(std::process::id()),
+        ProcSource::Pid(pid) => Some(*pid),
+        ProcSource::PidFile(path) => std::fs::read_to_string(path).ok()?.trim().parse().ok(),
+    }
+}
+
+/// Read one process's counters. `None` when the process is not there.
+pub fn read_counters(pid: u32) -> Option<ProcCounters> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (cpu_ticks, threads, rss_pages) = parse_stat(&stat)?;
+    let io = std::fs::read_to_string(format!("/proc/{pid}/io"))
+        .ok()
+        .and_then(|text| parse_io(&text));
+    Some(ProcCounters {
+        cpu_ticks,
+        threads,
+        rss_pages,
+        io,
+    })
+}
+
 impl Watched {
     pub fn new(target: ProcTarget) -> Self {
         Self {
@@ -199,28 +221,6 @@ impl Watched {
             last: None,
             missing_reported: false,
         }
-    }
-
-    fn pid(&self) -> Option<u32> {
-        match &self.target.source {
-            ProcSource::Own => Some(std::process::id()),
-            ProcSource::Pid(pid) => Some(*pid),
-            ProcSource::PidFile(path) => std::fs::read_to_string(path).ok()?.trim().parse().ok(),
-        }
-    }
-
-    fn counters(pid: u32) -> Option<ProcCounters> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let (cpu_ticks, threads, rss_pages) = parse_stat(&stat)?;
-        let io = std::fs::read_to_string(format!("/proc/{pid}/io"))
-            .ok()
-            .and_then(|text| parse_io(&text));
-        Some(ProcCounters {
-            cpu_ticks,
-            threads,
-            rss_pages,
-            io,
-        })
     }
 
     /// Read the process now and return its reading for the window
@@ -234,7 +234,8 @@ impl Watched {
         units: (f64, f64),
         missing: &mut dyn FnMut(&str),
     ) -> Option<ProcReading> {
-        let found = self.pid().and_then(|pid| Some((pid, Self::counters(pid)?)));
+        let found =
+            resolve_pid(&self.target.source).and_then(|pid| Some((pid, read_counters(pid)?)));
         let Some((pid, cur)) = found else {
             if !self.missing_reported {
                 self.missing_reported = true;

@@ -170,6 +170,7 @@ pub static RUN_KV_PARAMS: &[crate::cli_spec::KvParam] = &[
     SYSMON_INTERVAL_KV_PARAM,
     SYSMON_MEMBW_GBPS_KV_PARAM,
     SYSMON_PROCS_KV_PARAM,
+    SYSMON_CGROUPS_KV_PARAM,
     crate::cli_spec::KvParam {
         key: "watch=",
         provider: static_watch,
@@ -989,11 +990,12 @@ ff_kv!(FILENAME_KV_PARAM, "filename=");
 ff_kv!(OUTPUT_KV_PARAM, "output=");
 ff_kv!(STANZA_CONCURRENCY_KV_PARAM, "stanza_concurrency=");
 // The sampler's other params (SRD-118 §2), free-form: seconds, GB/s,
-// and `name:pid` pairs have no closed set to offer. Each is declared
+// and `name:pid` or `name:path` pairs have no closed set to offer. Each is declared
 // here because argv validation refuses a param that is not.
 ff_kv!(SYSMON_INTERVAL_KV_PARAM, "sysmon_interval=");
 ff_kv!(SYSMON_MEMBW_GBPS_KV_PARAM, "sysmon_membw_gbps=");
 ff_kv!(SYSMON_PROCS_KV_PARAM, "sysmon_procs=");
+ff_kv!(SYSMON_CGROUPS_KV_PARAM, "sysmon_cgroups=");
 
 /// `adapter=` — adapter inventory lookup.
 pub(crate) const ADAPTER_KV_PARAM: crate::cli_spec::KvParam = crate::cli_spec::KvParam {
@@ -1765,7 +1767,7 @@ fn static_sysmon(partial: &str, _ctx: &[&str]) -> Vec<String> {
         None => ("", partial),
     };
     let mut names = vec!["all", "any"];
-    names.extend_from_slice(nmbrs_runtime::sysmon::CATEGORY_NAMES);
+    names.extend_from_slice(nmbrs_host::category::CATEGORY_NAMES);
     filter_prefix(&names, part)
         .into_iter()
         .map(|c| format!("{done}{c}"))

@@ -5,17 +5,24 @@
 //! an op.
 //!
 //! The session sampler (`sysmon=`) watches the host continuously. This
-//! adapter is for a measurement taken at a chosen point in a scenario
-//! and too costly to repeat every few seconds, the first being the
-//! disk space a directory takes: a one-cycle phase before a load and
-//! another after it give the space the load added.
+//! adapter is for a measurement taken at a chosen point in a scenario.
+//! There are two:
 //!
-//! - [`du`]: the walk, counted as `du` counts.
+//! - `dir:`, the disk space a directory takes, which costs too much to
+//!   repeat every few seconds. A one-cycle phase before a load and
+//!   another after it give the space the load added.
+//! - `read:`, the counters the sampler takes its rates from. Read
+//!   before a phase and after it, their difference is that phase's
+//!   exact total.
+//!
+//! The host itself is read by `nmbrs-host`. Here:
+//!
 //! - [`spec`]: the op's fields.
 //! - [`ops`]: the adapter, the op and its gauges.
+//! - [`reading`]: a `read:` op's reading as a result and as gauges.
 
-pub mod du;
 pub mod ops;
+pub mod reading;
 pub mod spec;
 
 use std::sync::Arc;

@@ -45,7 +45,7 @@ pub fn mem_utils(m: MemInfo) -> (f64, f64) {
 
 /// Sum of resctrl MBM total-bytes counters across mon_data groups, when the
 /// resctrl filesystem is mounted with monitoring. `None` when unavailable.
-pub(super) fn read_membw_bytes() -> Option<u64> {
+pub fn read_membw_bytes() -> Option<u64> {
     let root = std::path::Path::new("/sys/fs/resctrl/mon_data");
     let entries = std::fs::read_dir(root).ok()?;
     let mut sum: u64 = 0;

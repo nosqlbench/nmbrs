@@ -39,6 +39,7 @@ repository = "https://github.com/nosqlbench/nmbrs"
 # can't turn off defaults its workspace entry leaves on.
 [workspace.dependencies]
 nmbrs-errorhandler = { path = "crates/nmbrs-errorhandler", version = "=0.7.2" }
+nmbrs-host = { path = "crates/nmbrs-host", version = "=0.7.2" }
 nmbrs-metrics = { path = "crates/nmbrs-metrics", version = "=0.7.2" }
 nmbrs-metricsql = { path = "crates/nmbrs-metricsql", version = "=0.7.2" }
 nmbrs-optimizers = { path = "crates/nmbrs-optimizers", version = "=0.7.2" }

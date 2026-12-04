@@ -4,13 +4,14 @@
 //! Tests of the `sysmon=` setting and the host requirements.
 
 use super::*;
+use nmbrs_host::category::CATEGORY_NAMES;
 
 /// `all` and the full comma list mean the same thing — the user's words.
 #[test]
 fn all_equals_the_full_category_list() {
     assert_eq!(parse_categories("all").unwrap(), Categories::ALL);
     assert_eq!(
-        parse_categories("cpu,io,ram,rambw,storage,net,pressure,proc").unwrap(),
+        parse_categories("cpu,io,ram,rambw,storage,net,pressure,proc,cgroup").unwrap(),
         Categories::ALL
     );
 }
@@ -37,6 +38,7 @@ fn rambw_without_resctrl_aborts_with_instructions() {
         interval: Duration::from_secs(5),
         membw_peak_bytes_per_s: Some(100e9),
         procs: Vec::new(),
+        cgroups: Vec::new(),
     };
     if std::path::Path::new("/sys/fs/resctrl/mon_data").exists() {
         // Host actually has resctrl — the gate passes instead; nothing
@@ -63,6 +65,7 @@ fn rambw_without_a_peak_reference_aborts() {
         interval: Duration::from_secs(5),
         membw_peak_bytes_per_s: None,
         procs: Vec::new(),
+        cgroups: Vec::new(),
     };
     let err = check_rambw_requirements(&config).unwrap_err();
     assert!(
@@ -79,6 +82,7 @@ fn no_rambw_no_requirements() {
         interval: Duration::from_secs(5),
         membw_peak_bytes_per_s: None,
         procs: Vec::new(),
+        cgroups: Vec::new(),
     };
     assert!(check_rambw_requirements(&config).is_ok());
 }
@@ -103,6 +107,7 @@ fn any_downgrades_rambw_with_an_announced_reason() {
         interval: Duration::from_secs(5),
         membw_peak_bytes_per_s: None,
         procs: Vec::new(),
+        cgroups: Vec::new(),
     };
     let (cats, skipped) = resolve_any(&config);
     if !platform_supported() {
@@ -121,7 +126,7 @@ fn any_downgrades_rambw_with_an_announced_reason() {
     // Each skipped category has its line, and no other line is there.
     assert_eq!(
         skipped.len(),
-        usize::from(!cats.rambw) + usize::from(!cats.pressure)
+        usize::from(!cats.rambw) + usize::from(!cats.pressure) + usize::from(!cats.cgroup)
     );
 }
 
@@ -137,9 +142,28 @@ fn procs_without_the_proc_category_are_refused() {
         interval: Duration::from_secs(5),
         membw_peak_bytes_per_s: None,
         procs: process::parse_procs("server:1").unwrap(),
+        cgroups: Vec::new(),
     };
     let err = check_requirements(&config).unwrap_err();
     assert!(err.contains("add `proc` to `sysmon=`"), "{err}");
+}
+
+/// `sysmon_cgroups=` with the `cgroup` category off is refused for
+/// the same reason.
+#[test]
+fn cgroups_without_the_cgroup_category_are_refused() {
+    if !platform_supported() {
+        return;
+    }
+    let config = SysmonConfig {
+        cats: parse_categories("cpu").unwrap(),
+        interval: Duration::from_secs(5),
+        membw_peak_bytes_per_s: None,
+        procs: Vec::new(),
+        cgroups: cgroup::parse_cgroups("node:system.slice").unwrap(),
+    };
+    let err = check_requirements(&config).unwrap_err();
+    assert!(err.contains("add `cgroup` to `sysmon=`"), "{err}");
 }
 
 #[test]

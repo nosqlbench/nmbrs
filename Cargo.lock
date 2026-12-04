@@ -2974,6 +2974,7 @@ dependencies = [
  "nmbrs-adapter-testkit",
  "nmbrs-cassandra-cpp",
  "nmbrs-errorhandler",
+ "nmbrs-host",
  "nmbrs-metrics",
  "nmbrs-metricsql",
  "nmbrs-optimizers",
@@ -3025,7 +3026,7 @@ name = "nmbrs-adapter-host"
 version = "0.7.2"
 dependencies = [
  "inventory",
- "libc",
+ "nmbrs-host",
  "nmbrs-metrics",
  "nmbrs-runtime",
  "nmbrs-workload",
@@ -3137,6 +3138,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nmbrs-host"
+version = "0.7.2"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "nmbrs-metrics"
 version = "0.7.2"
 dependencies = [
@@ -3200,6 +3208,7 @@ dependencies = [
  "nmbrs-adapter-stdout",
  "nmbrs-adapter-testkit",
  "nmbrs-errorhandler",
+ "nmbrs-host",
  "nmbrs-metrics",
  "nmbrs-rate",
  "nmbrs-workload",
@@ -3225,6 +3234,7 @@ dependencies = [
  "crossterm 0.29.0",
  "hdrhistogram",
  "libc",
+ "nmbrs-host",
  "nmbrs-metrics",
  "nmbrs-runtime",
  "parking_lot",

@@ -62,7 +62,7 @@ pub fn net_rates(prev: &[NetCounters], cur: &[NetCounters], dt_s: f64) -> Vec<Ne
 }
 
 /// Read `/proc/net/dev`. Empty when it cannot be read.
-pub(super) fn read_net_dev() -> Vec<NetCounters> {
+pub fn read_net_dev() -> Vec<NetCounters> {
     std::fs::read_to_string("/proc/net/dev")
         .map(|t| parse_net_dev(&t))
         .unwrap_or_default()

@@ -125,6 +125,14 @@ pub fn core_util_quartiles(prev: &[CpuTicks], cur: &[CpuTicks]) -> Option<(f64, 
     Some((at(0.25), at(0.50), at(0.75), n))
 }
 
+/// Read `/proc/stat`: the ticks of all cores together, and of each.
+/// `None` when it cannot be read.
+pub fn read_proc_stat() -> Option<(CpuTicks, Vec<CpuTicks>)> {
+    std::fs::read_to_string("/proc/stat")
+        .ok()
+        .and_then(|t| parse_proc_stat(&t))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

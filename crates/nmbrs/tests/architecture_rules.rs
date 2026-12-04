@@ -32,7 +32,7 @@ fn layer(crate_name: &str) -> Option<u32> {
         // L0 — leaf substrates (zero internal deps). cassandra-cpp is
         // a vendored fork; it has no internal deps, so L0 keeps the
         // cql→cassandra edge valid without special-casing.
-        "nmbrs-errorhandler" | "cassandra-cpp" => 0,
+        "nmbrs-errorhandler" | "nmbrs-host" | "cassandra-cpp" => 0,
         // SRD-86 §"The metric-reader surface" — metricsql is the query
         // language ATOP nmbrs-metrics' data-access library: it evaluates
         // over the metrics `queryapi` (Vector shape + MetricAccess), so

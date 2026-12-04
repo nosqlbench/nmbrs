@@ -13,107 +13,26 @@
 //! surfaces: measurement of the machine under the workload, not of the
 //! workload.
 //!
-//! The categories, each in its own module:
-//!
-//! - **cpu** ([`cpu`]): mean utilization, the hottest core, and the
-//!   quartiles of the per-core distribution.
-//! - **io** ([`disk`]): how busy the busiest device is, and each whole
-//!   device's read and write throughput.
-//! - **ram** ([`mem`]): memory committed, and memory touched (page
-//!   cache included).
-//! - **rambw** ([`mem`]): memory bandwidth against a stated peak, from
-//!   resctrl.
-//! - **storage** ([`disk`]): how full the fullest writable filesystem
-//!   is.
-//! - **net** ([`net`]): each interface's receive and transmit
-//!   throughput.
-//! - **pressure** ([`pressure`]): the share of time tasks were stalled
-//!   for want of CPU, memory or I/O.
-//! - **proc** ([`process`]): CPU, memory, threads and storage I/O of
-//!   nmbrs itself and of each process `sysmon_procs=` names.
+//! The host is read through `nmbrs-host` (SRD-118 §9), which holds
+//! each category's counters, parser and arithmetic. This module holds
+//! what makes those readings a session's sampler: the `sysmon=`
+//! setting, what it requires of the session, the sample a window
+//! yields, the gauges and the task.
 //!
 //! Counters are cumulative, so every rate here is a pairwise delta
 //! over the sample window; the published gauge is the latest window's
 //! value and any windowing beyond that belongs to MetricsQL at query
 //! time.
-//!
-//! The parsers read strings, so the arithmetic is tested on fixtures;
-//! only the sampler and the `read_*` functions touch the filesystem.
 
-pub mod cpu;
-pub mod disk;
 pub mod gauges;
-pub mod mem;
-pub mod net;
-pub mod pressure;
-pub mod process;
 mod sampler;
 
 use std::time::Duration;
 
-pub use cpu::CpuReading;
+use nmbrs_host::category::{CATEGORY_NAMES, Categories, platform_supported, unavailable};
+use nmbrs_host::{cgroup, cpu, disk, net, pressure, process};
+
 pub use sampler::spawn;
-
-/// The category names, in the order they are listed to a user.
-pub const CATEGORY_NAMES: &[&str] = &[
-    "cpu", "io", "ram", "rambw", "storage", "net", "pressure", "proc",
-];
-
-/// Which categories a `sysmon=` setting enabled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Categories {
-    pub cpu: bool,
-    pub io: bool,
-    pub ram: bool,
-    pub rambw: bool,
-    pub storage: bool,
-    pub net: bool,
-    pub pressure: bool,
-    pub proc: bool,
-}
-
-impl Categories {
-    pub const ALL: Categories = Categories {
-        cpu: true,
-        io: true,
-        ram: true,
-        rambw: true,
-        storage: true,
-        net: true,
-        pressure: true,
-        proc: true,
-    };
-
-    pub fn any(&self) -> bool {
-        *self != Categories::default()
-    }
-
-    /// The flag a category name stands for.
-    fn flag(&mut self, name: &str) -> Option<&mut bool> {
-        Some(match name {
-            "cpu" => &mut self.cpu,
-            "io" => &mut self.io,
-            "ram" => &mut self.ram,
-            "rambw" => &mut self.rambw,
-            "storage" => &mut self.storage,
-            "net" => &mut self.net,
-            "pressure" => &mut self.pressure,
-            "proc" => &mut self.proc,
-            _ => return None,
-        })
-    }
-
-    /// The enabled categories' names, comma separated.
-    pub fn names(&self) -> String {
-        let mut copy = *self;
-        CATEGORY_NAMES
-            .iter()
-            .filter(|name| copy.flag(name).is_some_and(|on| *on))
-            .copied()
-            .collect::<Vec<_>>()
-            .join(",")
-    }
-}
 
 /// What a `sysmon=` value asked for: a fixed category set, or "whatever
 /// this host supports".
@@ -162,15 +81,12 @@ pub fn parse_categories(value: &str) -> Result<Categories, String> {
         if name.is_empty() {
             continue;
         }
-        match cats.flag(&name) {
-            Some(flag) => *flag = true,
-            None => {
-                return Err(format!(
-                    "sysmon: unknown category '{name}'. Valid: all, any, or a \
-                     comma list of {valid}"
-                ));
-            }
-        }
+        cats.add(&name).map_err(|name| {
+            format!(
+                "sysmon: unknown category '{name}'. Valid: all, any, or a \
+                 comma list of {valid}"
+            )
+        })?;
     }
     if !cats.any() {
         return Err(format!(
@@ -186,7 +102,7 @@ pub fn parse_categories(value: &str) -> Result<Categories, String> {
 /// a disabled category is absent, not zero.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SysmonSample {
-    pub cpu: Option<CpuReading>,
+    pub cpu: Option<cpu::CpuReading>,
     /// (device, utilization) — the busiest device this window.
     pub io: Option<(String, f64)>,
     /// Each whole device's throughput this window.
@@ -203,6 +119,8 @@ pub struct SysmonSample {
     pub pressure: Option<pressure::PressureReading>,
     /// Each watched process this window.
     pub procs: Vec<process::ProcReading>,
+    /// Each watched control group this window.
+    pub cgroups: Vec<cgroup::CgroupReading>,
 }
 
 /// Sampler configuration, resolved by the runner from session params.
@@ -216,16 +134,23 @@ pub struct SysmonConfig {
     pub membw_peak_bytes_per_s: Option<f64>,
     /// The processes `sysmon_procs=` names, besides nmbrs itself.
     pub procs: Vec<process::ProcTarget>,
-}
-
-/// The sampler reads `/proc`, which only Linux has.
-pub const fn platform_supported() -> bool {
-    cfg!(target_os = "linux")
+    /// The control groups `sysmon_cgroups=` names.
+    pub cgroups: Vec<cgroup::CgroupTarget>,
 }
 
 /// What the platform check says when it fails.
 pub const UNSUPPORTED_PLATFORM: &str = "sysmon: the sampler reads /proc and is available on \
      Linux only; run without `sysmon=` on this host";
+
+/// What a category that was asked for by name says when this host
+/// cannot supply it: the host's reason, and how to run without it.
+fn required(category: &str, reason: String) -> String {
+    format!(
+        "sysmon: {category} was requested, but {reason}\n\n\
+         Name the categories without {category}, or use  sysmon=any  to enable \
+         every subsystem this host supports."
+    )
+}
 
 /// The rambw prerequisites, checked BEFORE the session starts so an
 /// unsupported host aborts with instructions instead of silently monitoring
@@ -234,22 +159,8 @@ pub fn check_rambw_requirements(config: &SysmonConfig) -> Result<(), String> {
     if !config.cats.rambw {
         return Ok(());
     }
-    if mem::read_membw_bytes().is_none() {
-        return Err("\
-sysmon: rambw was requested, but the kernel resctrl interface is not \
-available at /sys/fs/resctrl/mon_data.
-
-To enable memory-bandwidth monitoring:
-  1. The CPU must support bandwidth monitoring (Intel RDT / AMD QoS) —
-     check for the `cqm_mbm_total` flag:  grep -m1 cqm_mbm_total /proc/cpuinfo
-  2. The kernel must be built with CONFIG_X86_CPU_RESCTRL (standard on
-     mainstream distro kernels).
-  3. Mount the interface:  sudo mount -t resctrl resctrl /sys/fs/resctrl
-
-If this host cannot support it (most VMs cannot), name the categories \
-without rambw, or use  sysmon=any  to enable every subsystem this host \
-supports."
-            .to_string());
+    if let Some(reason) = unavailable("rambw") {
+        return Err(required("rambw", reason));
     }
     if config.membw_peak_bytes_per_s.is_none() {
         return Err("\
@@ -262,24 +173,22 @@ sysmon=any"
     Ok(())
 }
 
-/// The pressure prerequisite: the kernel's pressure stall files.
-pub fn check_pressure_requirements(config: &SysmonConfig) -> Result<(), String> {
-    if !config.cats.pressure || pressure::read_pressure().is_some() {
+/// A category whose only prerequisite is the host's: `pressure` and
+/// `cgroup`.
+fn check_host_requirement(config: &SysmonConfig, category: &str) -> Result<(), String> {
+    if !config.cats.has(category) {
         return Ok(());
     }
-    Err("\
-sysmon: pressure was requested, but the kernel's pressure stall \
-information is not readable at /proc/pressure. It needs a kernel built \
-with CONFIG_PSI (4.20 or later) that was not booted with `psi=0`, and a \
-container must be given the host's /proc/pressure. Name the categories \
-without pressure, or use  sysmon=any  to enable every subsystem this \
-host supports."
-        .to_string())
+    match unavailable(category) {
+        Some(reason) => Err(required(category, reason)),
+        None => Ok(()),
+    }
 }
 
 /// Everything a named category needs of this host, checked before the
-/// session starts. `sysmon_procs=` without the `proc` category is
-/// refused here too: it would otherwise name processes nothing watches.
+/// session starts. `sysmon_procs=` without the `proc` category, and
+/// `sysmon_cgroups=` without `cgroup`, are refused here too: each
+/// would otherwise name something nothing watches.
 pub fn check_requirements(config: &SysmonConfig) -> Result<(), String> {
     if !platform_supported() {
         return Err(UNSUPPORTED_PLATFORM.to_string());
@@ -291,17 +200,25 @@ pub fn check_requirements(config: &SysmonConfig) -> Result<(), String> {
                 .to_string(),
         );
     }
+    if !config.cgroups.is_empty() && !config.cats.cgroup {
+        return Err(
+            "sysmon: `sysmon_cgroups=` names control groups to watch, and the \
+             `cgroup` category is not enabled; add `cgroup` to `sysmon=`"
+                .to_string(),
+        );
+    }
     check_rambw_requirements(config)?;
-    check_pressure_requirements(config)
+    check_host_requirement(config, "pressure")?;
+    check_host_requirement(config, "cgroup")
 }
 
 /// Resolve `sysmon=any` against THIS host: every category the host
 /// supports, plus one human-readable line per category that had to be
 /// skipped and why. The /proc-backed categories are always available
-/// on Linux; rambw and pressure carry real prerequisites.
+/// on Linux; rambw, pressure and cgroup carry real prerequisites.
 ///
 /// The skip lines exist because `any` is best-effort, not silent-effort:
-/// the runner logs each one, so a session that monitored six of eight
+/// the runner logs each one, so a session that monitored six of nine
 /// categories says so.
 pub fn resolve_any(config: &SysmonConfig) -> (Categories, Vec<String>) {
     if !platform_supported() {
@@ -326,12 +243,17 @@ pub fn resolve_any(config: &SysmonConfig) -> (Categories, Vec<String>) {
             first(reason)
         ));
     }
-    if let Err(reason) = check_pressure_requirements(&probe) {
-        cats.pressure = false;
-        skipped.push(format!(
-            "{} (run `sysmon=pressure` for the details)",
-            first(reason)
-        ));
+    for (category, on) in [
+        ("pressure", &mut cats.pressure),
+        ("cgroup", &mut cats.cgroup),
+    ] {
+        if let Err(reason) = check_host_requirement(&probe, category) {
+            *on = false;
+            skipped.push(format!(
+                "{} (run `sysmon={category}` for the details)",
+                first(reason)
+            ));
+        }
     }
     (cats, skipped)
 }

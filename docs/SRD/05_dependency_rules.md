@@ -20,10 +20,10 @@ legitimately pull in real adapters as fixtures.)
 
 | Layer | Crates | Rationale |
 |------:|--------|-----------|
-| **L0** | `nmbrs-errorhandler` | leaf substrate; zero internal deps |
+| **L0** | `nmbrs-errorhandler`, `nmbrs-host` | leaf substrates; zero internal deps |
 | **L1** | `nmbrs-metrics`, `nmbrs-workload` | consume the external `polydat` contract |
 | **L2** | `nmbrs-rate`, `nmbrs-adapter-openapi`, `nmbrs-metricsql` | `rate`→`metrics`; `openapi`→`workload`; `metricsql`→`metrics` (the query language atop the metric query API, [SRD 40c](40c_metric_query_api.md)) |
-| **L3** | `nmbrs-runtime` | the integration hub: `polydat` + `metrics` + `rate` + `errorhandler` + `workload` |
+| **L3** | `nmbrs-runtime` | the integration hub: `polydat` + `metrics` + `rate` + `errorhandler` + `workload` + `host` |
 | **L4** | `nmbrs-adapter-{stdout,http,plotter,cql}`, `nmbrs-tui`, `nmbrs-web`, `nmbrs-optimizers` | implement / consume the activity contract (`nmbrs-optimizers` registers optimizer plugins via inventory — SRD-86) |
 | **L5** | `nmbrs-adapter-testkit` | composite adapter (`→ stdout`) |
 | **L6** | `nmbrs` (binary) | composition root; depends on everything |
@@ -96,7 +96,8 @@ depend on).
 | `nmbrs-tui` ([SRD 59](59_tui_contract.md)) | `observer`(`TuiObserver`),`state`,`run_state_actor`, sink seam (`display_sink`/`log_only_sink`/…), inspector (`inspector_server`/`repl_state`/`key_watcher`) — *internal: `app`/`widgets`/`reporter`/`frame_broker`/`prompt_state`/`readout_panel`/`readout_sink`/`tui_sink`* | `nmbrs_runtime::observer`, `nmbrs_metrics` | `nmbrs-runtime`,`nmbrs-metrics`,`polydat` |
 | `nmbrs-web` ([SRD 54](54_web_ui.md)) | `server`,`ws` — *internal: `routes`,`models`,`graph`* | `nmbrs_runtime`, `nmbrs_metrics` | `nmbrs-runtime`,`nmbrs-metrics`,`polydat` |
 | `nmbrs-adapter-logfile` ([SRD 117](117_logfile_adapter.md)) | `DriverAdapter`/`OpDispenser` impls and a `PreMapHook` (inventory) | `nmbrs_runtime::adapter`, `nmbrs_runtime::resource_pool` | `nmbrs-runtime`,`nmbrs-workload`,`nmbrs-metrics` |
-| `nmbrs-adapter-host` ([SRD 118](118_host_measurement.md)) | `DriverAdapter`/`OpDispenser` impls (inventory) | `nmbrs_runtime::adapter` | `nmbrs-runtime`,`nmbrs-workload`,`nmbrs-metrics` |
+| `nmbrs-host` ([SRD 118](118_host_measurement.md) §9) | `category`, `cpu`,`mem`,`disk`,`net`,`pressure`,`process`,`cgroup`, `snapshot`, `du` | — | — |
+| `nmbrs-adapter-host` ([SRD 118](118_host_measurement.md)) | `DriverAdapter`/`OpDispenser` impls (inventory) | `nmbrs_runtime::adapter`, `nmbrs_host` | `nmbrs-runtime`,`nmbrs-workload`,`nmbrs-metrics`,`nmbrs-host` |
 | `nmbrs-adapter-testkit` | `DriverAdapter` impl (inventory) | `nmbrs_runtime::adapter` | `nmbrs-runtime`,`nmbrs-adapter-stdout`,`nmbrs-workload`,`polydat` |
 | `nmbrs` | — (binary) | all of the above | all (L0–L5) plus external dependencies |
 

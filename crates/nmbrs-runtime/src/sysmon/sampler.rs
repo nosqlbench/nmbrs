@@ -9,9 +9,13 @@ use std::time::Instant;
 
 use nmbrs_metrics::component::Component;
 
+use nmbrs_host::category::Categories;
+use nmbrs_host::cgroup::WatchedCgroup;
+use nmbrs_host::process::{OWN_NAME, ProcSource, ProcTarget, Watched};
+use nmbrs_host::{cpu, disk, mem, net, pressure, process};
+
 use super::gauges::Gauges;
-use super::process::{OWN_NAME, ProcSource, ProcTarget, Watched};
-use super::{Categories, SysmonConfig, SysmonSample, cpu, disk, mem, net, pressure, process};
+use super::{SysmonConfig, SysmonSample};
 
 /// What the last window left behind for the next one to take a
 /// difference against.
@@ -24,12 +28,7 @@ struct Previous {
     pressure: Option<pressure::PressureTotals>,
     procs: Vec<Watched>,
     proc_units: (f64, f64),
-}
-
-fn read_cpu() -> Option<(cpu::CpuTicks, Vec<cpu::CpuTicks>)> {
-    std::fs::read_to_string("/proc/stat")
-        .ok()
-        .and_then(|t| cpu::parse_proc_stat(&t))
+    cgroups: Vec<WatchedCgroup>,
 }
 
 impl Previous {
@@ -51,7 +50,11 @@ impl Previous {
             } else {
                 Vec::new()
             },
-            cpu: if cats.cpu { read_cpu() } else { None },
+            cpu: if cats.cpu {
+                cpu::read_proc_stat()
+            } else {
+                None
+            },
             membw: if cats.rambw {
                 mem::read_membw_bytes()
             } else {
@@ -69,11 +72,39 @@ impl Previous {
             },
             procs,
             proc_units: process::units(),
+            cgroups: if cats.cgroup {
+                config
+                    .cgroups
+                    .iter()
+                    .cloned()
+                    .map(WatchedCgroup::new)
+                    .collect()
+            } else {
+                Vec::new()
+            },
         };
-        // Each process's first read has no window; it only sets the
-        // counters the next one is measured from.
+        // The first read of a process or a group has no window; it
+        // only sets the counters the next one is measured from.
         previous.sample_procs(0.0);
+        previous.sample_cgroups(0.0);
         previous
+    }
+
+    fn sample_cgroups(&mut self, dt_s: f64) -> Vec<nmbrs_host::cgroup::CgroupReading> {
+        if self.cgroups.is_empty() {
+            return Vec::new();
+        }
+        let devices = disk::read_device_numbers();
+        let mut missing = |name: &str| {
+            crate::diag!(
+                crate::observer::LogLevel::Warn,
+                "sysmon: control group '{name}' is not there; it has no series until it is"
+            );
+        };
+        self.cgroups
+            .iter_mut()
+            .filter_map(|watched| watched.sample(dt_s, &devices, &mut missing))
+            .collect()
     }
 
     fn sample_procs(&mut self, dt_s: f64) -> Vec<process::ProcReading> {
@@ -106,7 +137,7 @@ impl Previous {
             self.disks = cur;
         }
         if cats.cpu {
-            let cur = read_cpu();
+            let cur = cpu::read_proc_stat();
             if let (Some((pa, pc)), Some((ca, cc))) = (&self.cpu, &cur) {
                 let (top_core, max_core) = cpu::max_core_util(pc, cc).unwrap_or((0, 0.0));
                 let (p25, p50, p75, cores) =
@@ -156,6 +187,9 @@ impl Previous {
         }
         if cats.proc {
             sample.procs = self.sample_procs(dt_s);
+        }
+        if cats.cgroup {
+            sample.cgroups = self.sample_cgroups(dt_s);
         }
         sample
     }

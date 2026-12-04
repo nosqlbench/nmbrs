@@ -122,7 +122,7 @@ pub fn is_whole_device(name: &str) -> bool {
 }
 
 /// Read `/proc/diskstats`. Empty when it cannot be read.
-pub(super) fn read_diskstats() -> Vec<DiskCounters> {
+pub fn read_diskstats() -> Vec<DiskCounters> {
     std::fs::read_to_string("/proc/diskstats")
         .map(|t| parse_diskstats(&t))
         .unwrap_or_default()
@@ -180,7 +180,7 @@ fn statvfs_util(mount: &str) -> Option<f64> {
 }
 
 /// The fullest `/dev/`-backed filesystem right now: (mount point, util).
-pub(super) fn max_storage_util() -> Option<(String, f64)> {
+pub fn max_storage_util() -> Option<(String, f64)> {
     #[cfg(unix)]
     {
         let mounts = std::fs::read_to_string("/proc/mounts")
@@ -199,9 +199,59 @@ pub(super) fn max_storage_util() -> Option<(String, f64)> {
     }
 }
 
+/// Each block device's name by its `(major, minor)` number, from the
+/// text of `/proc/diskstats`. A control group's `io.stat` names a
+/// device by number.
+pub fn parse_device_numbers(text: &str) -> Vec<((u32, u32), String)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut t = line.split_whitespace();
+            Some((
+                (t.next()?.parse().ok()?, t.next()?.parse().ok()?),
+                t.next()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// [`parse_device_numbers`] of this host. Empty when `/proc/diskstats`
+/// cannot be read.
+pub fn read_device_numbers() -> Vec<((u32, u32), String)> {
+    std::fs::read_to_string("/proc/diskstats")
+        .map(|t| parse_device_numbers(&t))
+        .unwrap_or_default()
+}
+
+/// Every writable `/dev/`-backed filesystem with its size and the
+/// space a process without privilege may still take:
+/// `(mount point, total bytes, available bytes)`.
+pub fn read_mount_sizes() -> Vec<(String, u64, u64)> {
+    std::fs::read_to_string("/proc/mounts")
+        .map(|t| parse_dev_mounts(&t))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|mount| {
+            let (total, available) = crate::du::filesystem(std::path::Path::new(&mount))?;
+            (total > 0).then_some((mount, total, available))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn devices_are_named_by_number() {
+        let text = " 259       0 nvme0n1 1 2 3\n   8      16 sdb 1 2 3\n";
+        assert_eq!(
+            parse_device_numbers(text),
+            vec![
+                ((259, 0), "nvme0n1".to_string()),
+                ((8, 16), "sdb".to_string())
+            ]
+        );
+    }
 
     /// A device with only its busy time set.
     fn ticks(name: &str, io_ticks: u64) -> DiskCounters {

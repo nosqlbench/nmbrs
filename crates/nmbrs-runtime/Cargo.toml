@@ -15,6 +15,7 @@ flamegraph = ["pprof"]
 
 [dependencies]
 tokio = { version = "1", features = ["sync", "time", "rt", "macros", "signal"] }
+nmbrs-host = { workspace = true }
 nmbrs-metrics = { workspace = true, features = ["victoriametrics", "sqlite"] }
 nmbrs-rate = { workspace = true }
 nmbrs-errorhandler = { workspace = true }
