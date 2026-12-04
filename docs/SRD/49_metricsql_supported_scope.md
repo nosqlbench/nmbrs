@@ -188,6 +188,13 @@ implement:
   does not.
 - **Variadic aggregates** beyond what the parser accepts.
 
+One matcher is **reserved**, and answered by the store backend
+rather than by the evaluator: `phase_samples="<mode>"` reads a
+series the session records once for each activation of each
+phase ([SRD-118](118_host_measurement.md) §5.1). To the
+evaluator it is a matcher like any other; the live backends
+refuse it.
+
 These aren't "deferred forever" — they're deferred until a
 forcing function (a workload or report wanting them) makes
 the evaluator-side cost worth paying. Each addition follows

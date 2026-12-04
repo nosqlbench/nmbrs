@@ -291,6 +291,14 @@ fn register_regexp(conn: &Connection) -> Result<(), DataSourceError> {
     Ok(())
 }
 
+/// One series as it is stored: its samples and the stretch of time
+/// each covers.
+struct Stored {
+    series: Series,
+    /// `interval_ms` of each sample, in the samples' order.
+    intervals: Vec<i64>,
+}
+
 impl MetricAccess for SqliteDataSource {
     fn select_range(
         &self,
@@ -302,16 +310,46 @@ impl MetricAccess for SqliteDataSource {
             .conn
             .lock()
             .map_err(|_| DataSourceError::new("sqlite mutex poisoned"))?;
+        let mut out: Vec<Series> = match super::phase_samples::requested(matchers)? {
+            Some(mode) => phases::select(self, &conn, matchers, start_ms, end_ms, mode)?,
+            None => self
+                .fetch(&conn, matchers, start_ms, end_ms)?
+                .into_iter()
+                .map(|stored| stored.series)
+                .collect(),
+        };
+        // `LatestPerInstance`: among the series fetched across all
+        // executions, keep only the newest execution's data per
+        // logical instance. (`Specific`/`Latest`/`All` already
+        // applied their filter in SQL or not at all.)
+        if self.selection == ExecutionSelection::LatestPerInstance {
+            out = retain_latest_per_instance(out);
+        }
+        Ok(Vector::new(out))
+    }
+}
 
+impl SqliteDataSource {
+    /// The series matching every matcher, each with the samples whose
+    /// timestamp is in `[start_ms, end_ms]`, as they are stored. The
+    /// execution selection that is applied in SQL is applied here;
+    /// `LatestPerInstance` is the caller's.
+    fn fetch(
+        &self,
+        conn: &Connection,
+        matchers: &[Matcher],
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<Vec<Stored>, DataSourceError> {
         // 1. Resolve __name__ to (family_id, family_name, stat_column).
         //    Without a name matcher we can't build a meaningful
         //    selector — return nothing rather than scanning all
         //    families.
         let Some(name_matcher) = matchers.iter().find(|m| m.label == "__name__") else {
-            return Ok(Vector::default());
+            return Ok(Vec::new());
         };
         let resolved = match name_matcher.op {
-            MatcherOp::Eq => resolve_family(&conn, &name_matcher.value)?,
+            MatcherOp::Eq => resolve_family(conn, &name_matcher.value)?,
             // `!=` / regex on `__name__` would mean "every
             // family except / matching pattern" — out of
             // scope for this push (would need to enumerate
@@ -325,7 +363,7 @@ impl MetricAccess for SqliteDataSource {
         };
         let Some(resolved) = resolved else {
             // Family doesn't exist — empty result, not an error.
-            return Ok(Vector::default());
+            return Ok(Vec::new());
         };
 
         // 2. Resolve label matchers to a set of candidate
@@ -357,11 +395,6 @@ impl MetricAccess for SqliteDataSource {
         //    integer precision). Surfacing the warning prevents
         //    silent fictional precision.
         let stat_expr = resolved.stat_expr;
-        let interval_proj = if resolved.is_rate {
-            ", sv.interval_ms"
-        } else {
-            ""
-        };
         // Execution selection (SRD-77). `Specific` / `Latest` narrow
         // at the SQL level; `LatestPerInstance` fetches every
         // execution and picks the newest per logical instance in a
@@ -388,7 +421,7 @@ impl MetricAccess for SqliteDataSource {
         };
         let exec_filter = format!("{exec_filter}{exec_label_filter}");
         let sql = format!(
-            "SELECT mi.id, sv.timestamp_ms, {stat_expr}{interval_proj} \
+            "SELECT mi.id, sv.timestamp_ms, {stat_expr}, sv.interval_ms \
              FROM metric_instance mi \
              JOIN sample_value sv ON sv.instance_id = mi.id \
              WHERE mi.family_id = ?1 \
@@ -417,9 +450,10 @@ impl MetricAccess for SqliteDataSource {
         let mut rows = stmt
             .query(params_from_iter(params.iter()))
             .map_err(|e| DataSourceError::new(format!("query fetch: {e}")))?;
-        let mut out: Vec<Series> = Vec::new();
+        let mut out: Vec<Stored> = Vec::new();
         let mut current_instance_id: Option<i64> = None;
         let mut current_samples: Vec<Sample> = Vec::new();
+        let mut current_intervals: Vec<i64> = Vec::new();
         // Sub-1s rate warning state: track the minimum interval
         // observed for any `_rate` row across the whole query.
         // Emit a single summary warning post-fetch so a
@@ -441,24 +475,25 @@ impl MetricAccess for SqliteDataSource {
                 .get::<_, Option<f64>>(2)
                 .map_err(|e| DataSourceError::new(format!("row.get(2): {e}")))?
                 .unwrap_or(f64::NAN);
-            if resolved.is_rate {
-                let iv: i64 = row
-                    .get(3)
-                    .map_err(|e| DataSourceError::new(format!("row.get(3): {e}")))?;
-                if iv > 0 && iv < 1000 {
-                    min_rate_interval_ms =
-                        Some(min_rate_interval_ms.map(|m| m.min(iv)).unwrap_or(iv));
-                }
+            let iv: i64 = row
+                .get::<_, Option<i64>>(3)
+                .map_err(|e| DataSourceError::new(format!("row.get(3): {e}")))?
+                .unwrap_or(0);
+            if resolved.is_rate && iv > 0 && iv < 1000 {
+                min_rate_interval_ms = Some(min_rate_interval_ms.map(|m| m.min(iv)).unwrap_or(iv));
             }
 
             if Some(instance_id) != current_instance_id {
                 if let Some(prev) = current_instance_id.take() {
-                    out.push(materialize_series(
-                        &conn,
-                        prev,
-                        &resolved.virtual_name,
-                        std::mem::take(&mut current_samples),
-                    )?);
+                    out.push(Stored {
+                        series: materialize_series(
+                            conn,
+                            prev,
+                            &resolved.virtual_name,
+                            std::mem::take(&mut current_samples),
+                        )?,
+                        intervals: std::mem::take(&mut current_intervals),
+                    });
                 }
                 current_instance_id = Some(instance_id);
             }
@@ -466,6 +501,7 @@ impl MetricAccess for SqliteDataSource {
                 timestamp_ms,
                 value,
             });
+            current_intervals.push(iv);
         }
         if let Some(iv) = min_rate_interval_ms {
             eprintln!(
@@ -481,23 +517,16 @@ impl MetricAccess for SqliteDataSource {
             );
         }
         if let Some(last) = current_instance_id {
-            out.push(materialize_series(
-                &conn,
-                last,
-                &resolved.virtual_name,
-                current_samples,
-            )?);
+            out.push(Stored {
+                series: materialize_series(conn, last, &resolved.virtual_name, current_samples)?,
+                intervals: current_intervals,
+            });
         }
-        // `LatestPerInstance`: among the series fetched across all
-        // executions, keep only the newest execution's data per
-        // logical instance. (`Specific`/`Latest`/`All` already
-        // applied their filter in SQL or not at all.)
-        if self.selection == ExecutionSelection::LatestPerInstance {
-            out = retain_latest_per_instance(out);
-        }
-        Ok(Vector::new(out))
+        Ok(out)
     }
 }
+
+mod phases;
 
 // =====================================================================
 // MetricCatalog impl

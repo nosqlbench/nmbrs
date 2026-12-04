@@ -35,6 +35,7 @@
 pub mod catalog;
 mod hybrid;
 mod live;
+pub mod phase_samples;
 mod shapes;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;

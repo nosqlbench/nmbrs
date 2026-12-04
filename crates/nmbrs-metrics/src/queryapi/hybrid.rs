@@ -90,6 +90,14 @@ impl MetricAccess for HybridStore {
         start_ms: i64,
         end_ms: i64,
     ) -> Result<Vector, QueryError> {
+        // A phase's frames are complete only in a finished session's
+        // store (SRD-118 §5.1).
+        if matchers
+            .iter()
+            .any(|m| m.label == super::phase_samples::LABEL)
+        {
+            return Err(super::phase_samples::refused_by("the live run"));
+        }
         // 1. Coverage-aware tier selection (finest first).
         let mut chosen: Vec<&Tier> = Vec::new();
         // `covered_back_to` = oldest time covered so far (exclusive lower edge);

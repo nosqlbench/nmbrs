@@ -101,6 +101,14 @@ impl MetricAccess for MetricsQueryAccess {
         start_ms: i64,
         end_ms: i64,
     ) -> Result<Vector, QueryError> {
+        // A phase's frames are complete only in a finished session's
+        // store (SRD-118 §5.1).
+        if matchers
+            .iter()
+            .any(|m| m.label == super::phase_samples::LABEL)
+        {
+            return Err(super::phase_samples::refused_by("the live run"));
+        }
         let reporter = self.query.reporter();
         let cadence = reporter.declared_cadences().smallest();
         if cadence.is_zero() {

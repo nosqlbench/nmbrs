@@ -97,11 +97,7 @@ pub fn query(args: &[String]) {
     // the whole run" without hand-typing the `[…]` selector.
     let range_suffix: Option<String> = parsed.range.as_ref().map(|range| {
         if range.eq_ignore_ascii_case("all") {
-            let earliest = match earliest_sample_ts(&parsed.db_path) {
-                Ok(Some(ts)) => ts,
-                _ => anchor_ms,
-            };
-            let span = (anchor_ms - earliest).max(1);
+            let span = (anchor_ms - earliest_sample(&parsed.db_path, anchor_ms)).max(1);
             format!("[{span}ms]")
         } else {
             if let Err(e) = parse_duration_ms(range) {
@@ -159,14 +155,35 @@ pub fn query(args: &[String]) {
             Some(s) => format!("{raw}{s}"),
             None => raw.clone(),
         };
-        let expr = match nmbrs_metricsql::parse(&q) {
+        let mut expr = match nmbrs_metricsql::parse(&q) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("nmbrs metrics query: parse {q:?}: {e}");
                 std::process::exit(2);
             }
         };
-        match evaluate(&ctx, &expr) {
+        if let Some(phase) = &parsed.phase {
+            nmbrs_metricsql::query_rewrite::add_matcher(&mut expr, "phase", phase);
+        }
+        if let Some(mode) = &parsed.phase_samples {
+            nmbrs_metricsql::query_rewrite::add_matcher(&mut expr, PHASE_SAMPLES, mode);
+        }
+        // A series read over a phase is read from wherever in the run
+        // the phase was, so an instant query of one looks back over
+        // the whole run for the last sample that counts, not over the
+        // staleness window before the anchor.
+        let over_phases = EvalContext {
+            lookback_ms: Some((anchor_ms - earliest_sample(&parsed.db_path, anchor_ms)).max(1)),
+            ..ctx_fields(&ctx)
+        };
+        let ctx = if parsed.lookback_ms == 0
+            && nmbrs_metricsql::query_rewrite::carries_matcher(&mut expr, PHASE_SAMPLES)
+        {
+            &over_phases
+        } else {
+            &ctx
+        };
+        match evaluate(ctx, &expr) {
             Ok(series) => all_series.extend(series),
             Err(e) => {
                 eprintln!("nmbrs metrics query: evaluate {q:?}: {e}");
@@ -175,6 +192,31 @@ pub fn query(args: &[String]) {
         }
     }
     emit(&all_series, parsed.latest_only);
+}
+
+/// The reserved matcher that reads a session's series over a phase.
+const PHASE_SAMPLES: &str = nmbrs_metrics::queryapi::phase_samples::LABEL;
+
+/// A copy of a context, for a variant that differs in one field.
+fn ctx_fields<'a>(ctx: &EvalContext<'a>) -> EvalContext<'a> {
+    EvalContext {
+        data: ctx.data,
+        start_ms: ctx.start_ms,
+        end_ms: ctx.end_ms,
+        step_ms: ctx.step_ms,
+        lookback_ms: ctx.lookback_ms,
+        query_start_ms: ctx.query_start_ms,
+        query_end_ms: ctx.query_end_ms,
+    }
+}
+
+/// The db's earliest sample timestamp, or `anchor_ms` when it cannot
+/// be found.
+fn earliest_sample(db: &std::path::Path, anchor_ms: i64) -> i64 {
+    match earliest_sample_ts(db) {
+        Ok(Some(ts)) => ts,
+        _ => anchor_ms,
+    }
 }
 
 #[derive(Debug)]
@@ -204,6 +246,12 @@ struct ParsedArgs {
     /// to `all` + the session's actual reporting cadences (distinct
     /// `interval_ms` in the db).
     range: Option<String>,
+    /// `--phase <name>`: `phase="<name>"` on every selector that names
+    /// no phase.
+    phase: Option<String>,
+    /// `--phase-samples <mode>`: the `phase_samples` matcher on every
+    /// selector that carries none (SRD-118 §5.1).
+    phase_samples: Option<String>,
 }
 
 /// The db to read: an explicit `--db`, else the session named on the line, else
@@ -238,6 +286,8 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
     // flips it for range debugging.
     let mut latest_only = true;
     let mut range: Option<String> = None;
+    let mut phase: Option<String> = None;
+    let mut phase_samples: Option<String> = None;
     let mut iter = args.iter();
     while let Some(a) = iter.next() {
         match a.as_str() {
@@ -274,6 +324,26 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             }
             other if other.starts_with("--range=") => {
                 range = Some(other["--range=".len()..].to_string());
+            }
+            "--phase" => {
+                phase = Some(
+                    iter.next()
+                        .ok_or("--phase requires a phase name")?
+                        .to_string(),
+                );
+            }
+            other if other.starts_with("--phase=") => {
+                phase = Some(other["--phase=".len()..].to_string());
+            }
+            "--phase-samples" => {
+                phase_samples = Some(
+                    iter.next()
+                        .ok_or("--phase-samples requires a mode")?
+                        .to_string(),
+                );
+            }
+            other if other.starts_with("--phase-samples=") => {
+                phase_samples = Some(other["--phase-samples=".len()..].to_string());
             }
             // Repeatable family selector. Each `--family <name>` adds a
             // metric family to the query; their series merge into one
@@ -323,6 +393,14 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                     (positional argument)"
             .to_string());
     }
+    if let Some(mode) = &phase_samples
+        && nmbrs_metrics::queryapi::phase_samples::PhaseSamples::parse(mode).is_none()
+    {
+        return Err(format!(
+            "--phase-samples takes one of {}; got '{mode}'",
+            nmbrs_metrics::queryapi::phase_samples::PhaseSamples::NAMES.join(", ")
+        ));
+    }
     let db_path = resolve_db(db_path, args);
     Ok(ParsedArgs {
         db_path,
@@ -333,6 +411,8 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         stale_window_ms,
         latest_only,
         range,
+        phase,
+        phase_samples,
     })
 }
 
@@ -825,6 +905,11 @@ pub fn print_usage() {
     eprintln!("                               Default: 1m.");
     eprintln!("  --all-samples                Emit every sample in the window.");
     eprintln!("                               Default: latest sample per series.");
+    eprintln!("  --phase <name>               Add phase=\"<name>\" to every selector");
+    eprintln!("                               that names no phase.");
+    eprintln!("  --phase-samples <mode>       Read a session's series (a host");
+    eprintln!("                               measure) over each phase: within,");
+    eprintln!("                               overlapping, nearest or closing.");
     eprintln!("  --range <dur|all>            Apply the metricsql `[<dur>]` range");
     eprintln!("                               to the selector. `all` = the whole");
     eprintln!("                               test span (every series); or a");

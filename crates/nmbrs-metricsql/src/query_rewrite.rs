@@ -105,10 +105,92 @@ fn inject_into_metric(m: &mut MetricExpr, id: u64) {
     }
 }
 
+/// Visit every vector selector of `expr`.
+fn each_selector(expr: &mut Expr, visit: &mut dyn FnMut(&mut MetricExpr)) {
+    match expr {
+        Expr::Metric(m) => visit(m),
+        Expr::Func(f) => {
+            for arg in f.args.iter_mut() {
+                each_selector(arg, visit);
+            }
+        }
+        Expr::Binary(b) => {
+            each_selector(&mut b.left, visit);
+            each_selector(&mut b.right, visit);
+        }
+        Expr::Paren(p) => {
+            for e in p.exprs.iter_mut() {
+                each_selector(e, visit);
+            }
+        }
+        Expr::Rollup(r) => each_selector(&mut r.expr, visit),
+        Expr::With(w) => {
+            for binding in w.bindings.iter_mut() {
+                each_selector(&mut binding.expr, visit);
+            }
+            each_selector(&mut w.body, visit);
+        }
+        Expr::Number(_) | Expr::String(_) | Expr::Duration(_) => {}
+    }
+}
+
+/// Add `label="value"` to every vector selector of `expr` that does
+/// not already carry a matcher on `label`. A selector that does keeps
+/// what the operator wrote.
+///
+/// This is how a command-line qualifier that stands for a matcher
+/// (`--phase`, `--phase-samples`) reaches a query: as the matcher
+/// itself, at the construction boundary.
+pub fn add_matcher(expr: &mut Expr, label: &str, value: &str) {
+    each_selector(expr, &mut |m| {
+        if m.label_filterss.is_empty() {
+            m.label_filterss.push(Vec::new());
+        }
+        for conjunction in m.label_filterss.iter_mut() {
+            if conjunction.iter().any(|f| f.label == label) {
+                continue;
+            }
+            conjunction.push(LabelFilter {
+                label: label.to_string(),
+                op: LabelFilterOp::Eq,
+                value: value.to_string(),
+                is_template_ref: false,
+                was_quoted: false,
+                value_expr: None,
+            });
+        }
+    });
+}
+
+/// True when any vector selector of `expr` carries a matcher on
+/// `label`.
+pub fn carries_matcher(expr: &mut Expr, label: &str) -> bool {
+    let mut found = false;
+    each_selector(expr, &mut |m| {
+        found |= m.label_filterss.iter().flatten().any(|f| f.label == label);
+    });
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::parse;
+
+    /// A matcher is added to each selector that lacks it, and one the
+    /// operator wrote is kept.
+    #[test]
+    fn a_matcher_is_added_where_it_is_absent() {
+        let mut e = parse(r#"avg_over_time(a[5m]) + b{phase="x"}"#).expect("parse");
+        assert!(!carries_matcher(&mut e, "phase_samples"));
+        add_matcher(&mut e, "phase", "load");
+        add_matcher(&mut e, "phase_samples", "within");
+        assert!(carries_matcher(&mut e, "phase_samples"));
+        let out = crate::prettifier::pretty_print(&e);
+        assert_eq!(out.matches(r#"phase_samples="within""#).count(), 2, "{out}");
+        assert_eq!(out.matches(r#"phase="load""#).count(), 1, "{out}");
+        assert_eq!(out.matches(r#"phase="x""#).count(), 1, "{out}");
+    }
 
     fn rendered_label_filters(expr_text: &str) -> String {
         let mut e = parse(expr_text).expect("parse");

@@ -113,6 +113,15 @@ fn format_completer(partial: &str, _ctx: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// Closed-set value provider for `--phase-samples` (SRD-118 §5.1).
+fn phase_samples_completer(partial: &str, _ctx: &[&str]) -> Vec<String> {
+    nmbrs_metrics::queryapi::phase_samples::PhaseSamples::NAMES
+        .iter()
+        .filter(|s| s.starts_with(partial))
+        .map(|s| s.to_string())
+        .collect()
+}
+
 /// SRD-77 — the `--execution=<n>` / `--all-executions` pair
 /// every `nmbrs metrics` subcommand accepts. Declared once
 /// here so the spec stays consistent across `list` / `show` /
@@ -342,6 +351,23 @@ fn query_flags() -> Vec<Flag> {
             arity: Arity::Value,
             value: ValueProvider::None,
             help: "Range-query step. Default: 1m.",
+            repeatable: false,
+        },
+        Flag {
+            long: "--phase",
+            short: None,
+            arity: Arity::Value,
+            value: ValueProvider::None,
+            help: "Add phase=\"<name>\" to every selector that names no phase.",
+            repeatable: false,
+        },
+        Flag {
+            long: "--phase-samples",
+            short: None,
+            arity: Arity::Value,
+            value: ValueProvider::Custom(phase_samples_completer),
+            help: "Read a session's series (a host measure) over each phase: \
+                   within | overlapping | nearest | closing.",
             repeatable: false,
         },
         Flag {
