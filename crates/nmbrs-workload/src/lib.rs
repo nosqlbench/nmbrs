@@ -93,6 +93,7 @@ pub mod edit;
 pub mod extends;
 pub mod implements;
 pub mod inline;
+mod key_metric;
 pub mod magnitude;
 pub mod metric_format;
 pub mod model;

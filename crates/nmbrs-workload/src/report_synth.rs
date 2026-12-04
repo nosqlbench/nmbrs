@@ -24,9 +24,12 @@
 //!
 //! MVP scope decisions (documented, revisitable):
 //! - The spine table rows are phases with activation cardinality 1
-//!   (not under any sweep). View-attached phases live in their view's
-//!   table; un-anchored looped phases WITHOUT designations are listed
-//!   in a text note instead of silently aggregated.
+//!   (not under any sweep). Its columns are the SRD-91 contract's and
+//!   then each of those phases' own designations, a column holding a
+//!   value in the rows of the phases that designate it. View-attached
+//!   phases live in their view's table; un-anchored looped phases
+//!   WITHOUT designations are listed in a text note instead of
+//!   silently aggregated.
 //! - View tables carry designation columns only (no auto spine
 //!   columns), keyed by the anchor sweep's coordinate label(s).
 //! - The rollup window is a fixed generous lookback (`WINDOW`); the
@@ -52,21 +55,29 @@ fn spine_contract() -> Vec<KeyMetric> {
             column: "count".into(),
             agg: Last,
             family: "result_success".into(),
+            matchers: String::new(),
+            samples: None,
         },
         KeyMetric {
             column: "failures".into(),
             agg: Last,
             family: "result_failure".into(),
+            matchers: String::new(),
+            samples: None,
         },
         KeyMetric {
             column: "wall".into(),
             agg: Span,
             family: String::new(),
+            matchers: String::new(),
+            samples: None,
         },
         KeyMetric {
             column: "p99".into(),
             agg: Max,
             family: "result_success_p99".into(),
+            matchers: String::new(),
+            samples: None,
         },
     ]
 }
@@ -247,19 +258,25 @@ fn known_families(phase: &WorkloadPhase) -> Vec<String> {
 }
 
 fn family_known(phase: &WorkloadPhase, family: &str) -> bool {
-    family.starts_with("recall_") || known_families(phase).iter().any(|f| f == family)
+    family.starts_with("recall_")
+        || KeyMetric::is_session_family(family)
+        || known_families(phase).iter().any(|f| f == family)
 }
 
 /// Human form of a designation's aggregate — the legend spelling
 /// (`avg(load_weight)`, `rate(result_success)`, `span()`).
 fn agg_desc(km: &KeyMetric) -> String {
-    use KeyAgg::*;
-    match km.agg {
-        Span => "span()".to_string(),
-        Rate => format!("rate({})", km.family),
-        Delta => format!("delta({})", km.family),
-        _ => format!("{}({})", format!("{:?}", km.agg).to_lowercase(), km.family),
+    if km.agg == KeyAgg::Span {
+        return "span()".to_string();
     }
+    let mut measure = km.family.clone();
+    if !km.matchers.is_empty() {
+        measure.push_str(&format!("{{{}}}", km.matchers));
+    }
+    if let Some(mode) = &km.samples {
+        measure.push_str(&format!(", {mode}"));
+    }
+    format!("{}({measure})", format!("{:?}", km.agg).to_lowercase())
 }
 
 /// Human rendering of a comprehension — the `var in source` form an
@@ -332,14 +349,46 @@ fn describe_source(s: &polydat::iteration::comprehension::Source) -> String {
     }
 }
 
-/// The metricsql expression for one designation, scoped to `phase`
-/// and grouped by `by_labels`. This is the ONE place the aggregate
-/// vocabulary maps to query text — every mapping explicit, none
-/// implied (SRD-109 §Well-formedness).
-fn query_for(metric: &KeyMetric, phase: &str, by_labels: &str) -> String {
+/// The selector of one designation over the phases `phase_matcher`
+/// picks (`phase="load"`, `phase=~"load|settle"`): the phases, the
+/// designation's own matchers, and for a family of the session
+/// sampler the mode its samples are counted by (SRD-118 §5.1).
+fn selector(metric: &KeyMetric, phase_matcher: &str) -> String {
+    let mut parts = vec![phase_matcher.to_string()];
+    if !metric.matchers.is_empty() {
+        parts.push(metric.matchers.clone());
+    }
+    if let Some(mode) = metric.sample_mode() {
+        parts.push(format!("phase_samples=\"{mode}\""));
+    }
+    format!("{{{}}}", parts.join(","))
+}
+
+/// The matcher that picks one phase.
+fn one_phase(phase: &str) -> String {
+    format!("phase=\"{phase}\"")
+}
+
+/// The matcher that picks any of `phases`.
+fn any_phase(phases: &[&str]) -> String {
+    format!(
+        "phase=~\"{}\"",
+        phases
+            .iter()
+            .map(|s| regex_escape(s))
+            .collect::<Vec<_>>()
+            .join("|")
+    )
+}
+
+/// The metricsql expression for one designation, over the phases
+/// `phase_matcher` picks and grouped by `by_labels`. This is the ONE
+/// place the aggregate vocabulary maps to query text — every mapping
+/// explicit, none implied (SRD-109 §Well-formedness).
+fn query_for(metric: &KeyMetric, phase_matcher: &str, by_labels: &str) -> String {
     use KeyAgg::*;
     let f = &metric.family;
-    let sel = format!("{{phase=\"{phase}\"}}");
+    let sel = selector(metric, phase_matcher);
     // Time-derived designations ride the `_interval_ns` / `_rate`
     // virtual stats (per-sample active-window bookkeeping) rather
     // than first/last timestamp arithmetic: a phase shorter than
@@ -365,6 +414,56 @@ fn query_for(metric: &KeyMetric, phase: &str, by_labels: &str) -> String {
              min(first_over_time({f}{sel}[{WINDOW}])) by ({by_labels})"
         ),
     }
+}
+
+/// True when two designations measure the same thing the same way,
+/// whatever their columns are called.
+fn same_measure(a: &KeyMetric, b: &KeyMetric) -> bool {
+    a.agg == b.agg && a.family == b.family && a.matchers == b.matchers && a.samples == b.samples
+}
+
+/// One column of the spine that a phase designated: the designation
+/// and the phases that made it.
+struct SpineColumn<'a> {
+    name: String,
+    metric: &'a KeyMetric,
+    phases: Vec<&'a str>,
+}
+
+/// The spine's designated columns, in the order the phases are given
+/// and each phase's designations are written. Phases that designate
+/// the same measure under the same column name share the column; a
+/// name already taken by another measure, or by the contract, is
+/// given its phase's name in front.
+fn spine_columns<'a>(workload: &'a Workload, spine_phases: &[&'a String]) -> Vec<SpineColumn<'a>> {
+    let contract: Vec<String> = spine_contract().into_iter().map(|km| km.column).collect();
+    let mut columns: Vec<SpineColumn<'a>> = Vec::new();
+    for phase_name in spine_phases {
+        let Some(phase) = workload.phases.get(phase_name.as_str()) else {
+            continue;
+        };
+        for km in &phase.key_metrics {
+            if let Some(shared) = columns
+                .iter_mut()
+                .find(|c| c.name == km.column && same_measure(c.metric, km))
+            {
+                shared.phases.push(phase_name.as_str());
+                continue;
+            }
+            let taken =
+                contract.contains(&km.column) || columns.iter().any(|c| c.name == km.column);
+            columns.push(SpineColumn {
+                name: if taken {
+                    format!("{phase_name}_{}", km.column)
+                } else {
+                    km.column.clone()
+                },
+                metric: km,
+                phases: vec![phase_name.as_str()],
+            });
+        }
+    }
+    columns
 }
 
 /// Synthesize the report mapping for a workload with no explicit
@@ -510,18 +609,22 @@ pub fn synthesize_forced_for(
     if !spine_phases.is_empty() {
         spine.push_str("table phases:\n  group_by: phase\n");
         spine.push_str("  label \"phases — one row per workload phase\"\n");
-        let spine_sel = format!(
-            "{{phase=~\"{}\"}}",
-            spine_phases
-                .iter()
-                .map(|s| regex_escape(s))
-                .collect::<Vec<_>>()
-                .join("|")
-        );
+        let every: Vec<&str> = spine_phases.iter().map(|s| s.as_str()).collect();
         for km in spine_contract() {
-            let q = query_for_selector(&km, &spine_sel, "phase");
+            let q = query_for(&km, &any_phase(&every), "phase");
             spine.push_str(&format!("  query: {}: {}\n", km.column, q));
             spine.push_str(&format!("  header {}: {}\n", km.column, agg_desc(&km)));
+        }
+        // Each phase's own designations: a column is filled in the
+        // rows of the phases that designate it.
+        for column in spine_columns(workload, &spine_phases) {
+            let q = query_for(column.metric, &any_phase(&column.phases), "phase");
+            spine.push_str(&format!("  query: {}: {}\n", column.name, q));
+            spine.push_str(&format!(
+                "  header {}: {}\n",
+                column.name,
+                agg_desc(column.metric)
+            ));
         }
     }
     groups.insert("phases".to_string(), serde_json::Value::String(spine));
@@ -560,7 +663,7 @@ pub fn synthesize_forced_for(
                     km.column.clone()
                 };
                 seen_cols.push(col.clone());
-                let q = query_for(km, phase_name, &by);
+                let q = query_for(km, &one_phase(phase_name), &by);
                 table.push_str(&format!("  query: {col}: {q}\n"));
                 let note = if contributing > 1 {
                     format!("{} @{phase_name}", agg_desc(km))
@@ -606,31 +709,6 @@ pub fn synthesize_forced_for(
     Ok(serde_json::Value::Object(groups))
 }
 
-/// [`query_for`] variant taking a pre-built selector (the spine's
-/// phase-set restriction) instead of a single phase.
-fn query_for_selector(metric: &KeyMetric, sel: &str, by_labels: &str) -> String {
-    use KeyAgg::*;
-    let f = &metric.family;
-    match metric.agg {
-        Span => format!(
-            "max(sum_over_time(result_success_interval_ns{sel}[{WINDOW}])) by ({by_labels})"
-        ),
-        Last => format!("max(last_over_time({f}{sel}[{WINDOW}])) by ({by_labels})"),
-        Max => format!("max(max_over_time({f}{sel}[{WINDOW}])) by ({by_labels})"),
-        _ => {
-            // The spine contract only uses last/span/max today; route
-            // anything else through the single-phase mapper's shapes.
-            let km = KeyMetric {
-                column: metric.column.clone(),
-                agg: metric.agg,
-                family: f.clone(),
-            };
-            let q = query_for(&km, "__sel__", by_labels);
-            q.replace("{phase=\"__sel__\"}", sel)
-        }
-    }
-}
-
 /// Dump the synthesized section as a `report:` YAML block — the
 /// affine round-trip surface (`nmbrs report synth`): copy, paste into
 /// the workload, edit, and synthesis is suppressed in favor of the
@@ -658,6 +736,9 @@ fn regex_escape(s: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod host_tests;
 
 #[cfg(test)]
 mod tests {

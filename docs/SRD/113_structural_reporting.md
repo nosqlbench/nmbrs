@@ -91,6 +91,19 @@ phases:
   arithmetic — a phase shorter than the durable write cadence leaves one
   sample, whose interval is still exact. `delta(F)` = last − first. These
   are explicit declarations, so the no-implied rule holds.
+- **Matchers and sample modes (amendment 2026-12-04, implemented).** The
+  family may be followed by matchers in braces, which select among its
+  series (`max(queue_depth{op="write"})`), and, for a family the session
+  records, by a sample mode after a comma
+  (`last(sysmon_ram_util, closing)`). A session's family has no `phase`
+  label, so its designation is read over the phase by its samples' times.
+  [SRD-118](118_host_measurement.md) §5.1 and §10.1 define the modes and
+  the rules. A designation's matchers may not name `phase`.
+- **A phase that runs once (amendment 2026-12-04, implemented).** Its
+  designations are columns of the spine table, after the contract's. A
+  column is filled in the rows of the phases that designate it. Before
+  this amendment only the contract's columns were synthesized for such a
+  phase and its designations were left out.
 - **Structural aggregates** (across activations under one row, needed only
   when cardinality > 1): declared at the anchor, per column, from the same
   vocabulary minus order-dependent members (`last`/`first` are

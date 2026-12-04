@@ -1066,8 +1066,11 @@ impl KeyAgg {
     }
 }
 
-/// SRD-109 — one key-metric designation on an execution node:
-/// `column: agg(family)`. Designating key metrics both names the
+/// SRD-113 — one key-metric designation on an execution node:
+/// `column: agg(family)`, where matchers in braces and, for a family
+/// of the session sampler, a sample mode may follow the family
+/// (`avg(sysmon_cgroup_cpu_cores{cgroup="node"}, within)`; SRD-118
+/// §10.1). Designating key metrics both names the
 /// node's measurables and attaches the node to the table row of its
 /// nearest enclosing anchor (or the spine). `family` is empty for
 /// the family-less `span()`.
@@ -1076,6 +1079,15 @@ pub struct KeyMetric {
     pub column: String,
     pub agg: KeyAgg,
     pub family: String,
+    /// The matchers written in braces after the family, without the
+    /// braces: they select among the family's series. Empty for none.
+    #[serde(default)]
+    pub matchers: String,
+    /// The sample mode written after the family, for a family of the
+    /// session sampler: which of its samples count toward the phase
+    /// (SRD-118 §5.1). `None` for the default.
+    #[serde(default)]
+    pub samples: Option<String>,
 }
 
 /// A workload phase: runs as a separate Activity with its own

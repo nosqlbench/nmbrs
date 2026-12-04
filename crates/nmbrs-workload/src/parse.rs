@@ -1962,7 +1962,26 @@ fn parse_phases(
                             crate::model::KeyAgg::VOCAB
                         )
                     })?;
-                    let family = family.trim().to_string();
+                    let (family, matchers, samples) =
+                        crate::model::KeyMetric::parse_measure(family)
+                            .map_err(|e| format!("phase '{phase_name}' key_metrics.{col}: {e}"))?;
+                    if samples.is_some() && !crate::model::KeyMetric::is_session_family(&family) {
+                        return Err(format!(
+                            "phase '{phase_name}' key_metrics.{col}: a sample mode is for a \
+                             family of the session sampler (`sysmon_…`), which is read over \
+                             the phase by its samples' times; '{family}' is recorded by the \
+                             phase itself and needs none"
+                        ));
+                    }
+                    if agg == crate::model::KeyAgg::Rate
+                        && crate::model::KeyMetric::is_session_family(&family)
+                    {
+                        return Err(format!(
+                            "phase '{phase_name}' key_metrics.{col}: rate() is not for a \
+                             family of the session sampler; '{family}' is a level or is \
+                             already a rate, so write avg(), max() or another aggregate"
+                        ));
+                    }
                     match agg {
                         crate::model::KeyAgg::Span if !family.is_empty() => {
                             return Err(format!(
@@ -1984,6 +2003,8 @@ fn parse_phases(
                         column: col.clone(),
                         agg,
                         family,
+                        matchers,
+                        samples,
                     });
                 }
                 out
