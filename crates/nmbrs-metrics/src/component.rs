@@ -435,7 +435,22 @@ impl Component {
                 }
                 InstrumentRef::Gauge(g) => {
                     let lbl = strip_name_label(g.labels());
-                    out.insert_gauge_with_unit(family, unit, lbl, g.get(), now);
+                    // The capture that closes windows takes the
+                    // window's statistics with the value; a look takes
+                    // the value alone and leaves the window open.
+                    let point = if drain {
+                        g.take_window()
+                    } else {
+                        crate::snapshot::GaugeValue::new(g.get())
+                    };
+                    out.insert_metric_with_unit(
+                        family,
+                        crate::snapshot::MetricType::Gauge,
+                        unit,
+                        lbl,
+                        crate::snapshot::MetricValue::Gauge(point),
+                        now,
+                    );
                 }
                 InstrumentRef::Histogram(h) => {
                     let lbl = strip_name_label(h.labels());

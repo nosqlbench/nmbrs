@@ -1578,11 +1578,33 @@ mod inner {
                     let family_id = self.get_or_insert_family(name, "gauge", unit);
                     let instance_id = self.upsert_instance(family_id, name, labels);
 
-                    self.conn.execute(
-                        "INSERT INTO sample_value (instance_id, timestamp_ms, interval_ms, mean) \
-                         VALUES (?1, ?2, ?3, ?4)",
-                        params![instance_id, now_ms, interval_ms, g.value],
-                    ).unwrap_or_else(|e| { crate::diag::warn(&format!("warning: sqlite write failed: {e}")); 0 });
+                    let observed = (g.stats.count > 0).then_some(g.stats);
+                    // `mean` holds the gauge's value, the last written
+                    // (the column the bare name reads). The window's
+                    // statistics are in `min`, `max`, `sum` and
+                    // `count` (SRD-42); their mean is sum over count.
+                    self.conn
+                        .execute(
+                            "INSERT INTO sample_value \
+                         (instance_id, timestamp_ms, interval_ms, mean, min, max, sum, count) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                            params![
+                                instance_id,
+                                now_ms,
+                                interval_ms,
+                                g.value,
+                                // A window with no observation has no
+                                // statistics, and the columns stay NULL.
+                                observed.map(|s| s.min),
+                                observed.map(|s| s.max),
+                                observed.map(|s| s.sum),
+                                observed.map(|s| s.count as i64)
+                            ],
+                        )
+                        .unwrap_or_else(|e| {
+                            crate::diag::warn(&format!("warning: sqlite write failed: {e}"));
+                            0
+                        });
                 }
                 MetricValue::Histogram(h) => {
                     let family_id = self.get_or_insert_family(name, "summary", unit);

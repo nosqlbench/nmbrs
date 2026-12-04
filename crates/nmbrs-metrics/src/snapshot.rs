@@ -732,15 +732,78 @@ impl CounterValue {
 
 // ---- GaugeValue (§5.2.1) -----------------------------------------------
 
-/// OpenMetrics §5.2.1 gauge point.
+/// The least, the greatest, the sum and the count of a gauge's
+/// observations in a window (SRD-42 §"Streaming coalesce semantics").
+///
+/// An observation is each value set on the instrument; a capture in
+/// which nothing was set observes the standing value once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GaugeStats {
+    pub min: f64,
+    pub max: f64,
+    pub sum: f64,
+    pub count: u64,
+}
+
+impl GaugeStats {
+    /// No observation: the statistics of a gauge that has never been
+    /// set. Merging it with another changes nothing.
+    pub const EMPTY: GaugeStats = GaugeStats {
+        min: f64::INFINITY,
+        max: f64::NEG_INFINITY,
+        sum: 0.0,
+        count: 0,
+    };
+
+    /// One observation.
+    pub fn of(value: f64) -> Self {
+        Self {
+            min: value,
+            max: value,
+            sum: value,
+            count: 1,
+        }
+    }
+
+    /// The observations of two windows together.
+    pub fn merged(self, other: Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+            sum: self.sum + other.sum,
+            count: self.count + other.count,
+        }
+    }
+
+    /// The mean of the observations.
+    pub fn mean(&self) -> f64 {
+        self.sum / self.count.max(1) as f64
+    }
+}
+
+/// OpenMetrics §5.2.1 gauge point: the last value written. Beside it
+/// ride the statistics of the window's observations, which are not
+/// part of the OpenMetrics point; the store keeps them and the
+/// exposition formats leave them out.
 #[derive(Clone, Debug)]
 pub struct GaugeValue {
     pub value: f64,
+    pub stats: GaugeStats,
 }
 
 impl GaugeValue {
+    /// A gauge observed once, at `value`.
     pub fn new(value: f64) -> Self {
-        Self { value }
+        Self {
+            value,
+            stats: GaugeStats::of(value),
+        }
+    }
+
+    /// A gauge whose last value is `value` and whose window held the
+    /// observations `stats`.
+    pub fn observed(value: f64, stats: GaugeStats) -> Self {
+        Self { value, stats }
     }
 }
 
@@ -1054,8 +1117,9 @@ pub enum CombineMode {
 ///   `mode` (latest on `Coalesce`, sum on `Aggregate`); `created` keeps
 ///   the earliest; exemplar most-recent-wins by `MetricPoint.timestamp`.
 /// - Gauge values are last-write-wins (newer timestamp wins) — the
-///   OpenMetrics/Prometheus gauge contract; summarization belongs at
-///   the query point (`*_over_time`).
+///   OpenMetrics/Prometheus gauge contract; summarization of the value
+///   belongs at the query point (`*_over_time`). The statistics of the
+///   windows' observations merge beside it, in both modes.
 /// - Histogram reservoirs add via `HdrHistogram::add`; sum/count
 ///   re-derive; bucket exemplars most-recent-wins per index.
 pub fn combine_into(
@@ -1103,6 +1167,7 @@ pub fn combine_into(
             {
                 a.value = b.value;
             }
+            a.stats = a.stats.merged(b.stats);
         }
         (MetricValue::Histogram(a), MetricValue::Histogram(b)) => {
             let merged = combine_hdr(&a.reservoir, &b.reservoir)?;
@@ -1986,6 +2051,38 @@ mod tests {
     fn gauge_combine_keeps_most_recent_value() {
         let t1 = Instant::now();
         let t2 = t1 + Duration::from_secs(1);
+        // The window statistics merge whichever value wins.
+        let mut older = MetricPoint::new(MetricValue::Gauge(GaugeValue::new(9.0)), t2);
+        let newer_first = MetricPoint::new(
+            MetricValue::Gauge(GaugeValue::observed(
+                2.0,
+                GaugeStats {
+                    min: 1.0,
+                    max: 4.0,
+                    sum: 7.0,
+                    count: 3,
+                },
+            )),
+            t1,
+        );
+        combine_into(&mut older, &newer_first, CombineMode::Coalesce).unwrap();
+        match &older.value {
+            MetricValue::Gauge(g) => {
+                assert_eq!(g.value, 9.0, "the later value is kept");
+                assert_eq!(
+                    g.stats,
+                    GaugeStats {
+                        min: 1.0,
+                        max: 9.0,
+                        sum: 16.0,
+                        count: 4,
+                    }
+                );
+                assert_eq!(g.stats.mean(), 4.0);
+            }
+            _ => panic!("wrong type"),
+        }
+
         let mut a = MetricPoint::new(MetricValue::Gauge(GaugeValue::new(5.0)), t1);
         let b = MetricPoint::new(MetricValue::Gauge(GaugeValue::new(9.0)), t2);
         combine_into(&mut a, &b, CombineMode::Coalesce).unwrap();

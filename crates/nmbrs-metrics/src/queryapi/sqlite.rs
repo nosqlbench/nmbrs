@@ -1086,10 +1086,16 @@ fn applies_summary(t: &str) -> bool {
     matches!(t, "summary" | "histogram" | "gaugehistogram")
 }
 
+fn applies_gauge(t: &str) -> bool {
+    t == "gauge"
+}
+
 fn applies_counted(t: &str) -> bool {
     // Anything with a `count` column on `sample_value`. The
     // openmetrics types that fall in here: counter, summary,
-    // histogram (bucketed), info. Gauges don't have count.
+    // histogram (bucketed), info. A gauge's `count` is how many
+    // observations its window held, not a running total, so a rate
+    // of it means nothing.
     matches!(
         t,
         "counter" | "summary" | "histogram" | "gaugehistogram" | "info"
@@ -1103,6 +1109,30 @@ fn applies_any(_t: &str) -> bool {
 }
 
 const STAT_SUFFIXES: &[StatSuffix] = &[
+    // A gauge's window statistics (SRD-42): the least, the greatest
+    // and the mean of the observations in the sample's window, and
+    // how many there were. A store written before gauges kept them
+    // has NULL there, and the three read as the gauge's value.
+    StatSuffix {
+        text: "_min",
+        expr: "COALESCE(sv.min, sv.mean)",
+        applies_to_fn: applies_gauge,
+    },
+    StatSuffix {
+        text: "_max",
+        expr: "COALESCE(sv.max, sv.mean)",
+        applies_to_fn: applies_gauge,
+    },
+    StatSuffix {
+        text: "_mean",
+        expr: "COALESCE(sv.sum / NULLIF(sv.count, 0), sv.mean)",
+        applies_to_fn: applies_gauge,
+    },
+    StatSuffix {
+        text: "_count",
+        expr: "sv.count",
+        applies_to_fn: applies_gauge,
+    },
     StatSuffix {
         text: "_p999",
         expr: "sv.p999",

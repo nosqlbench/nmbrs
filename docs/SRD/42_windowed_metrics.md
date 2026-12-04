@@ -524,6 +524,32 @@ just at different points in time. Combining them is well-defined:
   a set-once count read 0.9994 — and silently redefined what every
   metricsql rollup meant against this store relative to every other
   PromQL-speaking system.)
+- **A gauge's window statistics** ride beside its value and never
+  replace it (amended 2026-12-04). A stored window is long (30 seconds
+  in the session's store), and the last value written in it says
+  nothing of a peak before it. So a gauge point also carries the
+  least, the greatest, the sum and the count of the *observations* in
+  its window, and they combine as such: least of the least, greatest
+  of the greatest, sums and counts added. An observation is each value
+  set on the instrument; a capture in which nothing was set observes
+  the standing value once, so a gauge set every few seconds and
+  captured every second is weighted by time. A gauge that is produced
+  as a point (an adapter's, a function's) is one observation per
+  capture.
+
+  The bare name is still the last-written value, on every surface, and
+  a rollup over it means what it means in any PromQL-speaking system.
+  The statistics are read only by name, with the store's stat
+  suffixes: `F_min`, `F_max`, `F_mean` (sum over count) and
+  `F_count`. They are stored in the sample
+  row's `min`, `max`, `sum` and `count` columns; a store written
+  before this amendment has none, and the three read as the value.
+  The exposition formats publish the value alone: an OpenMetrics
+  gauge has no such samples.
+
+  A set that races a capture is counted once, in that window or the
+  next; its count and its sum may fall on different sides, which moves
+  each window's mean by at most that one observation.
 
 Same rules wherever combining happens (cadence coalescing,
 `recent_window` splicing, cross-component roll-up). A consumer
@@ -731,7 +757,8 @@ The reporter responds:
    when one closes. Aggregation per instrument kind:
    - **Counter** — sum of partials in the window.
    - **Gauge** — last `set()` value across partials in time
-     order.
+     order; the window statistics merge (§"Streaming coalesce
+     semantics").
    - **Histogram** — HDR-style merge.
 
 This is the same aggregation the streaming-coalesce semantics
@@ -784,7 +811,9 @@ We mirror the spec's value variants verbatim:
 - **`CounterValue`** (§5.1.1) — `total`, optional `created`,
   optional `exemplar`. Sample name carries the spec-required
   `_total` suffix on exposition.
-- **`GaugeValue`** (§5.2.1) — `value`.
+- **`GaugeValue`** (§5.2.1) — `value`, and the window statistics
+  (`min`, `max`, `sum`, `count` of observations), which are not part
+  of the OpenMetrics point and are not exposed.
 - **`HistogramValue`** (§5.3.1) — `count` (required), `sum`
   (required when no negative observations), optional `created`,
   cumulative `Bucket` list with final `upper_bound = +Inf`,
