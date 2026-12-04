@@ -2965,6 +2965,7 @@ dependencies = [
  "libc",
  "libtest-mimic",
  "nmbrs-adapter-cql",
+ "nmbrs-adapter-host",
  "nmbrs-adapter-http",
  "nmbrs-adapter-logfile",
  "nmbrs-adapter-openapi",
@@ -3017,6 +3018,19 @@ dependencies = [
  "tokio",
  "uuid",
  "xxhash-rust",
+]
+
+[[package]]
+name = "nmbrs-adapter-host"
+version = "0.7.1"
+dependencies = [
+ "inventory",
+ "libc",
+ "nmbrs-metrics",
+ "nmbrs-runtime",
+ "nmbrs-workload",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

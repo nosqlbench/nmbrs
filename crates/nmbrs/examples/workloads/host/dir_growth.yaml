@@ -1,0 +1,76 @@
+# The host adapter: the disk space a directory takes, measured before
+# and after a load (SRD-118 §6).
+#
+# A `dir:` op walks its directory when it runs and returns what the
+# directory holds, counted as `du` counts: `bytes` is the space
+# allocated on disk, `apparent_bytes` the sum of the files' lengths,
+# `files` and `dirs` the entries. It is a measurement for a chosen
+# point in a scenario. A directory is too costly to walk every few
+# seconds, so the session sampler (`sysmon=`) does not do it.
+#
+# Here a one-cycle phase measures the directory, a load writes into it,
+# and a one-cycle phase measures it again:
+#
+#   before   The directory may not exist yet: `missing: zero` reports
+#            an empty one instead of failing.
+#   fill     Writes 2000 lines to a file in the directory.
+#   after    Measures again. `poll: until:` holds the phase until the
+#            captured size shows what the load wrote, which is this
+#            example's proof that the second measurement is larger.
+#
+# Each measurement is also published as gauges, labelled with `label:`
+# and with the phase it was taken in, so the two are two series:
+#
+#   nmbrs metrics query host_dir_bytes
+#     host_dir_bytes{dir="data",phase="before",…} = 4096
+#     host_dir_bytes{dir="data",phase="after",…}  = 212992
+#
+# A report or a `metric(…)` expression reads them like any other
+# series.
+#
+#@ case the_load_grows_the_directory
+#@   session cwd
+#@   run
+#@   expect 3 completed, 0 failed
+
+params:
+  data_dir: "host_demo"
+  # Where the stdout adapter writes: a file in the measured directory.
+  filename: "host_demo/rows.txt"
+
+scenarios:
+  default:
+    - before
+    - fill
+    - after
+
+phases:
+  before:
+    cycles: 1
+    ops:
+      size:
+        adapter: host
+        dir: "{data_dir}"
+        label: data
+        missing: zero
+
+  fill:
+    adapter: stdout
+    cycles: 2000
+    ops:
+      row:
+        stmt: "row {cycle} of a load that takes some room on disk, padded out to a hundred bytes or so"
+
+  after:
+    cycles: 1
+    poll:
+      until: "apparent > 100000"
+      interval_ms: 50
+      timeout_ms: 10000
+    ops:
+      size:
+        adapter: host
+        dir: "{data_dir}"
+        label: data
+        capture:
+          apparent: "/apparent_bytes"

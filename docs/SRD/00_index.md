@@ -141,6 +141,7 @@ documents below (30+) are the mechanism tier beneath it.
 | 53 | [Vector Data Integration](53_vectordata.md) | Dataset nodes, catalog resolution, caching, metadata/predicates |
 | 115 | [Predicated Vector Search over Record Metadata](115_predicated_vector_search.md) | Record metadata and predicates bound as prepared fragments (one statement per form, prepared at construction, both CQL engines), recall read against what a predicate admits, the admission check, and the bundled `vector_predicated_blueprint` with `cql/vector_predicated/vector_predicated_cql_impl`. Open: per-form metric labels |
 | 117 | [Logfile Adapter](117_logfile_adapter.md) *(IMPLEMENTED 2026-12-03; multi-line records reserved)* | Follow a growing text file and deliver what named rules find as captures, instruments and op completion: one shared reader per file on its own thread, a single vectorised literal pass per chunk with lines split only around hits, `observe:` / `await:` ops, per-match `record:` instruments |
+| 118 | [Host Measurement](118_host_measurement.md) *(IMPLEMENTED 2026-12-04; Linux only; §9 designed, not built)* | The session sampler (`sysmon=`: cpu, io, ram, rambw, storage, net, pressure, proc as session-scoped gauges, a named category required and `any` best-effort) and the `host` adapter (an op that measures the disk space a directory takes at a chosen point in a scenario) |
 
 ### 7. CLI and Build
 

@@ -205,3 +205,20 @@ fields directly today. Until then a value that needs a brace group is
 written in the field itself, escaped, and not passed through a param.
 The CQL map case (`{'class': …}` in a param) is unaffected: a brace
 before a quote is literal to every reader.
+
+## Host adapter: the sampler's subsystems read on demand
+
+Slots into [SRD-118](118_host_measurement.md) §9, which holds the
+whole design.
+
+- **Shape:** a `read:` field on the `host` adapter's op that publishes
+  the sampler's categories as cumulative counters and states, labelled
+  by phase, so a phase's exact totals are the difference of two
+  readings; and a new bottom-layer crate, `nmbrs-host`, that both the
+  sampler and the adapter read the host through.
+- **Why it can wait:** nothing shipped depends on it. The sampler and
+  the directory measurement are complete without it, and it adds a
+  field and a crate without changing either.
+- **Trigger:** the release that carries SRD-118 §1–§8 has been cut
+  (decided 2026-12-04). Two questions in §9.5 are to be answered
+  before the code.

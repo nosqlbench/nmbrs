@@ -82,6 +82,10 @@ runnable, but the per-theme demos above them are the better starting point.
 The first three write their own log with the stdout adapter. The other four
 read the fixed logs in `logfile/fixtures/`.
 
+### host/ — measuring the host (SRD-118)
+- `dir_growth` — the disk space a directory takes, measured before and after a load
+- `sysmon_guard` — the session sampler turned on by the workload, and a phase guarded by a host measure
+
 ### modeling/ — realistic workload shapes
 - `service_model` — multi-table service sim with ratios + `delay:` latency injection
 - `capture_flow` — capture flow between ops

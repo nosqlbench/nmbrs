@@ -1,0 +1,24 @@
+[package]
+name = "nmbrs-adapter-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host adapter for nmbrs: measures the host on demand from an op, starting with the disk space a directory takes"
+keywords = ["nosqlbench", "workload", "benchmark", "disk"]
+categories = ["command-line-utilities", "simulation"]
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+nmbrs-runtime = { workspace = true }
+nmbrs-workload = { workspace = true }
+nmbrs-metrics = { workspace = true }
+inventory = "0.3.24"
+serde_json = "1"
+# The walk runs on a blocking thread, never on a worker.
+tokio = { version = "1", features = ["rt"] }
+# statvfs, for the filesystem the directory is on.
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

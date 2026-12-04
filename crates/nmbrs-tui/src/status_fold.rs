@@ -725,6 +725,7 @@ mod tests {
             ram: Some((0.41, 0.93)),
             rambw: None,
             storage: Some(("/mnt/nvme".into(), 0.71)),
+            ..Default::default()
         });
         let (lines, gutters) = render_active_status_with_gutters(&with).expect("renders");
         let lines: Vec<&str> = lines.split('\n').collect();
@@ -774,6 +775,7 @@ mod tests {
             ram: Some((0.22, 0.61)),
             rambw: Some(0.33),
             storage: Some(("/".into(), 0.40)),
+            ..Default::default()
         };
         let body = sysmon_detail_line(&sample);
         let strip: Vec<char> = sysmon_items(&sample).iter().map(|(g, _)| *g).collect();
@@ -815,6 +817,7 @@ mod tests {
             ram: None,
             rambw: None,
             storage: None,
+            ..Default::default()
         };
         let body = sysmon_detail_line(&sample);
         assert!(body.contains(&format!("{GLYPH_CPU} cpu")));
@@ -839,6 +842,7 @@ mod tests {
             ram: Some((0.4, 0.8)),
             rambw: None,
             storage: None,
+            ..Default::default()
         };
         assert_eq!(
             sysmon_items(&sample).len(),

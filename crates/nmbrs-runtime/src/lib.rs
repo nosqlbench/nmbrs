@@ -146,6 +146,7 @@ pub(crate) mod stop_conditions;
 pub mod suggest;
 pub mod synthesis;
 pub mod sysmon;
+pub mod sysmon_params;
 pub mod throttle;
 pub mod timeval;
 pub(crate) mod trace_router;

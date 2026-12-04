@@ -203,6 +203,7 @@ fn dispatch(line: &str, handle: &RunStateHandle) -> bool {
                 ram: Some((mem, cache)),
                 rambw: None,
                 storage: None,
+                ..Default::default()
             }));
         }
         Some("done") => {

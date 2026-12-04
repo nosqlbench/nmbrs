@@ -1,0 +1,54 @@
+# The session sampler: host measures a phase can read (SRD-118 §2–§5).
+#
+# `sysmon` is a session param, so a workload can turn the sampler on
+# for itself, as here, or a run can with `sysmon=any` on the command
+# line. `any` takes every category this host supports and says which
+# it left out. Named categories (`sysmon: cpu,io,proc`) are required:
+# a host that cannot supply one stops the session with the reason.
+#
+# The sampler publishes gauges under the session, not under a phase,
+# so any phase can read one. The `load` phase below carries a guard: a
+# `stop_when:` that stops it if the host runs out of memory. It reads
+# `sysmon_ram_util`, the committed share of RAM, which the `ram`
+# category reports. Other guards read the same way:
+#
+#   - when: "metric('sysmon_pressure_io', 'value') > 0.25"
+#   - when: "metric('sysmon_cpu_core_p50', 'value') > 0.90"
+#   - when: "metric('sysmon_proc_rss_bytes, proc=nmbrs', 'value') > 8e9"
+#
+# The metric nodes read the reporting pipeline's frames, so a guard
+# reacts within one reporting interval of the sample.
+#
+# After a run, every series is in the session's metrics:
+#
+#   nmbrs metrics query sysmon_cpu_util
+#   nmbrs metrics query sysmon_proc_cpu_cores
+#   nmbrs metrics query sysmon_io_write_bytes_per_s
+#
+# The sampler reads /proc, so it measures on Linux only. On another
+# host `sysmon: any` says so and the run goes on without it.
+#
+#@ case a_guarded_load_runs_to_its_end
+#@   session cwd
+#@   run
+#@   expect 1 completed, 0 failed
+
+params:
+  sysmon: any
+  # Seconds between samples. The default is 5.
+  sysmon_interval: 0.5
+
+scenarios:
+  default:
+    - load
+
+phases:
+  load:
+    adapter: stdout
+    cycles: 100
+    rate: 50
+    stop_when:
+      - when: "metric('sysmon_ram_util', 'value') > 0.995"
+    ops:
+      step:
+        stmt: "cycle {cycle}"

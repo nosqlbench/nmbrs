@@ -168,6 +168,8 @@ pub static RUN_KV_PARAMS: &[crate::cli_spec::KvParam] = &[
         provider: static_sysmon,
     },
     SYSMON_INTERVAL_KV_PARAM,
+    SYSMON_MEMBW_GBPS_KV_PARAM,
+    SYSMON_PROCS_KV_PARAM,
     crate::cli_spec::KvParam {
         key: "watch=",
         provider: static_watch,
@@ -986,13 +988,12 @@ ff_kv!(ERRORS_KV_PARAM, "errors=");
 ff_kv!(FILENAME_KV_PARAM, "filename=");
 ff_kv!(OUTPUT_KV_PARAM, "output=");
 ff_kv!(STANZA_CONCURRENCY_KV_PARAM, "stanza_concurrency=");
-// Seconds. `sysmon=` names the categories; this sets the sample
-// window. The runtime has always read it (`runner.rs`, and it is
-// documented on the sysmon module and in its error text), but it
-// was never declared here — so the spec-derived argv validation
-// hard-rejected a parameter the tool advertises. Free-form: a
-// duration in seconds has no closed set to offer.
-ff_kv!(SYSMON_INTERVAL_KV_PARAM, "sysmon-interval=");
+// The sampler's other params (SRD-118 §2), free-form: seconds, GB/s,
+// and `name:pid` pairs have no closed set to offer. Each is declared
+// here because argv validation refuses a param that is not.
+ff_kv!(SYSMON_INTERVAL_KV_PARAM, "sysmon_interval=");
+ff_kv!(SYSMON_MEMBW_GBPS_KV_PARAM, "sysmon_membw_gbps=");
+ff_kv!(SYSMON_PROCS_KV_PARAM, "sysmon_procs=");
 
 /// `adapter=` — adapter inventory lookup.
 pub(crate) const ADAPTER_KV_PARAM: crate::cli_spec::KvParam = crate::cli_spec::KvParam {
@@ -1763,13 +1764,12 @@ fn static_sysmon(partial: &str, _ctx: &[&str]) -> Vec<String> {
         Some(i) => (&partial[..=i], &partial[i + 1..]),
         None => ("", partial),
     };
-    filter_prefix(
-        &["all", "any", "cpu", "io", "ram", "rambw", "storage"],
-        part,
-    )
-    .into_iter()
-    .map(|c| format!("{done}{c}"))
-    .collect()
+    let mut names = vec!["all", "any"];
+    names.extend_from_slice(nmbrs_runtime::sysmon::CATEGORY_NAMES);
+    filter_prefix(&names, part)
+        .into_iter()
+        .map(|c| format!("{done}{c}"))
+        .collect()
 }
 
 fn static_dryrun(partial: &str, _ctx: &[&str]) -> Vec<String> {

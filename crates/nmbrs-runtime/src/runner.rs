@@ -730,74 +730,13 @@ fn build_session_metrics(
     // handle and answers "what did the run actually show me" after the fact.
     observer.session_dir_ready(&session.output_dir);
 
-    // Session-level system-performance sampler (host utilization from
-    // /proc). Enabled per session with `sysmon=all` or a comma list of
-    // categories (`sysmon=cpu,io,ram,rambw,storage`); off when absent.
-    // Interval via `sysmon-interval=<seconds>` (default 5).
-    //
-    // rambw is REQUIRED-EXPLICIT once enabled: an unsupported host aborts
-    // the session with enable instructions rather than silently monitoring
-    // less than was asked for — `check_rambw_requirements` is the gate.
-    if let Some(setting) = params.get("sysmon") {
-        let selection = crate::sysmon::parse_selection(setting)?;
-        let interval = match params.get("sysmon-interval") {
-            None => std::time::Duration::from_secs(5),
-            Some(v) => match v.trim_end_matches('s').parse::<f64>() {
-                Ok(secs) if secs > 0.0 => std::time::Duration::from_secs_f64(secs),
-                _ => {
-                    return Err(format!(
-                        "sysmon-interval: expected seconds (e.g. `sysmon-interval=5`), got '{v}'"
-                    ));
-                }
-            },
-        };
-        let membw_peak_bytes_per_s = match params.get("sysmon-membw-gbps") {
-            None => None,
-            Some(v) => match v.parse::<f64>() {
-                Ok(gbps) if gbps > 0.0 => Some(gbps * 1e9),
-                _ => {
-                    return Err(format!(
-                        "sysmon-membw-gbps: expected the host's peak memory bandwidth \
-                     in GB/s, got '{v}'"
-                    ));
-                }
-            },
-        };
-        let mut config = crate::sysmon::SysmonConfig {
-            cats: crate::sysmon::Categories::ALL,
-            interval,
-            membw_peak_bytes_per_s,
-        };
-        match selection {
-            // `any` — best-effort by stated request: enable what the host
-            // supports and ANNOUNCE each skip, one line per subsystem.
-            crate::sysmon::Selection::Any => {
-                let (cats, skipped) = crate::sysmon::resolve_any(&config);
-                config.cats = cats;
-                for reason in skipped {
-                    crate::diag!(
-                        crate::observer::LogLevel::Warn,
-                        "sysmon: skipping a subsystem: {reason}"
-                    );
-                }
-            }
-            // Named categories are REQUIRED: the rambw gate runs before
-            // spawn so an unsupported host is a clean session abort with
-            // instructions. The session directory already exists at this
-            // point (Session::start ran) — the same is true of every config
-            // error raised from here, and the next run gets its own
-            // directory.
-            crate::sysmon::Selection::Cats(cats) => {
-                config.cats = cats;
-                crate::sysmon::check_rambw_requirements(&config)?;
-            }
-        }
-        crate::sysmon::spawn(config, session.component.clone(), observer.clone())?;
-        crate::diag!(
-            crate::observer::LogLevel::Info,
-            "sysmon: sampling {setting} every {interval:?}"
-        );
-    }
+    // Session-level system-performance sampler (SRD-118). Enabled per
+    // session with `sysmon=`; off when absent. A named category is
+    // REQUIRED: a host that cannot supply it aborts the session with
+    // instructions rather than silently monitoring less than was asked
+    // for. `sysmon=any` takes what the host has and says what it left
+    // out.
+    crate::sysmon_params::start(params, &session.component, observer)?;
 
     let metrics_log_setting: Option<String> = args
         .iter()

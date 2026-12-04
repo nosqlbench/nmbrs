@@ -96,6 +96,7 @@ depend on).
 | `nmbrs-tui` ([SRD 59](59_tui_contract.md)) | `observer`(`TuiObserver`),`state`,`run_state_actor`, sink seam (`display_sink`/`log_only_sink`/…), inspector (`inspector_server`/`repl_state`/`key_watcher`) — *internal: `app`/`widgets`/`reporter`/`frame_broker`/`prompt_state`/`readout_panel`/`readout_sink`/`tui_sink`* | `nmbrs_runtime::observer`, `nmbrs_metrics` | `nmbrs-runtime`,`nmbrs-metrics`,`polydat` |
 | `nmbrs-web` ([SRD 54](54_web_ui.md)) | `server`,`ws` — *internal: `routes`,`models`,`graph`* | `nmbrs_runtime`, `nmbrs_metrics` | `nmbrs-runtime`,`nmbrs-metrics`,`polydat` |
 | `nmbrs-adapter-logfile` ([SRD 117](117_logfile_adapter.md)) | `DriverAdapter`/`OpDispenser` impls and a `PreMapHook` (inventory) | `nmbrs_runtime::adapter`, `nmbrs_runtime::resource_pool` | `nmbrs-runtime`,`nmbrs-workload`,`nmbrs-metrics` |
+| `nmbrs-adapter-host` ([SRD 118](118_host_measurement.md)) | `DriverAdapter`/`OpDispenser` impls (inventory) | `nmbrs_runtime::adapter` | `nmbrs-runtime`,`nmbrs-workload`,`nmbrs-metrics` |
 | `nmbrs-adapter-testkit` | `DriverAdapter` impl (inventory) | `nmbrs_runtime::adapter` | `nmbrs-runtime`,`nmbrs-adapter-stdout`,`nmbrs-workload`,`polydat` |
 | `nmbrs` | — (binary) | all of the above | all (L0–L5) plus external dependencies |
 

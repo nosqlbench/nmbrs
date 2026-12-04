@@ -50,6 +50,7 @@ fn layer(crate_name: &str) -> Option<u32> {
         "nmbrs-adapter-stdout"
         | "nmbrs-adapter-http"
         | "nmbrs-adapter-logfile"
+        | "nmbrs-adapter-host"
         | "nmbrs-adapter-plotter"
         | "nmbrs-adapter-cql"
         | "nmbrs-tui"
@@ -64,6 +65,7 @@ const ADAPTERS: &[&str] = &[
     "nmbrs-adapter-stdout",
     "nmbrs-adapter-http",
     "nmbrs-adapter-logfile",
+    "nmbrs-adapter-host",
     "nmbrs-adapter-plotter",
     "nmbrs-adapter-cql",
     "nmbrs-adapter-openapi",
