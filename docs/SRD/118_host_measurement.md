@@ -1,12 +1,15 @@
 # 118: Host Measurement — the Session Sampler and the Host Adapter
 
-**Status:** §1–§8 IMPLEMENTED 2026-12-04. §9 is DESIGNED and NOT
-BUILT: by decision of 2026-12-04 it waits until the release that
-carries §1–§8 has been cut.
+**Status:** IMPLEMENTED 2026-12-04. §1–§8 were released in 0.7.2; the
+`cgroup` category (§3.9), reading a host measure over a phase (§5.1),
+the adapter's `read:` (§6.6), the `nmbrs-host` crate (§9) and host
+measures in a report (§10) came after that release.
 
-**Owner:** `nmbrs-runtime` (`sysmon`, `sysmon_params`) for the
-sampler; `nmbrs-adapter-host` (layer L5, always linked) for the
-adapter.
+**Owner:** `nmbrs-host` (layer L0) for every reading of the host;
+`nmbrs-runtime` (`sysmon`, `sysmon_params`) for the sampler;
+`nmbrs-adapter-host` (layer L4, always linked) for the adapter;
+`nmbrs-metrics` (`queryapi::phase_samples`) for reading a session's
+series over a phase.
 
 A result is read against the machine it was measured on. This SRD
 covers the two ways nmbrs measures that machine:
@@ -52,6 +55,7 @@ name is one a param can have ([SRD-21](21_parameters.md)).
 | `sysmon_interval` | `5` | seconds between samples; a fraction is accepted |
 | `sysmon_membw_gbps` | none | the host's peak memory bandwidth in GB/s; required by `rambw` |
 | `sysmon_procs` | none | processes to watch besides nmbrs: `name:pid` or `name:/path/to/pidfile`, comma separated |
+| `sysmon_cgroups` | none | control groups to watch: `name:path`, comma separated (§3.9) |
 
 - `sysmon=all` enables every category and requires every one.
 - `sysmon=any` enables every category this host supports and logs one
@@ -60,7 +64,10 @@ name is one a param can have ([SRD-21](21_parameters.md)).
 - A sampler param given without `sysmon` is refused: it would set a
   sampler that does not run.
 - `sysmon_procs` without the `proc` category is refused, for the same
-  reason.
+  reason, and so is `sysmon_cgroups` without `cgroup`.
+- `cgroup` named in `sysmon=` with no `sysmon_cgroups` is refused: it
+  asks for a category with nothing to watch. Under `all` or `any` the
+  category is on with nothing to watch, and one line says so.
 - The params were `sysmon-interval` and `sysmon-membw-gbps` before
   2026-12-04. A hyphenated name cannot be a workload param, so they
   were renamed, and the old spelling is refused with the new name.
@@ -155,6 +162,33 @@ time it goes missing.
 How much of the host the load generator itself takes is part of
 reading any result, which is why nmbrs is always watched.
 
+### 3.9 `cgroup`
+
+A control group is the kernel's own account of a service: every
+process in it, across restarts, with its storage I/O divided by
+device. It answers what `proc` cannot: which share of a device's I/O
+was the server's, when the load generator reads from the same host.
+The files are readable without privilege, where `/proc/<pid>/io` of
+another user's process is not.
+
+`sysmon_cgroups=node:system.slice/db.service` names each group to
+watch. The path is the group's directory, given under
+`/sys/fs/cgroup` or in full. Nothing is watched by default: nmbrs's
+own group is whatever started it, often a login session it shares
+with other programs, and a series named for nmbrs that counted them
+would be wrong.
+
+- CPU in cores, from `usage_usec` of `cpu.stat`.
+- Memory in bytes, from `memory.current`.
+- Bytes and operations read and written per second for each device,
+  from `io.stat`. A device is named as `/proc/diskstats` names it.
+
+Requires the unified (version 2) hierarchy at `/sys/fs/cgroup`. A
+group whose directory is not there has no series, and its absence is
+logged once each time it goes missing. A measure whose controller is
+not enabled for the group (no `io.stat`, say) has no series; the
+group's other series are unaffected.
+
 ## 4. The sampler's series
 
 Host-wide gauges are registered on the session component and carry
@@ -180,6 +214,10 @@ component, with the subject as a label.
 | `sysmon_proc_rss_bytes` | `proc` | proc | bytes |
 | `sysmon_proc_threads` | `proc` | proc | count |
 | `sysmon_proc_read_bytes_per_s`, `sysmon_proc_write_bytes_per_s` | `proc` | proc | bytes/s |
+| `sysmon_cgroup_cpu_cores` | `cgroup` | cgroup | cores |
+| `sysmon_cgroup_mem_bytes` | `cgroup` | cgroup | bytes |
+| `sysmon_cgroup_io_read_bytes_per_s`, `sysmon_cgroup_io_write_bytes_per_s` | `cgroup`, `device` | cgroup | bytes/s |
+| `sysmon_cgroup_io_read_ops_per_s`, `sysmon_cgroup_io_write_ops_per_s` | `cgroup`, `device` | cgroup | ops/s |
 
 The table in `sysmon::gauges::FAMILIES` is what is registered, and is
 this list.
@@ -203,6 +241,90 @@ the phase's end time ([SRD-92](92_readout_layout_contract.md)).
 Each window is also handed to the display observer, which shows the
 five original categories in its status strip. The categories added
 here are recorded and not yet displayed.
+
+### 5.1 Over a phase: `phase_samples`
+
+A host series belongs to the session and has no `phase` label, so
+`sysmon_cpu_util{phase="load"}` selects nothing. A sample is not
+tagged with the phase that was running when it was taken: phases run
+concurrently, and one sample would belong to several. Which samples
+count toward a phase is decided when the series is read, by the
+reserved matcher `phase_samples`:
+
+```
+sysmon_cpu_util{phase="load", phase_samples="overlapping"}
+```
+
+With `phase_samples` in a selector, each matching series is read once
+for each activation of each phase, and comes back as one series per
+activation that carries the activation's labels (`phase`, and the
+labels of any sweep it ran under) beside its own. Every other matcher
+in the selector is applied to that combined label set, so
+`phase="load"` picks the phase and `proc="node"` the process. The
+result groups and joins with the phase's own series: `by (phase)`,
+`by (shard)`.
+
+**When a phase ran.** An activation's time is taken from its own
+`result_success` series ([SRD-91](91_op_outcome_metrics.md)), which
+every phase records and whose samples each cover an exact stretch of
+the activation: the time from `timestamp − interval` to `timestamp`.
+An activation is one such series, and its *frame* is each of that
+series' sample windows. This is the store's one account of when a
+phase ran; the reports' `span()` reads the same samples. A series and
+an activation are matched by time alone: a frame is a stretch of the
+clock, and the session's series belong to no one execution of it.
+
+**Which samples.** A stored sample of the host series also covers a
+window, from `timestamp − interval` to `timestamp`, and its value is
+the last one written in it. The matcher's value says how a sample
+window must stand to a frame to count:
+
+| `phase_samples=` | Samples that count | Use |
+|------------------|--------------------|-----|
+| `within` | those whose window lies wholly inside the frame | a measure of the phase alone, with nothing from before or after it; empty for a phase shorter than a sample |
+| `overlapping` | those whose window shares any time with the frame | every sample that saw any of the phase; never empty for a phase the sampler was running in |
+| `nearest` | one: the last sample taken inside the frame, or failing that the one taken closest to it, before or after | one value for the phase, whatever its length |
+| `closing` | one: the first sample taken at or after the frame's end | the state the phase left, as first seen once it was over |
+
+A sample is *taken* at its timestamp. `nearest` and `closing` yield
+one sample for each frame. A phase that never ran, or whose frame has
+no sample that counts, has no series (HM3).
+
+The rules:
+
+- Only a series with no `phase` label is read this way. A selector
+  with `phase_samples` that matches a series recorded by a phase is
+  refused: that series is already the phase's.
+- The value must be one of the four; another is refused with the
+  list.
+- The matcher is answered from a session's store. A read of the live
+  run (`metric(…)` in a `stop_when:`) refuses it: the frames of a
+  phase still running are not yet written.
+- The resolution is the store's, not the sampler's. The store writes
+  a session's series every 30 seconds and once more when the session
+  ends, and each stored sample holds the last reading taken in its
+  window. A phase of minutes is read from several samples; a phase
+  shorter than 30 seconds from the one that covers it, which
+  `overlapping`, `nearest` and `closing` find and `within` does not.
+  With `sysmon_interval=30` each stored reading is the measure over
+  the whole of its window, and not over the last few seconds of it.
+
+On the command line the matcher is written out, or added to every
+selector of a query by two flags:
+
+```
+nmbrs metrics query sysmon_cpu_util --phase load --phase-samples overlapping
+nmbrs metrics query sysmon_pressure_io --phase-samples nearest
+nmbrs metrics query sysmon_cpu_util --phase load --phase-samples within --range all --all-samples
+```
+
+`--phase <name>` adds `phase="<name>"` and `--phase-samples <mode>`
+adds the matcher, each to a selector that does not already carry that
+label. `--phase-samples` alone reads every phase, one series each.
+An instant query of a series read this way gives the last sample that
+counts, looked for over the whole run and not only in the staleness
+window before the store's last sample; `--range all --all-samples`
+lists every sample that counts.
 
 ## 6. The host adapter
 
@@ -228,7 +350,8 @@ ops:
 
 Every field is fixed when the op is built; none varies by cycle. The
 field is `dir:` and not `measure: dir` with a `path:` because
-`measure` is a core op key. A later measurement is another field.
+`measure` is a core op key. The other measurement is another field,
+`read:` (§6.6), and an op has exactly one of the two.
 
 ### 6.2 What is counted
 
@@ -301,6 +424,89 @@ per stanza, which is neither the beginning nor the end.
 
 Neither is retryable.
 
+### 6.6 `read:` — the sampler's subsystems, read once
+
+```yaml
+phases:
+  host_before:
+    cycles: 1
+    ops:
+      counters:
+        adapter: host
+        read: [io, net, proc, cgroup]
+        procs: "node:/var/run/node.pid"
+        cgroups: "node:system.slice/db.service"
+```
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `read` | | the sampler's categories (§3) to read, by the same names: a list, or one comma-separated text |
+| `procs` | none | processes to read besides nmbrs, written as `sysmon_procs` is; requires `proc` in `read:` |
+| `cgroups` | none | control groups to read, written as `sysmon_cgroups` is; required by, and requires, `cgroup` in `read:` |
+
+The sampler records a rate for each window; a phase's total can only
+be estimated from those. This op reads the counters the rates are
+taken from, at a moment the scenario chooses. Read before a phase and
+again after it, the difference is that phase's exact total: bytes
+written to a device, CPU time a server took, time stalled.
+
+- An op has exactly one of `dir:` and `read:`. An op with both or
+  neither is refused when it is built. `label`, `missing` and
+  `unreadable` belong to `dir:`, and `procs` and `cgroups` to `read:`;
+  each is refused beside the other.
+- Every category named is required (HM2): one the host cannot supply
+  fails the op's construction with the reason the sampler gives.
+  There is no `all` and no `any`; an op states what it reads.
+- `rambw` needs no peak here: the op publishes bytes, not a share.
+- Linux only, as the sampler is.
+- The reading runs on a blocking thread (HM5): `storage` asks every
+  mounted filesystem.
+
+Each reading is published as gauges with the labels of the phase the
+op ran in (§7), so two phases' readings are two series. A family
+whose name ends in `_total` holds a kernel counter as read, counted
+from boot (for a process or a control group, from its start), and
+means something only as a difference between two readings.
+
+| Family | Subject labels | Category | Unit |
+|--------|----------------|----------|------|
+| `host_cpu_busy_seconds_total`, `host_cpu_seconds_total` | | cpu | seconds, summed over cores |
+| `host_io_read_bytes_total`, `host_io_write_bytes_total` | `device` | io | bytes |
+| `host_io_read_ops_total`, `host_io_write_ops_total` | `device` | io | ops |
+| `host_io_busy_seconds_total` | `device` | io | seconds |
+| `host_ram_total_bytes`, `host_ram_available_bytes`, `host_ram_free_bytes` | | ram | bytes |
+| `host_rambw_bytes_total` | | rambw | bytes |
+| `host_storage_total_bytes`, `host_storage_available_bytes` | `mount` | storage | bytes |
+| `host_net_rx_bytes_total`, `host_net_tx_bytes_total` | `iface` | net | bytes |
+| `host_pressure_cpu_seconds_total`, `host_pressure_mem_seconds_total`, `host_pressure_io_seconds_total` | | pressure | seconds stalled |
+| `host_pressure_mem_full_seconds_total`, `host_pressure_io_full_seconds_total` | | pressure | seconds stalled |
+| `host_proc_cpu_seconds_total` | `proc` | proc | seconds |
+| `host_proc_read_bytes_total`, `host_proc_write_bytes_total` | `proc` | proc | bytes |
+| `host_proc_rss_bytes`, `host_proc_threads` | `proc` | proc | bytes, count |
+| `host_proc_pid` | `proc` | proc | the process id read |
+| `host_cgroup_cpu_seconds_total` | `cgroup` | cgroup | seconds |
+| `host_cgroup_mem_bytes` | `cgroup` | cgroup | bytes |
+| `host_cgroup_io_read_bytes_total`, `host_cgroup_io_write_bytes_total` | `cgroup`, `device` | cgroup | bytes |
+| `host_cgroup_io_read_ops_total`, `host_cgroup_io_write_ops_total` | `cgroup`, `device` | cgroup | ops |
+
+Where the sampler records only the busiest device and the fullest
+mount, the op publishes every whole device and every writable mount:
+a reading taken once has no reason to keep one.
+
+The op's result is a mapping with one member per measure, named as
+the family is without `host_`. A measure of the host as a whole is a
+number; a measure with a subject is a mapping from subject to number
+(for a control group's I/O, from group to device to number).
+
+HM3 holds: a process or group that is not there, or a counter that
+cannot be read, has no series and no member, and the op logs which.
+
+**A process that restarted between two readings** has counters that
+began again, and the difference of the two is wrong. `host_proc_pid`
+is published so that it can be seen: the two readings of one process
+have one pid. A control group's counters outlast its processes, which
+is one more reason to read a service by its group.
+
 ## 7. What the build settled
 
 - **Adapter metrics carry their phase's labels.** A dispenser's
@@ -330,6 +536,21 @@ Neither is retryable.
   on the worker that evaluates it (HM5). An op waits on a blocking
   thread.
 
+- **A plain phase's designations are columns.** Structural reporting
+  gave a phase under an anchored sweep its designated columns and gave
+  a phase that runs once only the contract's: its `key_metrics:` were
+  checked and then left out of the report. A load, a compaction and a
+  read as three plain phases is the shape host measures are most
+  wanted for, so the table of phases now carries each phase's
+  designations (§10.1; [SRD-113](113_structural_reporting.md)).
+- **A phase is found by its own samples, not by its outcome row.**
+  `phase_outcomes` keys a row by the phase's name and an empty label
+  text, so the activations of a swept phase overwrite one another and
+  one row is left. The frames of §5.1 are read from `result_success`
+  instead, which has a series for each activation with its labels.
+  The outcome table's key is recorded as its own item in
+  [SRD-98](98_todo_deferred.md).
+
 ## 8. Open
 
 - **Other platforms.** The sampler is Linux only. macOS has the same
@@ -339,139 +560,115 @@ Neither is retryable.
 - **Finding a process by name.** `sysmon_procs` takes a pid or a
   pidfile. Matching a command line is not offered: it has to say what
   it does when two processes match.
-- **Other `host` measurements.** The sampler's subsystems read on
-  demand are designed in §9. One file's size is a likely field after
-  that.
+- **The store keeps one reading in six.** With the default
+  `sysmon_interval` of 5 seconds and the store's 30, a stored sample
+  is the last of six readings, and what the other five saw is not
+  kept: a peak between two stored samples is not in a report. A gauge
+  that kept the least, greatest and mean of what was set in its
+  window would keep it; that is a change to the gauge and the store
+  ([SRD-42](42_windowed_metrics.md)), not to the sampler.
+- **A phase's total from the sampler.** The sampler publishes rates.
+  A total over a phase is the difference of two `read:` ops (§6.6),
+  which costs two phases in the scenario. A sampler that also
+  published its counters would give `delta(F)` over a phase's samples
+  with no change to a workload, at the store's cadence.
+- **One file's size** is a likely next field of the adapter.
 
-## 9. Planned: the sampler's subsystems, read on demand
+## 9. One reader per subsystem: `nmbrs-host`
 
-Not built (see Status). This section is the design to build from.
+Every reading of the host is in one crate, `nmbrs-host`, which
+depends on no other nmbrs crate ([SRD-05](05_dependency_rules.md),
+layer L0). The sampler and the adapter call the same functions, and
+the work of §8 "Other platforms" is done once, there.
 
-### 9.1 What stays where
+| Module | Holds |
+|--------|-------|
+| `category` | the category names, a set of them, and what each needs of this host |
+| `cpu`, `mem`, `disk`, `net`, `pressure`, `process`, `cgroup` | each subsystem's counters, the parser of its files, and the arithmetic between two readings |
+| `snapshot` | one reading of chosen categories as named measures, for the adapter's `read:` |
+| `du` | the directory walk |
 
-The sampler stays a session service in `nmbrs-runtime`. It is not an
-op: it runs for the whole session, across every phase, with no cycle
-of its own; the session starts it from params, so it needs no change
-to a workload; and the runtime hands its samples to the display, which
-an adapter cannot do, because the runtime never depends on an adapter
-([SRD-05](05_dependency_rules.md) D3).
+A parser takes text and is tested on fixtures; only the functions
+named `read_*`, the watchers of a process or a group, and the walk
+touch the filesystem.
 
-The host adapter gains what the sampler cannot give: a reading at a
-chosen point in a scenario, labelled with the phase it was taken in.
+`nmbrs-runtime` keeps the sampler: its task, its params, its gauges
+and what it requires of a session. `nmbrs-adapter-host` keeps the op
+and its fields.
 
-- **A cumulative counter at a phase boundary.** Read before a phase
-  and after it, the difference is that phase's exact total: bytes
-  written to a device, bytes sent on an interface, CPU time a server
-  took, time stalled. The sampler records a rate per window, from
-  which a phase's total can only be approximated.
-- **A state at a moment.** Memory in use, space on each filesystem, a
-  process's resident size, in the op's result for `capture:`.
+## 10. Host measures in a report
 
-A rate is not an on-demand reading: it needs a window between two
-readings. Rates stay with the sampler, and the adapter publishes the
-counters a rate is taken from.
+A report ([SRD-46](46_reports.md)) is how these measures are read
+after a run. There are two forms, one for each way of measuring.
 
-### 9.2 The `read:` field
+### 10.1 The sampler's measures as a phase's key metrics
+
+A phase designates the host measures that belong in its row
+([SRD-113](113_structural_reporting.md) `key_metrics:`):
 
 ```yaml
 phases:
-  host_before:
-    cycles: 1
-    ops:
-      counters:
-        adapter: host
-        read: [io, net, proc, pressure]
-        procs: "server:/var/run/server.pid"
+  load:
+    key_metrics:
+      rows:        last(result_success)
+      cpu:         avg(sysmon_cpu_util)
+      io_stalled:  max(sysmon_pressure_io)
+      node_cores:  avg(sysmon_cgroup_cpu_cores{cgroup="node"})
+      node_writes: avg(sysmon_cgroup_io_write_bytes_per_s{cgroup="node",device="md0"})
+      ram_after:   last(sysmon_ram_util, closing)
 ```
 
-| Field | Default | Meaning |
-|-------|---------|---------|
-| `read` | | a list of the sampler's categories (§3), by the same names |
-| `procs` | none | processes to read besides nmbrs, written as `sysmon_procs` is (§2); requires `proc` in `read:` |
+A designation is `agg(family)`, and two things may follow the family:
 
-- An op has exactly one of `dir:` and `read:`. An op with both or
-  neither is refused when it is built. `label`, `missing` and
-  `unreadable` belong to `dir:` and are refused beside `read:`.
-- Every category named is required (HM2): one the host cannot supply
-  fails the op's construction with the reason the sampler gives.
-  There is no `any`; an op states what it reads.
-- The categories are the sampler's, one list for both
-  (`CATEGORY_NAMES`). No category is added or renamed for the op.
-- Linux only, as the sampler is, until §8 "Other platforms" is done.
-- The reads are a fixed, small set of `/proc` files (HM4), so the op
-  does not need a blocking thread; `storage` calls statvfs once per
-  mount and does take one (HM5).
+- **Matchers**, in braces, which select among the family's series.
+  They are allowed on any family. Without them an aggregate runs over
+  every series of the family, which for a family with a subject means
+  every device or process together.
+- **A sample mode** after a comma (§5.1), for a family of the session
+  sampler. The default is `overlapping`.
 
-### 9.3 The series
+A family whose name begins `sysmon_` is the sampler's. Its
+designation is synthesized with `phase_samples`, so the column is
+that measure over that phase's activations and the row is the phase's
+(or the sweep iteration's, under an anchor). The rules:
 
-Each reading is published as gauges holding the value read, with the
-labels of the phase the op ran in (§7), so two phases' readings are
-two series. A counter's name ends in `_total`; its value is the
-kernel's counter as read, counted from boot (or, for a process, from
-its start), and means something only as a difference between two
-readings.
+- A sample mode on any other family is refused: a phase's own series
+  need none.
+- `rate(F)` on a sampler family is refused. A sampler family is a
+  level or already a rate.
+- A phase that designates a sampler family does not turn the sampler
+  on. The session does, with `sysmon=`, usually in the workload's
+  `params:`. A category that was not on leaves its column empty.
 
-| Family | Subject label | Category | Unit |
-|--------|---------------|----------|------|
-| `host_cpu_busy_seconds_total`, `host_cpu_seconds_total` | | cpu | seconds, summed over cores |
-| `host_io_read_bytes_total`, `host_io_write_bytes_total` | `device` | io | bytes |
-| `host_io_read_ops_total`, `host_io_write_ops_total` | `device` | io | ops |
-| `host_io_busy_seconds_total` | `device` | io | seconds |
-| `host_ram_total_bytes`, `host_ram_available_bytes`, `host_ram_free_bytes` | | ram | bytes |
-| `host_membw_bytes_total` | | rambw | bytes |
-| `host_storage_total_bytes`, `host_storage_available_bytes` | `mount` | storage | bytes |
-| `host_net_rx_bytes_total`, `host_net_tx_bytes_total` | `iface` | net | bytes |
-| `host_pressure_cpu_stall_seconds_total`, `host_pressure_mem_stall_seconds_total`, `host_pressure_io_stall_seconds_total` | | pressure | seconds |
-| `host_pressure_mem_full_stall_seconds_total`, `host_pressure_io_full_stall_seconds_total` | | pressure | seconds |
-| `host_proc_cpu_seconds_total` | `proc` | proc | seconds |
-| `host_proc_read_bytes_total`, `host_proc_write_bytes_total` | `proc` | proc | bytes |
-| `host_proc_rss_bytes`, `host_proc_threads` | `proc` | proc | bytes, count |
+**Where the column lands.** A phase under an anchored sweep puts its
+designations in that view's table, a row per iteration. A phase that
+runs once puts them in the table of phases, after the contract's
+columns: a column is filled in the rows of the phases that designate
+it and empty in the others. Phases that designate one measure under
+one column name share the column. A name that another measure has
+taken, or the contract has, is given its phase's name in front
+(`settle_rows`).
 
-Where the sampler records only the busiest device and the fullest
-mount, the op publishes every whole device and every writable mount:
-a reading taken once has no reason to keep one. `rambw` here needs no
-`sysmon_membw_gbps`; it publishes bytes, not a share of a peak.
+### 10.2 A phase's totals, from two readings
 
-The op's result is a mapping with one member per category read, each
-holding the same values under the same names without the `host_`
-prefix, keyed by subject where there is one. A process's member also
-holds its `pid` and start time, so two readings of a name can be seen
-to be of one process.
+Two `read:` ops (§6.6) bracket the phase, and an explicit `report:`
+table subtracts one from the other. The two series differ only in
+their `phase` label, which `ignoring(phase)` sets aside:
 
-HM3 holds: a process that is not running, or a counter that cannot be
-read, has no series and no member, and the op logs which.
+```yaml
+report:
+  load_totals: |
+    table load_totals:
+      group_by: device
+      query: written: host_io_write_bytes_total{phase="host_after"} - ignoring(phase) host_io_write_bytes_total{phase="host_before"}
+      query: busy_s: host_io_busy_seconds_total{phase="host_after"} - ignoring(phase) host_io_busy_seconds_total{phase="host_before"}
+```
 
-### 9.4 One reader per subsystem
+The same form gives the space a load added to a directory, from two
+`dir:` ops.
 
-The functions that read and parse `/proc` and `/sys` move out of
-`nmbrs-runtime/src/sysmon/` into a new crate, `nmbrs-host`, with no
-dependency on another nmbrs crate. It holds:
-
-- the readers and the counter types they return (`cpu`, `mem`, `disk`,
-  `net`, `pressure`, `process`),
-- the category names and each category's requirement check,
-- `platform_supported()`, and
-- the directory walk now in `nmbrs-adapter-host/src/du.rs`.
-
-`nmbrs-runtime`'s sampler keeps the task, the differences between
-windows, the gauges and the params, and calls `nmbrs-host` for each
-reading. `nmbrs-adapter-host` keeps the op and its fields, and calls
-the same functions. There is then one reader per subsystem, and the
-platform work of §8 is done once, in that crate.
-
-`nmbrs-host` is a new published crate at the bottom layer of
-[SRD-05](05_dependency_rules.md), whose tables gain it when it is
-built.
-
-### 9.5 To settle when it is built
-
-- **A phase's total in a report.** The two readings differ in their
-  `phase` label, so their difference is taken across labels. Whether
-  the query language's vector matching ([SRD-47](47_metricsql_streaming.md))
-  already expresses that, or a report needs a form for "this family,
-  phase B minus phase A", is to be checked first; it decides whether
-  the counters are usable from a report as published.
-- **A process that restarted between two readings.** Its counters
-  start over and the difference is wrong. The result carries the pid
-  and start time (§9.3); whether the series should too, as a label or
-  a gauge, depends on the answer above.
+The examples `host/phase_host_report.yaml` and
+`host/phase_totals_report.yaml` are these two forms.
+`tests/host_reports.rs` runs both as a user would and reads the
+tables they render. The first also runs with the other examples; the
+second reads `/proc`, so the examples' own check passes over it.

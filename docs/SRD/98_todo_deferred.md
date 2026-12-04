@@ -206,19 +206,25 @@ written in the field itself, escaped, and not passed through a param.
 The CQL map case (`{'class': …}` in a param) is unaffected: a brace
 before a quote is literal to every reader.
 
-## Host adapter: the sampler's subsystems read on demand
+## `phase_outcomes` keeps one row for a swept phase
 
-Slots into [SRD-118](118_host_measurement.md) §9, which holds the
-whole design.
+Found 2026-12-04 while reading a host series over each activation of
+a phase ([SRD-118](118_host_measurement.md) §5.1, §7).
 
-- **Shape:** a `read:` field on the `host` adapter's op that publishes
-  the sampler's categories as cumulative counters and states, labelled
-  by phase, so a phase's exact totals are the difference of two
-  readings; and a new bottom-layer crate, `nmbrs-host`, that both the
-  sampler and the adapter read the host through.
-- **Why it can wait:** nothing shipped depends on it. The sampler and
-  the directory measurement are complete without it, and it adds a
-  field and a crate without changing either.
-- **Trigger:** the release that carries SRD-118 §1–§8 has been cut
-  (decided 2026-12-04). Two questions in §9.5 are to be answered
-  before the code.
+- **What is wrong:** the table's key is `(session, exec_id,
+  phase_name, phase_labels)` and the rows are written with an empty
+  `phase_labels`, so each activation of a swept phase replaces the row
+  of the one before. A session of twelve activations over four phase
+  names was left with four rows, each holding one activation's start,
+  end and status.
+- **Shape of the fix:** write the activation's labels (the sweep's
+  coordinates) into `phase_labels`, as the key already expects
+  ([SRD-76](76_phase_outcome_disposition.md)), and check what reads the table by
+  name alone (`nmbrs replay`, `refine`'s skip validity) against several
+  rows per name.
+- **Why it can wait:** nothing reads an activation's time from this
+  table. Reports and the per-phase reading of SRD-118 take it from the
+  activation's own `result_success` samples, which are kept per
+  activation.
+- **Trigger:** any feature that needs a swept phase's outcomes one by
+  one from the store, or a report of statuses per iteration.

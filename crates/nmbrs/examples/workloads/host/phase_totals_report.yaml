@@ -1,0 +1,115 @@
+# What one phase cost the host, exactly: two readings and their
+# difference in a report (SRD-118 §6.6, §10.2).
+#
+# The sampler's series are rates, and a phase's total can only be
+# estimated from them. The host adapter's `read:` op reads the
+# counters those rates are taken from, at a moment the scenario
+# chooses. A one-cycle phase reads them before the load and another
+# after it, and the difference of the two is what the load took: CPU
+# time, bytes written by a process, bytes written to each device.
+#
+#   host_before   read: [cpu, proc] and the directory's size
+#   load          writes 2000 lines to a file
+#   host_after    the same two measurements again
+#
+# Each reading is published as gauges labelled with the phase it was
+# taken in. A family whose name ends `_total` is a kernel counter as
+# it stood, and means something only as a difference:
+#
+#   nmbrs metrics query host_proc_cpu_seconds_total
+#     host_proc_cpu_seconds_total{phase="host_before",proc="nmbrs",…} = 0.03
+#     host_proc_cpu_seconds_total{phase="host_after",proc="nmbrs",…}  = 0.21
+#
+# The `report:` block below subtracts one from the other. The two
+# series differ only in `phase`, which `ignoring(phase)` sets aside:
+#
+#   after{phase="host_after"} - ignoring(phase) before{phase="host_before"}
+#
+# After a run the session directory holds `load_totals_table.md`, one
+# row per process, and `dir_growth_table.md`, one row per directory.
+#
+# `read:` names the sampler's categories (cpu, io, ram, rambw, storage,
+# net, pressure, proc, cgroup). A server on the same host is read by
+# its pidfile or, better, by its control group, whose counters outlast
+# a restart and are divided by device:
+#
+#     read: [proc, cgroup]
+#     procs: "node:/var/run/node.pid"
+#     cgroups: "node:system.slice/db.service"
+#
+#   query: node_written: host_cgroup_io_write_bytes_total{phase="host_after",cgroup="node"}
+#                        - ignoring(phase) host_cgroup_io_write_bytes_total{phase="host_before",cgroup="node"}
+#
+# `read:` reads /proc, so this example runs on Linux. The examples'
+# own check skips it for that reason; `tests/host_reports.rs` runs it.
+#
+#@ requires a Linux host: the read: op reads /proc
+#@ case a_phases_totals_are_reported
+#@   session cwd
+#@   run
+#@   expect 3 completed, 0 failed
+
+params:
+  data_dir: "host_totals_demo"
+  # Where the stdout adapter writes: a file in the measured directory.
+  filename: "host_totals_demo/rows.txt"
+
+scenarios:
+  default:
+    - host_before
+    - load
+    - host_after
+
+phases:
+  host_before:
+    cycles: 1
+    ops:
+      counters:
+        adapter: host
+        read: [cpu, proc]
+      size:
+        adapter: host
+        dir: "{data_dir}"
+        label: data
+        missing: zero
+
+  load:
+    adapter: stdout
+    cycles: 2000
+    ops:
+      row:
+        stmt: "row {cycle} of a load that takes some room on disk, padded out to a hundred bytes or so"
+
+  host_after:
+    cycles: 1
+    ops:
+      counters:
+        adapter: host
+        read: [cpu, proc]
+      size:
+        adapter: host
+        dir: "{data_dir}"
+        label: data
+
+report:
+  load_totals: |
+    text load_totals_about as "What the load took":
+     Each column is a counter read after the load, less the same
+     counter read before it.
+    table load_totals:
+      group_by: proc
+      label "load — totals by process"
+      query: cpu_seconds: host_proc_cpu_seconds_total{phase="host_after"} - ignoring(phase) host_proc_cpu_seconds_total{phase="host_before"}
+      header cpu_seconds: CPU time, after less before
+      query: bytes_written: host_proc_write_bytes_total{phase="host_after"} - ignoring(phase) host_proc_write_bytes_total{phase="host_before"}
+      header bytes_written: sent to storage, after less before
+      query: rss_after: host_proc_rss_bytes{phase="host_after"}
+      header rss_after: resident memory at the second reading
+  dir_growth: |
+    table dir_growth:
+      group_by: dir
+      label "load — what it added to the directory"
+      query: bytes_added: host_dir_apparent_bytes{phase="host_after"} - ignoring(phase) host_dir_apparent_bytes{phase="host_before"}
+      header bytes_added: sum of file lengths, after less before
+      query: disk_added: host_dir_bytes{phase="host_after"} - ignoring(phase) host_dir_bytes{phase="host_before"}
+      header disk_added: space allocated, after less before

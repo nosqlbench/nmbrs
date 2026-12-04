@@ -83,6 +83,8 @@ The first three write their own log with the stdout adapter. The other four
 read the fixed logs in `logfile/fixtures/`.
 
 ### host/ — measuring the host (SRD-118)
+- `phase_host_report` — host measures in each phase's row of the report: `key_metrics:` on the sampler's series, with matchers and sample modes
+- `phase_totals_report` — what one phase cost the host: counters read before and after it, and a `report:` of the differences (Linux)
 - `dir_growth` — the disk space a directory takes, measured before and after a load
 - `sysmon_guard` — the session sampler turned on by the workload, and a phase guarded by a host measure
 

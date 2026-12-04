@@ -1,0 +1,119 @@
+# Host measures in each phase's row of the report (SRD-118 §5.1, §10.1).
+#
+# The session sampler (`sysmon=`) records the host for the whole
+# session. Its series belong to the session, not to a phase. A phase
+# says which of them belong in its report row with `key_metrics:`, the
+# same way it designates its own measures, and the report reads each
+# one over the time that phase ran.
+#
+# A designation is `column: agg(family)`. Two things may follow the
+# family:
+#
+#   {matchers}   select among the family's series. A family with a
+#                subject has one series per process, device, interface
+#                or control group, and an aggregate with no matcher
+#                runs over all of them.
+#   , mode       for a sampler family, which samples count toward the
+#                phase:
+#                  overlapping  every sample that saw any of the phase
+#                               (the default)
+#                  within       only samples wholly inside the phase
+#                  nearest      one: the last taken inside the phase,
+#                               or the closest outside it
+#                  closing      one: the first taken once the phase
+#                               was over
+#
+# The three phases below are a load, a pause and a read. Each asks for
+# the host's CPU; the load and the read ask for what nmbrs itself
+# took; the pause asks for the memory in use once it was over.
+#
+# After a run the session directory holds the report. The table of
+# phases has a column for each designation, filled in the rows of the
+# phases that made it:
+#
+#   | phase  | count | … | cpu      | nmbrs_cores | nmbrs_rss | ram_after |
+#   | load   |   150 | … | 0.004264 |      0.0131 |     55.57 |         - |
+#   | settle |    60 | … | 0.004264 |           - |         - |   0.08422 |
+#   | read   |   150 | … | 0.004264 |      0.0131 |     55.57 |         - |
+#
+# See the report that will be made, without running anything:
+#
+#   nmbrs report synth workload=host/phase_host_report.yaml
+#
+# The same reading is a query. `phase_samples` is the matcher the
+# designations are made of, and two flags add it and a phase to every
+# selector:
+#
+#   nmbrs metrics query sysmon_cpu_util --phase load --phase-samples overlapping
+#   nmbrs metrics query 'sysmon_proc_rss_bytes{proc="nmbrs",phase_samples="closing"}'
+#
+# A server on the same host is told apart from nmbrs by its control
+# group, which the kernel accounts for per device:
+#
+#   nmbrs run … sysmon=cpu,io,cgroup sysmon_cgroups=node:system.slice/db.service
+#
+#     node_cores:  avg(sysmon_cgroup_cpu_cores{cgroup="node"})
+#     node_writes: avg(sysmon_cgroup_io_write_bytes_per_s{cgroup="node",device="md0"})
+#
+# What the numbers are made of: the store keeps one reading of each
+# host series for every 30 seconds of the run, the last one taken, and
+# one more when the session ends. A phase of minutes has several; a
+# phase of seconds, as here, is read from the one that covers it. Set
+# `sysmon_interval: 30` and each stored reading is the measure over
+# its whole 30 seconds instead of over the last few.
+#
+# The sampler reads /proc, so it measures on Linux only. On another
+# host `sysmon: any` says so, the run goes on, and the host columns
+# are empty.
+#
+#@ case each_phase_reports_its_host_measures
+#@   session cwd
+#@   run
+#@   expect 3 completed, 0 failed
+
+params:
+  sysmon: any
+  # Seconds between samples. The default is 5.
+  sysmon_interval: 0.5
+
+scenarios:
+  default:
+    - load
+    - settle
+    - read
+
+phases:
+  load:
+    adapter: stdout
+    cycles: 150
+    rate: 100
+    key_metrics:
+      cpu: avg(sysmon_cpu_util)
+      nmbrs_cores: avg(sysmon_proc_cpu_cores{proc="nmbrs"})
+      nmbrs_rss: max(sysmon_proc_rss_bytes{proc="nmbrs"})
+    ops:
+      write:
+        stmt: "write {cycle}"
+
+  settle:
+    adapter: stdout
+    cycles: 60
+    rate: 100
+    key_metrics:
+      cpu: avg(sysmon_cpu_util)
+      ram_after: last(sysmon_ram_util, closing)
+    ops:
+      wait:
+        stmt: "settle {cycle}"
+
+  read:
+    adapter: stdout
+    cycles: 150
+    rate: 100
+    key_metrics:
+      cpu: avg(sysmon_cpu_util)
+      nmbrs_cores: avg(sysmon_proc_cpu_cores{proc="nmbrs"})
+      nmbrs_rss: max(sysmon_proc_rss_bytes{proc="nmbrs"})
+    ops:
+      read:
+        stmt: "read {cycle}"
