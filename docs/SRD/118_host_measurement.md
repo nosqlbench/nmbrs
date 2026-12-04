@@ -3,7 +3,8 @@
 **Status:** IMPLEMENTED 2026-12-04. §1–§8 were released in 0.7.2; the
 `cgroup` category (§3.9), reading a host measure over a phase (§5.1),
 the adapter's `read:` (§6.6), the `nmbrs-host` crate (§9) and host
-measures in a report (§10) came after that release.
+measures in a report (§10) came after that release, and a phase's own
+host series (§11) after 0.7.3.
 
 **Owner:** `nmbrs-host` (layer L0) for every reading of the host;
 `nmbrs-runtime` (`sysmon`, `sysmon_params`) for the sampler;
@@ -56,6 +57,7 @@ name is one a param can have ([SRD-21](21_parameters.md)).
 | `sysmon_membw_gbps` | none | the host's peak memory bandwidth in GB/s; required by `rambw` |
 | `sysmon_procs` | none | processes to watch besides nmbrs: `name:pid` or `name:/path/to/pidfile`, comma separated |
 | `sysmon_cgroups` | none | control groups to watch: `name:path`, comma separated (§3.9) |
+| `sysmon_phases` | `off` | `on`: each phase also records the host's measures over itself, in `phase_sysmon_…` families under its own labels (§11) |
 
 - `sysmon=all` enables every category and requires every one.
 - `sysmon=any` enables every category this host supports and logs one
@@ -292,22 +294,36 @@ no sample that counts, has no series (HM3).
 
 The rules:
 
-- Only a series with no `phase` label is read this way. A selector
-  with `phase_samples` that matches a series recorded by a phase is
-  refused: that series is already the phase's.
+- A series that a phase recorded itself is that phase's already. Where
+  an activation has its own series of the family, that series is the
+  answer for the activation, whole and whatever the mode, and nothing
+  is read over it. The matcher is for the session's families; the
+  families a phase records of the host have their own names (§11) and
+  need none.
 - The value must be one of the four; another is refused with the
   list.
 - The matcher is answered from a session's store. A read of the live
   run (`metric(…)` in a `stop_when:`) refuses it: the frames of a
   phase still running are not yet written.
-- The resolution is the store's, not the sampler's. The store writes
-  a session's series every 30 seconds and once more when the session
-  ends, and each stored sample holds the last reading taken in its
-  window. A phase of minutes is read from several samples; a phase
-  shorter than 30 seconds from the one that covers it, which
+- The resolution in time is the store's, not the sampler's. The store
+  writes a session's series every 30 seconds and once more when the
+  session ends. A phase of minutes is read from several samples; a
+  phase shorter than 30 seconds from the one that covers it, which
   `overlapping`, `nearest` and `closing` find and `within` does not.
-  With `sysmon_interval=30` each stored reading is the measure over
-  the whole of its window, and not over the last few seconds of it.
+- Nothing the sampler read is lost to that. A stored sample's value is
+  the last reading of its window, and beside it are the least, the
+  greatest and the mean of every reading in the window
+  ([SRD-42](42_windowed_metrics.md)), read as `F_min`, `F_max` and
+  `F_mean`:
+
+  ```
+  sysmon_pressure_io_max{phase="load", phase_samples="overlapping"}
+  ```
+
+  A peak between two stored samples is in `F_max`. What a sample
+  cannot say is when in its 30 seconds the peak was, so for a phase
+  that ends inside a window, the window's statistics include readings
+  from after it.
 
 On the command line the matcher is written out, or added to every
 selector of a query by two flags:
@@ -543,6 +559,13 @@ is one more reason to read a service by its group.
   read as three plain phases is the shape host measures are most
   wanted for, so the table of phases now carries each phase's
   designations (§10.1; [SRD-113](113_structural_reporting.md)).
+- **A gauge keeps its window's least, greatest and mean.** The store
+  wrote one reading of a host series per 30 seconds, the last, and
+  what the sampler read in between was not kept. A gauge point now
+  carries the statistics of its window's observations beside its
+  value, for every gauge and not only the sampler's
+  ([SRD-42](42_windowed_metrics.md), amended 2026-12-04). The value
+  is still the last written, so no existing query changes meaning.
 - **A phase is found by its own samples, not by its outcome row.**
   `phase_outcomes` keys a row by the phase's name and an empty label
   text, so the activations of a swept phase overwrite one another and
@@ -560,19 +583,25 @@ is one more reason to read a service by its group.
 - **Finding a process by name.** `sysmon_procs` takes a pid or a
   pidfile. Matching a command line is not offered: it has to say what
   it does when two processes match.
-- **The store keeps one reading in six.** With the default
-  `sysmon_interval` of 5 seconds and the store's 30, a stored sample
-  is the last of six readings, and what the other five saw is not
-  kept: a peak between two stored samples is not in a report. A gauge
-  that kept the least, greatest and mean of what was set in its
-  window would keep it; that is a change to the gauge and the store
-  ([SRD-42](42_windowed_metrics.md)), not to the sampler.
+- **Per-phase host series are off unless asked for.** They cost a few
+  small reads per phase and per sample, and one more set of families
+  in the store. Whether they should be on whenever the sampler is has
+  not been decided.
 - **A phase's total from the sampler.** The sampler publishes rates.
   A total over a phase is the difference of two `read:` ops (§6.6),
   which costs two phases in the scenario. A sampler that also
   published its counters would give `delta(F)` over a phase's samples
   with no change to a workload, at the store's cadence.
 - **One file's size** is a likely next field of the adapter.
+
+- **A phase's host series are families of their own.** They were
+  first written under the sampler's names, `sysmon_cpu_util` with a
+  `phase` label beside the session's series with none. A family then
+  held a whole and its parts, told apart by one label: an aggregate
+  that did not name `phase` ran over both, and a metrics system
+  downstream may put them together whatever the label says. They are
+  `phase_sysmon_…` (§11), and the sampler's families hold the
+  session's series alone.
 
 ## 9. One reader per subsystem: `nmbrs-host`
 
@@ -627,15 +656,30 @@ A designation is `agg(family)`, and two things may follow the family:
 - **A sample mode** after a comma (§5.1), for a family of the session
   sampler. The default is `overlapping`.
 
-A family whose name begins `sysmon_` is the sampler's. Its
-designation is synthesized with `phase_samples`, so the column is
-that measure over that phase's activations and the row is the phase's
-(or the sweep iteration's, under an anchor). The rules:
+A family whose name begins `sysmon_` is the sampler's, recorded for
+the session. Its designation is synthesized with `phase_samples`, so
+the column is that measure over that phase's activations and the row
+is the phase's (or the sweep iteration's, under an anchor).
+
+With `sysmon_phases=on` a phase has its own record of each measure in
+`phase_sysmon_…` (§11), exact at the phase's edges, and that is the
+family to designate: `cpu: avg(phase_sysmon_cpu_util)`. It is read
+like any series of the phase. The session's families remain the way
+to read a session recorded without it.
+
+The rules:
 
 - A sample mode on any other family is refused: a phase's own series
   need none.
 - `rate(F)` on a sampler family is refused. A sampler family is a
   level or already a rate.
+- `min`, `max` and `avg` of a host family, the session's or a phase's
+  own, read each stored window's
+  own least, greatest and mean (`F_min`, `F_max`, `F_mean`), so the
+  column is the least, the greatest or the mean of every reading the
+  sampler took in the windows that count, and not of the one reading
+  in each that happened to be last. The other aggregates read the
+  last value.
 - A phase that designates a sampler family does not turn the sampler
   on. The session does, with `sysmon=`, usually in the workload's
   `params:`. A category that was not on leaves its column empty.
@@ -672,3 +716,74 @@ The examples `host/phase_host_report.yaml` and
 `tests/host_reports.rs` runs both as a user would and reads the
 tables they render. The first also runs with the other examples; the
 second reads `/proc`, so the examples' own check passes over it.
+
+## 11. A phase's own host series
+
+`sysmon_phases=on` makes each phase record the host's measures over
+itself, as series of the phase. Each is the sampler's family with
+`phase_` in front:
+
+```
+phase_sysmon_cpu_util{phase="load", session="…", workload="…", exec_id="1"}
+phase_sysmon_cgroup_io_write_bytes_per_s{phase="load", cgroup="node", device="md0", …}
+```
+
+They carry the phase's labels, the sweep's coordinates among them, and
+no reserved matcher is needed to read them. They go where every
+series of the phase goes: the store, the exposition formats, a push
+to another system. A reader that knows nothing of nmbrs selects a
+host measure of a phase by `phase`, as it selects that phase's
+latency.
+
+**Why the names differ.** `sysmon_cpu_util` is the host over the
+session; `phase_sysmon_cpu_util` is the host over one phase. One is
+not a part of the other to be summed, and one name for both would
+make a family that holds a whole and its parts, told apart only by
+whether `phase` is there. A reader has to know that to aggregate it
+rightly, and a metrics system downstream need not honor it. With two
+names, every series of a family is the same kind of thing.
+
+### 11.1 How a phase is bracketed
+
+The sampler's task reads the host when a phase starts and when it
+ends, and at each sample in between takes a reading for every phase
+that is running. A phase's readings cover only time inside it, and
+phases that run together each have their own. When the phase ends its
+measures are written with the rest of its final metrics, before its
+windows close.
+
+Each measure is one gauge sample per activation:
+
+| Kind | Families | Value | Least, greatest, mean |
+|------|----------|-------|-----------------------|
+| a share of time, or a rate | CPU, I/O, pressure, network, memory bandwidth, a process's or a group's CPU and I/O | the measure over exactly the phase, from the readings at its two ends | the least and greatest of the samples taken inside the phase; the mean is the value |
+| a level | `sysmon_ram_util`, `sysmon_ram_util_cached`, `sysmon_storage_util`, `sysmon_proc_rss_bytes`, `sysmon_proc_threads`, `sysmon_cgroup_mem_bytes` | the reading at the phase's end | of the readings taken inside the phase |
+
+The statistics are the gauge's window statistics
+([SRD-42](42_windowed_metrics.md)), read as `F_min`, `F_max` and
+`F_mean`. A phase shorter than `sysmon_interval` has its two end
+readings and no sample between them: its value is exact and its
+least and greatest are that value.
+
+The families that record only the busiest subject
+(`phase_sysmon_io_util`, `phase_sysmon_cpu_core_max`,
+`phase_sysmon_storage_util`) record the busiest over the whole
+phase.
+
+### 11.2 Rules
+
+- The param is `on` or `off`, and needs `sysmon`. It adds nothing to
+  the categories: a phase records what the session's sampler does.
+- The session's own families are unchanged: `sysmon_…` holds the
+  session's series and nothing of a phase's.
+- A report designates the phase's family by its name
+  (`avg(phase_sysmon_cpu_util)`, §10.1). It is a family of the phase,
+  so it takes matchers and no sample mode, and `min`, `max` and `avg`
+  read its window statistics as they do the session's. `rate` is
+  refused for it as for the session's.
+- A process or group that is not there when a phase starts or ends
+  has no series for that phase (HM3). The session's reading has said
+  it is missing; the phase's does not say it again.
+- A phase that ends after the sampler has stopped, at session
+  shutdown, has no host series.
+

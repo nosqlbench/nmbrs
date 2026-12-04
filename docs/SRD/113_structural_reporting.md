@@ -98,7 +98,10 @@ phases:
   (`last(sysmon_ram_util, closing)`). A session's family has no `phase`
   label, so its designation is read over the phase by its samples' times.
   [SRD-118](118_host_measurement.md) §5.1 and §10.1 define the modes and
-  the rules. A designation's matchers may not name `phase`.
+  the rules. A designation's matchers may not name `phase`. For such a
+  family `min`, `max` and `avg` read each stored window's own least,
+  greatest and mean (SRD-42, amended 2026-12-04); for a phase's own
+  gauge they are over last-written values, as above.
 - **A phase that runs once (amendment 2026-12-04, implemented).** Its
   designations are columns of the spine table, after the contract's. A
   column is filled in the rows of the phases that designate it. Before

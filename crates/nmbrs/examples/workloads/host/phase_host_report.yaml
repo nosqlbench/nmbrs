@@ -1,31 +1,21 @@
-# Host measures in each phase's row of the report (SRD-118 §5.1, §10.1).
+# Host measures in each phase's row of the report (SRD-118 §10.1, §11).
 #
 # The session sampler (`sysmon=`) records the host for the whole
-# session. Its series belong to the session, not to a phase. A phase
-# says which of them belong in its report row with `key_metrics:`, the
-# same way it designates its own measures, and the report reads each
-# one over the time that phase ran.
+# session, in families named `sysmon_…`. With `sysmon_phases: on` each
+# phase also records the host's measures over itself, read when it
+# starts and when it ends, in families named `phase_sysmon_…` that
+# carry the phase's own labels. A phase says which belong in its
+# report row with `key_metrics:`, the same way it designates its own
+# measures.
 #
-# A designation is `column: agg(family)`. Two things may follow the
-# family:
-#
-#   {matchers}   select among the family's series. A family with a
-#                subject has one series per process, device, interface
-#                or control group, and an aggregate with no matcher
-#                runs over all of them.
-#   , mode       for a sampler family, which samples count toward the
-#                phase:
-#                  overlapping  every sample that saw any of the phase
-#                               (the default)
-#                  within       only samples wholly inside the phase
-#                  nearest      one: the last taken inside the phase,
-#                               or the closest outside it
-#                  closing      one: the first taken once the phase
-#                               was over
+# A designation is `column: agg(family)`. Matchers in braces after the
+# family select among its series: a family with a subject has one
+# series per process, device, interface or control group, and an
+# aggregate with no matcher runs over all of them.
 #
 # The three phases below are a load, a pause and a read. Each asks for
-# the host's CPU; the load and the read ask for what nmbrs itself
-# took; the pause asks for the memory in use once it was over.
+# the host's CPU over itself; the load and the read ask for what nmbrs
+# itself took; the pause asks for the memory in use once it was over.
 #
 # After a run the session directory holds the report. The table of
 # phases has a column for each designation, filled in the rows of the
@@ -33,34 +23,47 @@
 #
 #   | phase  | count | … | cpu      | nmbrs_cores | nmbrs_rss | ram_after |
 #   | load   |   150 | … | 0.004264 |      0.0131 |     55.57 |         - |
-#   | settle |    60 | … | 0.004264 |           - |         - |   0.08422 |
-#   | read   |   150 | … | 0.004264 |      0.0131 |     55.57 |         - |
+#   | settle |    60 | … | 0.002638 |           - |         - |   0.08422 |
+#   | read   |   150 | … | 0.004186 |      0.0131 |     55.57 |         - |
 #
 # See the report that will be made, without running anything:
 #
 #   nmbrs report synth workload=host/phase_host_report.yaml
 #
-# The same reading is a query. `phase_samples` is the matcher the
-# designations are made of, and two flags add it and a phase to every
-# selector:
+# The phase's families are series of the phase like any other, so a
+# query, a dashboard or another metrics system selects them by `phase`:
 #
-#   nmbrs metrics query sysmon_cpu_util --phase load --phase-samples overlapping
-#   nmbrs metrics query 'sysmon_proc_rss_bytes{proc="nmbrs",phase_samples="closing"}'
+#   nmbrs metrics query 'phase_sysmon_cpu_util{phase="load"}'
+#   nmbrs metrics query 'phase_sysmon_proc_rss_bytes_max{phase="read",proc="nmbrs"}'
+#
+# What the numbers are made of: a phase's host series has one sample,
+# written when the phase ends. A share of time or a rate (CPU, I/O,
+# pressure) is over exactly the phase; a level (memory, a process's
+# size) is its reading at the end. Beside each are the least, the
+# greatest and the mean of the samples taken inside the phase, which
+# `min`, `max` and `avg` read.
+#
+# The session's own families can be designated too. They have no
+# `phase` label, so they are read over the phase by their samples'
+# times, and a sample mode after a comma says which samples count:
+#
+#   overlapping  every sample that saw any of the phase (the default)
+#   within       only samples wholly inside the phase
+#   nearest      one: the last taken inside the phase, or the closest
+#                outside it
+#   closing      one: the first taken once the phase was over
+#
+# The pause's `ram_after` below is one of these. This is also the way
+# to read a session that was recorded without `sysmon_phases`.
 #
 # A server on the same host is told apart from nmbrs by its control
 # group, which the kernel accounts for per device:
 #
-#   nmbrs run … sysmon=cpu,io,cgroup sysmon_cgroups=node:system.slice/db.service
+#   nmbrs run … sysmon=cpu,io,cgroup sysmon_phases=on \
+#       sysmon_cgroups=node:system.slice/db.service
 #
-#     node_cores:  avg(sysmon_cgroup_cpu_cores{cgroup="node"})
-#     node_writes: avg(sysmon_cgroup_io_write_bytes_per_s{cgroup="node",device="md0"})
-#
-# What the numbers are made of: the store keeps one reading of each
-# host series for every 30 seconds of the run, the last one taken, and
-# one more when the session ends. A phase of minutes has several; a
-# phase of seconds, as here, is read from the one that covers it. Set
-# `sysmon_interval: 30` and each stored reading is the measure over
-# its whole 30 seconds instead of over the last few.
+#     node_cores:  avg(phase_sysmon_cgroup_cpu_cores{cgroup="node"})
+#     node_writes: avg(phase_sysmon_cgroup_io_write_bytes_per_s{cgroup="node",device="md0"})
 #
 # The sampler reads /proc, so it measures on Linux only. On another
 # host `sysmon: any` says so, the run goes on, and the host columns
@@ -75,6 +78,9 @@ params:
   sysmon: any
   # Seconds between samples. The default is 5.
   sysmon_interval: 0.5
+  # Each phase records the host's measures over itself, in families
+  # named `phase_sysmon_…`, under its own labels.
+  sysmon_phases: "on"
 
 scenarios:
   default:
@@ -88,9 +94,9 @@ phases:
     cycles: 150
     rate: 100
     key_metrics:
-      cpu: avg(sysmon_cpu_util)
-      nmbrs_cores: avg(sysmon_proc_cpu_cores{proc="nmbrs"})
-      nmbrs_rss: max(sysmon_proc_rss_bytes{proc="nmbrs"})
+      cpu: avg(phase_sysmon_cpu_util)
+      nmbrs_cores: avg(phase_sysmon_proc_cpu_cores{proc="nmbrs"})
+      nmbrs_rss: max(phase_sysmon_proc_rss_bytes{proc="nmbrs"})
     ops:
       write:
         stmt: "write {cycle}"
@@ -100,7 +106,7 @@ phases:
     cycles: 60
     rate: 100
     key_metrics:
-      cpu: avg(sysmon_cpu_util)
+      cpu: avg(phase_sysmon_cpu_util)
       ram_after: last(sysmon_ram_util, closing)
     ops:
       wait:
@@ -111,9 +117,9 @@ phases:
     cycles: 150
     rate: 100
     key_metrics:
-      cpu: avg(sysmon_cpu_util)
-      nmbrs_cores: avg(sysmon_proc_cpu_cores{proc="nmbrs"})
-      nmbrs_rss: max(sysmon_proc_rss_bytes{proc="nmbrs"})
+      cpu: avg(phase_sysmon_cpu_util)
+      nmbrs_cores: avg(phase_sysmon_proc_cpu_cores{proc="nmbrs"})
+      nmbrs_rss: max(phase_sysmon_proc_rss_bytes{proc="nmbrs"})
     ops:
       read:
         stmt: "read {cycle}"

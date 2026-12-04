@@ -191,6 +191,10 @@ pub struct ExecCtx {
     /// Cadence reporter for lifecycle flush — same reporter the
     /// scheduler is feeding; end-of-phase final deltas route here.
     pub cadence_reporter: Arc<CadenceReporter>,
+    /// The way for a phase to record the host's measures over itself,
+    /// present when the session's sampler was asked for them
+    /// (`sysmon_phases=on`, SRD-118 §11).
+    pub host_brackets: Option<crate::sysmon::brackets::PhaseBrackets>,
     /// Scheduler stop handle for delivering frames to reporters.
     pub stop_handle: Arc<nmbrs_metrics::scheduler::StopHandle>,
     /// Run observer for phase lifecycle events (TUI or stderr).
@@ -6310,6 +6314,12 @@ async fn run_phase_inner(
     // gone as of Phase 7b.
 
     let validation_frame = activity.validation_frame.clone();
+    // SRD-118 §11 — the host is read as the phase begins, and again
+    // when it ends, for the phase's own host series.
+    let host_bracket = match &ctx.host_brackets {
+        Some(brackets) => brackets.open().await,
+        None => None,
+    };
     // Feed the observer with live metrics at 500ms cadence.
     // This populates the TUI's ActivePhase panel.
     let observer_for_progress = ctx.observer.clone();
@@ -6916,6 +6926,17 @@ async fn run_phase_inner(
     // of leaving them to idle until the next cadence tick (which
     // could be 30s away) or session shutdown (which produced a
     // thundering herd of stale windows).
+    // SRD-118 §11 — the host's measures over this phase, read now that
+    // it has ended, to be written under the phase's labels with the
+    // rest of its final metrics.
+    let host_frame = match (&ctx.host_brackets, host_bracket) {
+        (Some(brackets), Some(bracket)) => crate::sysmon::brackets::frame(
+            brackets.close(bracket).await,
+            &labels,
+            std::time::Instant::now(),
+        ),
+        _ => None,
+    };
     {
         let mut final_delta = phase_component
             .read()
@@ -6965,6 +6986,12 @@ async fn run_phase_inner(
             }
             ctx.cadence_reporter.ingest(&labels, vframe.clone());
             ctx.stop_handle.report_frame(&vframe);
+        }
+
+        if let Some(mut frame) = host_frame {
+            frame.mark_partial();
+            ctx.cadence_reporter.ingest(&labels, frame.clone());
+            ctx.stop_handle.report_frame(&frame);
         }
 
         ctx.cadence_reporter.close_path(&labels);

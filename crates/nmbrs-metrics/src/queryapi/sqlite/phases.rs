@@ -8,6 +8,10 @@
 //! is read once for each activation of each phase, and returned as one
 //! series per activation that carries the activation's labels beside
 //! its own and only the samples the mode counts toward it.
+//!
+//! Where an activation recorded the family itself, its own series is
+//! the answer for that activation, whatever the mode: it covers the
+//! activation exactly.
 
 use rusqlite::Connection;
 
@@ -49,25 +53,11 @@ pub(super) fn select(
     // session's series carry no execution, so `exec_id` is not asked
     // of them here; it is applied below with the activation's labels.
     let named: Vec<Matcher> = keep("__name__").collect();
-    let hosts = source.fetch(conn, &named, start_ms, end_ms)?;
-    if let Some(recorded) = hosts
-        .iter()
-        .find(|h| h.series.labels.iter().any(|(k, _)| k == "phase"))
-    {
-        let family = recorded
-            .series
-            .labels
-            .iter()
-            .find(|(k, _)| k == "__name__")
-            .map(|(_, v)| v.as_str())
-            .unwrap_or("the family");
-        return Err(DataSourceError::new(format!(
-            "`{LABEL}` reads a series the session records over a phase, and {family} is \
-             recorded by a phase: its series already carry `phase`. Remove `{LABEL}` from \
-             the selector."
-        )));
-    }
-    if hosts.is_empty() {
+    let (own, hosts): (Vec<Stored>, Vec<Stored>) = source
+        .fetch(conn, &named, start_ms, end_ms)?
+        .into_iter()
+        .partition(|s| s.series.labels.iter().any(|(k, _)| k == "phase"));
+    if own.is_empty() && hosts.is_empty() {
         return Ok(Vec::new());
     }
     // The activations: every phase's, over the whole of the store, so
@@ -83,8 +73,32 @@ pub(super) fn select(
         .filter(|m| m.label != LABEL && m.label != "__name__")
         .collect();
 
-    let mut out = Vec::new();
+    let passes = |labels: &[(String, String)]| applied.iter().all(|m| m.matches(labels));
+    let mut out: Vec<Series> = Vec::new();
     for activation in &activations {
+        // A series the activation recorded itself is the activation's
+        // already, whole: it is given as it is, and the session's is
+        // not read over this activation as well.
+        let recorded: Vec<&Stored> = own
+            .iter()
+            .filter(|s| {
+                activation
+                    .series
+                    .labels
+                    .iter()
+                    .filter(|(key, _)| key != "__name__")
+                    .all(|pair| s.series.labels.contains(pair))
+            })
+            .collect();
+        if !recorded.is_empty() {
+            for stored in recorded {
+                let known = out.iter().any(|s| s.labels == stored.series.labels);
+                if !known && passes(&stored.series.labels) && !stored.series.samples.is_empty() {
+                    out.push(stored.series.clone());
+                }
+            }
+            continue;
+        }
         let frames = windows(activation);
         for host in &hosts {
             let mut labels = host.series.labels.clone();
@@ -93,7 +107,7 @@ pub(super) fn select(
                     labels.push((key.clone(), value.clone()));
                 }
             }
-            if !applied.iter().all(|m| m.matches(&labels)) {
+            if !passes(&labels) {
                 continue;
             }
             let covered = windows(host);

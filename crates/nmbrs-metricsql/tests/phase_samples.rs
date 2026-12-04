@@ -53,6 +53,11 @@ fn sample(conn: &Connection, id: i64, timestamp_ms: i64, interval_ms: i64, value
 }
 
 fn store() -> SqliteDataSource {
+    store_with(|_| {})
+}
+
+/// The store, with whatever `more` adds to it.
+fn store_with(more: impl FnOnce(&Connection)) -> SqliteDataSource {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
         "CREATE TABLE metric_family (
@@ -98,6 +103,7 @@ fn store() -> SqliteDataSource {
     // A family a phase records itself.
     let own = instance(&conn, "queue_depth", "gauge", &[("phase", "load")]);
     sample(&conn, own, 40, 10, 3.0);
+    more(&conn);
     SqliteDataSource::from_connection(conn).unwrap()
 }
 
@@ -207,22 +213,66 @@ fn a_report_column_aggregates_over_the_phase() {
     assert_eq!(value_of("probe", "1"), None);
 }
 
+/// A family the phase recorded itself is the phase's already: it is
+/// given whole, whatever the mode, and nothing is read over the phase
+/// in its place.
 #[test]
-fn a_phases_own_series_and_a_bad_mode_are_refused() {
-    let ds = store();
-    let own = ds
+fn a_phases_own_series_is_given_as_it_is() {
+    let got = store()
         .select_range(
             &[
                 Matcher::eq("__name__", "queue_depth"),
-                Matcher::eq("phase_samples", "within"),
+                Matcher::eq("phase_samples", "closing"),
             ],
             0,
             1000,
         )
-        .unwrap_err()
-        .to_string();
-    assert!(own.contains("queue_depth is recorded by a phase"), "{own}");
-    let bad = ds
+        .unwrap()
+        .into_series();
+    assert_eq!(got.len(), 1);
+    assert_eq!(label(&got[0], "phase"), "load");
+    assert_eq!(got[0].samples[0].value, 3.0);
+}
+
+/// Where a phase recorded a session's family over itself, its own
+/// series answers for that phase and the session's for the others.
+#[test]
+fn a_phases_own_recording_wins_over_the_sessions() {
+    let conn_store = store_with(|conn| {
+        let own = instance(
+            conn,
+            "host_gauge",
+            "gauge",
+            &[("session", "s"), ("device", "sda"), ("phase", "load")],
+        );
+        sample(conn, own, 50, 30, 777.0);
+    });
+    let got = conn_store
+        .select_range(
+            &[
+                Matcher::eq("__name__", "host_gauge"),
+                Matcher::eq("device", "sda"),
+                Matcher::eq("phase_samples", "overlapping"),
+            ],
+            0,
+            1000,
+        )
+        .unwrap()
+        .into_series();
+    let values = |phase: &str, round: &str| -> Vec<f64> {
+        got.iter()
+            .find(|s| label(s, "phase") == phase && label(s, "round") == round)
+            .map(|s| s.samples.iter().map(|x| x.value).collect())
+            .unwrap_or_default()
+    };
+    assert_eq!(values("load", ""), vec![777.0]);
+    assert_eq!(values("probe", "2"), vec![80.0, 90.0, 100.0]);
+    assert_eq!(got.len(), 3);
+}
+
+#[test]
+fn a_bad_mode_is_refused() {
+    let bad = store()
         .select_range(
             &[
                 Matcher::eq("__name__", "host_gauge"),

@@ -567,6 +567,9 @@ struct SessionMetrics {
     metrics_query: std::sync::Arc<nmbrs_metrics::metrics_query::MetricsQuery>,
     /// Stops the metrics scheduler.
     stop_handle: std::sync::Arc<nmbrs_metrics::scheduler::StopHandle>,
+    /// The way for a phase to record the host's measures over itself,
+    /// when the session's sampler was asked for them (SRD-118 §11).
+    host_brackets: Option<crate::sysmon::brackets::PhaseBrackets>,
 }
 
 /// SRD-88 — build the session-level metrics services: the cadence
@@ -736,7 +739,7 @@ fn build_session_metrics(
     // instructions rather than silently monitoring less than was asked
     // for. `sysmon=any` takes what the host has and says what it left
     // out.
-    crate::sysmon_params::start(params, &session.component, observer)?;
+    let host_brackets = crate::sysmon_params::start(params, &session.component, observer)?;
 
     let metrics_log_setting: Option<String> = args
         .iter()
@@ -981,6 +984,7 @@ fn build_session_metrics(
         cadence_tree,
         metrics_query,
         stop_handle,
+        host_brackets,
     })
 }
 
@@ -1000,6 +1004,7 @@ struct SessionHost {
     #[allow(dead_code)]
     metrics_query: std::sync::Arc<nmbrs_metrics::metrics_query::MetricsQuery>,
     stop_handle: std::sync::Arc<nmbrs_metrics::scheduler::StopHandle>,
+    host_brackets: Option<crate::sysmon::brackets::PhaseBrackets>,
     refine_plan: Option<Arc<crate::refine_plan::RefinePlan>>,
     resume_target: Option<std::path::PathBuf>,
     refine_requested: bool,
@@ -1490,6 +1495,7 @@ impl SessionHost {
             cadence_tree,
             metrics_query,
             stop_handle,
+            host_brackets,
         } = build_session_metrics(
             &session,
             &sqlite_reporter,
@@ -1559,6 +1565,7 @@ impl SessionHost {
             cadence_tree,
             metrics_query,
             stop_handle,
+            host_brackets,
             refine_plan,
             resume_target,
             refine_requested,
@@ -3666,6 +3673,7 @@ async fn run_execution(
             // is the shared `session=<id>` ancestor above it.
             session_component: execution.component.clone(),
             cadence_reporter: cadence_reporter.clone(),
+            host_brackets: host.host_brackets.clone(),
             stop_handle: stop_handle.clone(),
             observer: observer.clone(),
             scope_tree: scope_tree.clone(),

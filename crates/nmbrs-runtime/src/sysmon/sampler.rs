@@ -14,12 +14,17 @@ use nmbrs_host::cgroup::WatchedCgroup;
 use nmbrs_host::process::{OWN_NAME, ProcSource, ProcTarget, Watched};
 use nmbrs_host::{cpu, disk, mem, net, pressure, process};
 
+use super::brackets::{Brackets, PhaseBrackets};
 use super::gauges::Gauges;
 use super::{SysmonConfig, SysmonSample};
 
 /// What the last window left behind for the next one to take a
 /// difference against.
-struct Previous {
+pub(super) struct Previous {
+    /// True for a reading that is one of several of the same things:
+    /// a phase's bracket does not say again that a process is missing,
+    /// which the session's own reading has said.
+    quiet: bool,
     at: Instant,
     disks: Vec<disk::DiskCounters>,
     cpu: Option<(cpu::CpuTicks, Vec<cpu::CpuTicks>)>,
@@ -34,6 +39,15 @@ struct Previous {
 impl Previous {
     /// The first reading, taken when the sampler starts.
     fn first(config: &SysmonConfig) -> Self {
+        Self::read(config, false)
+    }
+
+    /// A first reading that reports nothing missing.
+    pub(super) fn quiet(config: &SysmonConfig) -> Self {
+        Self::read(config, true)
+    }
+
+    fn read(config: &SysmonConfig, quiet: bool) -> Self {
         let cats = config.cats;
         let mut procs = Vec::new();
         if cats.proc {
@@ -44,6 +58,7 @@ impl Previous {
             procs.extend(config.procs.iter().cloned().map(Watched::new));
         }
         let mut previous = Self {
+            quiet,
             at: Instant::now(),
             disks: if cats.io {
                 disk::read_diskstats()
@@ -95,7 +110,11 @@ impl Previous {
             return Vec::new();
         }
         let devices = disk::read_device_numbers();
+        let quiet = self.quiet;
         let mut missing = |name: &str| {
+            if quiet {
+                return;
+            }
             crate::diag!(
                 crate::observer::LogLevel::Warn,
                 "sysmon: control group '{name}' is not there; it has no series until it is"
@@ -109,7 +128,11 @@ impl Previous {
 
     fn sample_procs(&mut self, dt_s: f64) -> Vec<process::ProcReading> {
         let units = self.proc_units;
+        let quiet = self.quiet;
         let mut missing = |name: &str| {
+            if quiet {
+                return;
+            }
             crate::diag!(
                 crate::observer::LogLevel::Warn,
                 "sysmon: process '{name}' is not running (or its pidfile is unreadable); \
@@ -124,7 +147,7 @@ impl Previous {
 
     /// Read every enabled subsystem and return the window since the
     /// last read.
-    fn window(&mut self, cats: Categories, membw_peak: Option<f64>) -> SysmonSample {
+    pub(super) fn window(&mut self, cats: Categories, membw_peak: Option<f64>) -> SysmonSample {
         let now = Instant::now();
         let dt_s = now.duration_since(self.at).as_secs_f64();
         self.at = now;
@@ -199,24 +222,50 @@ impl Previous {
 /// the runner aborts the session on its Err rather than calling this.
 /// Runs until session shutdown; publishes each window to the session gauges
 /// and to `observer.sysmon_update`.
+///
+/// Returns the way for a phase to bracket itself when the config asks
+/// for a phase's own series (`sysmon_phases=on`), and `None` otherwise.
 pub fn spawn(
     config: SysmonConfig,
     component: Arc<RwLock<Component>>,
     observer: Arc<dyn crate::observer::RunObserver>,
-) -> Result<tokio::task::JoinHandle<()>, String> {
+) -> Result<Option<PhaseBrackets>, String> {
     super::check_requirements(&config)?;
     let mut gauges = Gauges::register(&component, config.cats)?;
     let mut shutdown = crate::session_signals::subscribe_shutdown();
-    Ok(tokio::spawn(async move {
+    let (handle, mut commands) = if config.per_phase {
+        let (handle, commands) = PhaseBrackets::channel();
+        (Some(handle), Some(commands))
+    } else {
+        (None, None)
+    };
+    tokio::spawn(async move {
         let mut previous = Previous::first(&config);
+        let mut brackets = Brackets::new(config.clone());
+        // An interval, not a sleep begun again each time round: a
+        // phase starting or ending must not put the next sample off.
+        let mut due = tokio::time::interval(config.interval);
+        due.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        due.tick().await;
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(config.interval) => {}
+                _ = due.tick() => {}
                 _ = shutdown.changed() => break,
+                Some(cmd) = async {
+                    match commands.as_mut() {
+                        Some(commands) => commands.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    brackets.handle(cmd);
+                    continue;
+                }
             }
             let sample = previous.window(config.cats, config.membw_peak_bytes_per_s);
             gauges.publish(&sample);
             observer.sysmon_update(&sample);
+            brackets.tick();
         }
-    }))
+    });
+    Ok(handle)
 }

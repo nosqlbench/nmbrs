@@ -259,7 +259,7 @@ fn known_families(phase: &WorkloadPhase) -> Vec<String> {
 
 fn family_known(phase: &WorkloadPhase, family: &str) -> bool {
     family.starts_with("recall_")
-        || KeyMetric::is_session_family(family)
+        || KeyMetric::is_host_family(family)
         || known_families(phase).iter().any(|f| f == family)
 }
 
@@ -387,7 +387,23 @@ fn any_phase(phases: &[&str]) -> String {
 /// explicit, none implied (SRD-109 §Well-formedness).
 fn query_for(metric: &KeyMetric, phase_matcher: &str, by_labels: &str) -> String {
     use KeyAgg::*;
-    let f = &metric.family;
+    // A host measure is a gauge stored with the least, the greatest
+    // and the mean of its window's readings beside the last (SRD-42):
+    // the session's once per long window, a phase's own once for the
+    // phase. The least of a phase is the least of those, and likewise
+    // the greatest and the mean; the last value alone would miss a
+    // peak between two stored samples.
+    let windowed = match metric.agg {
+        Min => "_min",
+        Max => "_max",
+        Avg => "_mean",
+        _ => "",
+    };
+    let f = &if KeyMetric::is_host_family(&metric.family) {
+        format!("{}{windowed}", metric.family)
+    } else {
+        metric.family.clone()
+    };
     let sel = selector(metric, phase_matcher);
     // Time-derived designations ride the `_interval_ns` / `_rate`
     // virtual stats (per-sample active-window bookkeeping) rather

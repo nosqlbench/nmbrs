@@ -56,7 +56,7 @@ fn a_plain_phases_designations_are_columns_of_the_phases_table() {
     let spine = spine();
     assert!(
         spine.contains(
-            r#"query: cpu: avg(avg_over_time(sysmon_cpu_util{phase=~"load|settle",phase_samples="overlapping"}[30d])) by (phase)"#
+            r#"query: cpu: avg(avg_over_time(sysmon_cpu_util_mean{phase=~"load|settle",phase_samples="overlapping"}[30d])) by (phase)"#
         ),
         "{spine}"
     );
@@ -80,7 +80,7 @@ fn a_sampler_designation_carries_its_matchers_and_mode() {
     let spine = spine();
     assert!(
         spine.contains(
-            r#"sysmon_cgroup_cpu_cores{phase=~"load",cgroup="node",phase_samples="overlapping"}"#
+            r#"sysmon_cgroup_cpu_cores_mean{phase=~"load",cgroup="node",phase_samples="overlapping"}"#
         ),
         "{spine}"
     );
@@ -89,13 +89,64 @@ fn a_sampler_designation_carries_its_matchers_and_mode() {
         "{spine}"
     );
     assert!(
-        spine.contains(r#"sysmon_ram_util{phase=~"settle",phase_samples="closing"}"#),
+        spine.contains(
+            r#"max_over_time(sysmon_ram_util_max{phase=~"settle",phase_samples="closing"}"#
+        ),
         "{spine}"
     );
     assert!(
         spine.contains("header settle_rows: max(sysmon_ram_util, closing)"),
         "{spine}"
     );
+}
+
+/// The least, the greatest and the mean of a sampler family are taken
+/// from each stored window's own, so a peak between two stored
+/// samples is in the report. Any other aggregate reads the last value.
+#[test]
+fn a_sampler_extreme_reads_the_windows_own() {
+    let yaml = PHASES.replace(
+        "      cpu: avg(sysmon_cpu_util)\n      node:",
+        "      cpu: avg(sysmon_cpu_util)\n      low: min(sysmon_ram_util)\n      end: last(sysmon_ram_util)\n      node:",
+    );
+    let v = synthesize(&wl(&yaml)).unwrap().unwrap();
+    let spine = v["phases"].as_str().unwrap();
+    assert!(
+        spine.contains("min(min_over_time(sysmon_ram_util_min{"),
+        "{spine}"
+    );
+    assert!(
+        spine.contains("max(last_over_time(sysmon_ram_util{"),
+        "{spine}"
+    );
+    // A phase's own gauge is read as it always was.
+    assert!(
+        spine.contains("max(max_over_time(result_success_p99{"),
+        "{spine}"
+    );
+}
+
+/// A phase's own host family is a series of the phase: selected by
+/// `phase` alone, with the window's statistics, and with no sample
+/// mode to choose.
+#[test]
+fn a_phases_own_host_family_is_selected_plainly() {
+    let yaml = PHASES.replace(
+        "      cpu: avg(sysmon_cpu_util)\n      node:",
+        "      cpu: avg(sysmon_cpu_util)\n      own: max(phase_sysmon_cpu_util)\n      node:",
+    );
+    let v = synthesize(&wl(&yaml)).unwrap().unwrap();
+    let spine = v["phases"].as_str().unwrap();
+    assert!(
+        spine.contains(
+            r#"query: own: max(max_over_time(phase_sysmon_cpu_util_max{phase=~"load"}[30d])) by (phase)"#
+        ),
+        "{spine}"
+    );
+    let err = parse_error("avg(phase_sysmon_cpu_util, within)");
+    assert!(err.contains("is recorded by the phase itself"), "{err}");
+    let err = parse_error("rate(phase_sysmon_cpu_util)");
+    assert!(err.contains("rate() is not for a host measure"), "{err}");
 }
 
 /// A column name another measure already has, or the contract has, is
@@ -128,7 +179,7 @@ phases:
     let view = v["view_sweep"].as_str().unwrap();
     assert!(
         view.contains(
-            r#"query: cpu: max(max_over_time(sysmon_cpu_util{phase="tick",phase_samples="within"}[30d])) by (k)"#
+            r#"query: cpu: max(max_over_time(sysmon_cpu_util_max{phase="tick",phase_samples="within"}[30d])) by (k)"#
         ),
         "{view}"
     );
@@ -138,14 +189,11 @@ phases:
 fn a_mode_on_a_phases_own_family_and_a_rate_of_a_sampler_family_are_refused() {
     let err = parse_error("avg(result_success, within)");
     assert!(
-        err.contains("a sample mode is for a family of the session sampler"),
+        err.contains("a sample mode is for a family the session records"),
         "{err}"
     );
     let err = parse_error("rate(sysmon_cpu_util)");
-    assert!(
-        err.contains("rate() is not for a family of the session sampler"),
-        "{err}"
-    );
+    assert!(err.contains("rate() is not for a host measure"), "{err}");
     let err = parse_error("avg(sysmon_cpu_util, inside)");
     assert!(
         err.contains("within, overlapping, nearest, closing"),

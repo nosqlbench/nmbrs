@@ -119,9 +119,34 @@ A guard reacts within one reporting interval of the sample.
 
 ### Over one phase
 
-A host series belongs to the session, so it has no `phase` label and
+The plain way is to have each phase record the host's measures over
+itself. Add `sysmon_phases=on`:
+
+```
+$ nmbrs run workload=foo.yaml sysmon=cpu,io,cgroup sysmon_phases=on \
+    sysmon_cgroups=node:system.slice/db.service
+$ nmbrs metrics query 'phase_sysmon_cpu_util{phase="load"}'
+$ nmbrs metrics query 'phase_sysmon_cgroup_io_write_bytes_per_s_max{phase="compaction",cgroup="node"}'
+```
+
+The sampler reads the host when a phase starts and when it ends, and
+the phase gets its own series with its own labels, sweep labels
+included. Their families are the sampler's with `phase_` in front. Anything that reads the session's metrics, a report, a
+dashboard, another system the metrics are pushed to, selects them by
+`phase` like the phase's latency. For a rate or a share of time the
+value is over exactly the phase; for a level such as memory it is the
+reading at the phase's end. `_min`, `_max` and `_mean` give the
+extremes and mean of the samples taken inside the phase.
+
+The two sets of names are apart on purpose. `sysmon_cpu_util` is the
+host over the whole session and `phase_sysmon_cpu_util` the host over
+one phase; neither is to be added to the other, and a query or a
+dashboard over one family never mixes the two.
+
+For a session recorded without `sysmon_phases` there are only the
+session's families, which have no `phase` label, so
 `sysmon_cpu_util{phase="load"}` finds nothing. To read one over a
-phase, say which of its samples count toward the phase:
+phase then, say which of its samples count toward the phase:
 
 ```
 $ nmbrs metrics query sysmon_cpu_util --phase load --phase-samples overlapping
@@ -145,13 +170,17 @@ sysmon_proc_rss_bytes{proc="node", phase="load", phase_samples="closing"}
 
 Two things to know about what you get:
 
-- **The store keeps one reading per 30 seconds** of each host series,
-  the last one taken, and one more when the session ends. A phase of
-  minutes is read from several; a phase shorter than that from the one
-  reading that covers it, which `within` will not find. If per-phase
-  host figures are the point of the run, set `sysmon_interval=30`:
-  each stored reading is then the measure over its whole 30 seconds
-  and not over the last few.
+- **The store writes each host series once per 30 seconds**, and once
+  more when the session ends. A phase of minutes is read from several
+  samples; a phase shorter than that from the one that covers it,
+  which `within` will not find.
+- **Nothing the sampler read in between is lost.** A stored sample's
+  value is the last reading of its 30 seconds, and with it are the
+  least, the greatest and the mean of every reading in them, under
+  the family's name with `_min`, `_max` or `_mean` added:
+  `sysmon_pressure_io_max`, `sysmon_cpu_util_mean`. A report's `min`,
+  `max` and `avg` of a host measure use these for you. What a sample
+  cannot tell you is when within its 30 seconds a peak was.
 - This reads a finished session's store. A `stop_when:` during the run
   cannot use it.
 
@@ -288,27 +317,27 @@ get into it in two ways.
 ### The sampler's measures as a phase's columns
 
 A phase lists the measures that belong in its row under
-`key_metrics:`, as `column: agg(family)`. A sampler family is read
-over the time that phase ran:
+`key_metrics:`, as `column: agg(family)`. With `sysmon_phases` on,
+designate the phase's own families, `phase_sysmon_…`:
 
 ```yaml
 params:
   sysmon: cpu,ram,io,pressure,cgroup
   sysmon_cgroups: node:system.slice/db.service
-  sysmon_interval: 30
+  sysmon_phases: "on"
 
 phases:
   load:
     key_metrics:
       rows:        last(result_success)
-      cpu:         avg(sysmon_cpu_util)
-      io_stalled:  max(sysmon_pressure_io)
-      node_cores:  avg(sysmon_cgroup_cpu_cores{cgroup="node"})
-      node_writes: avg(sysmon_cgroup_io_write_bytes_per_s{cgroup="node",device="md0"})
+      cpu:         avg(phase_sysmon_cpu_util)
+      io_stalled:  max(phase_sysmon_pressure_io)
+      node_cores:  avg(phase_sysmon_cgroup_cpu_cores{cgroup="node"})
+      node_writes: avg(phase_sysmon_cgroup_io_write_bytes_per_s{cgroup="node",device="md0"})
   compaction:
     key_metrics:
-      cpu:         avg(sysmon_cpu_util)
-      node_cores:  avg(sysmon_cgroup_cpu_cores{cgroup="node"})
+      cpu:         avg(phase_sysmon_cpu_util)
+      node_cores:  avg(phase_sysmon_cgroup_cpu_cores{cgroup="node"})
       ram_after:   last(sysmon_ram_util, closing)
 ```
 
@@ -325,13 +354,20 @@ up, to show the shape):
 - **Matchers** in braces after the family pick among its series.
   Without them the aggregate runs over every device, process or group
   the family has.
-- **A sample mode** after a comma is one of the four above. Without
-  one it is `overlapping`.
+- **A sample mode** after a comma is for a session family
+  (`sysmon_…`, as `ram_after` above), which is read over the phase by
+  its samples' times. It is one of the four above, and `overlapping`
+  when left out. A phase's own family takes none.
+- `min`, `max` and `avg` of a host family are over every reading the
+  sampler took, not only the last reading of each stored sample.
 - The aggregates are `min`, `max`, `avg`, `last`, `first`, `median`,
   `stddev`, `sum`, `count` and `delta`. `rate` is not for a sampler
   family: it is a level, or a rate already.
 - The phase does not turn the sampler on. `sysmon` in `params:` or on
   the command line does.
+- A `phase_sysmon_…` column is exact at the phase's edges. Without
+  `sysmon_phases` those families do not exist and the column is
+  empty; designate the session's `sysmon_…` family instead.
 - `nmbrs report synth workload=<file>` prints the report that will be
   made, queries and all, without running anything.
 

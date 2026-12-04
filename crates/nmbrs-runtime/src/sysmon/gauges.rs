@@ -230,12 +230,8 @@ impl Gauges {
         }
     }
 
-    /// Set one subject's gauge, likewise.
-    fn set_for(&mut self, family: &str, subject: &str, value: f64) {
-        self.set_at(family, &[subject], value);
-    }
-
-    /// Set the gauge of a subject with several labels, likewise.
+    /// Set one subject's gauge, likewise. The subject is one value for
+    /// each of the family's subject labels.
     fn set_at(&mut self, family: &str, subject: &[&str], value: f64) {
         if let Some(g) = self.subject.get_mut(family) {
             g.set(subject, value);
@@ -244,95 +240,155 @@ impl Gauges {
 
     /// Write one sample window to the gauges.
     pub fn publish(&mut self, sample: &SysmonSample) {
-        if let Some(cpu) = &sample.cpu {
-            self.set("sysmon_cpu_util", cpu.mean);
-            self.set("sysmon_cpu_core_p25", cpu.p25);
-            self.set("sysmon_cpu_core_p50", cpu.p50);
-            self.set("sysmon_cpu_core_p75", cpu.p75);
-            self.set_for(
-                "sysmon_cpu_core_max",
-                &cpu.top_core.to_string(),
-                cpu.max_core,
-            );
-        }
-        if let Some((device, util)) = &sample.io {
-            self.set_for("sysmon_io_util", device, *util);
-        }
-        for rate in &sample.io_rates {
-            let device = rate.device.as_str();
-            self.set_for("sysmon_io_read_bytes_per_s", device, rate.read_bytes_per_s);
-            self.set_for(
-                "sysmon_io_write_bytes_per_s",
-                device,
-                rate.write_bytes_per_s,
-            );
-            self.set_for("sysmon_io_read_ops_per_s", device, rate.read_ops_per_s);
-            self.set_for("sysmon_io_write_ops_per_s", device, rate.write_ops_per_s);
-        }
-        if let Some((committed, cached)) = sample.ram {
-            self.set("sysmon_ram_util", committed);
-            self.set("sysmon_ram_util_cached", cached);
-        }
-        if let Some(util) = sample.rambw {
-            self.set("sysmon_rambw_util", util);
-        }
-        if let Some((mount, util)) = &sample.storage {
-            self.set_for("sysmon_storage_util", mount, *util);
-        }
-        for rate in &sample.net {
-            self.set_for(
-                "sysmon_net_rx_bytes_per_s",
-                &rate.iface,
-                rate.rx_bytes_per_s,
-            );
-            self.set_for(
-                "sysmon_net_tx_bytes_per_s",
-                &rate.iface,
-                rate.tx_bytes_per_s,
-            );
-        }
-        if let Some(p) = &sample.pressure {
-            self.set("sysmon_pressure_cpu", p.cpu);
-            self.set("sysmon_pressure_mem", p.mem);
-            self.set("sysmon_pressure_mem_full", p.mem_full);
-            self.set("sysmon_pressure_io", p.io);
-            self.set("sysmon_pressure_io_full", p.io_full);
-        }
-        for p in &sample.procs {
-            let name = p.name.as_str();
-            self.set_for("sysmon_proc_cpu_cores", name, p.cpu_cores);
-            self.set_for("sysmon_proc_rss_bytes", name, p.rss_bytes);
-            self.set_for("sysmon_proc_threads", name, p.threads);
-            if let Some((read, write)) = p.io_bytes_per_s {
-                self.set_for("sysmon_proc_read_bytes_per_s", name, read);
-                self.set_for("sysmon_proc_write_bytes_per_s", name, write);
-            }
-        }
-        for group in &sample.cgroups {
-            let name = group.name.as_str();
-            if let Some(cores) = group.cpu_cores {
-                self.set_for("sysmon_cgroup_cpu_cores", name, cores);
-            }
-            if let Some(bytes) = group.mem_bytes {
-                self.set_for("sysmon_cgroup_mem_bytes", name, bytes);
-            }
-            for io in &group.io {
-                let at = [name, io.device.as_str()];
-                self.set_at(
-                    "sysmon_cgroup_io_read_bytes_per_s",
-                    &at,
-                    io.read_bytes_per_s,
-                );
-                self.set_at(
-                    "sysmon_cgroup_io_write_bytes_per_s",
-                    &at,
-                    io.write_bytes_per_s,
-                );
-                self.set_at("sysmon_cgroup_io_read_ops_per_s", &at, io.read_ops_per_s);
-                self.set_at("sysmon_cgroup_io_write_ops_per_s", &at, io.write_ops_per_s);
+        for reading in readings(sample) {
+            if reading.subject.is_empty() {
+                self.set(reading.family, reading.value);
+            } else {
+                let subject: Vec<&str> = reading.subject.iter().map(String::as_str).collect();
+                self.set_at(reading.family, &subject, reading.value);
             }
         }
     }
+}
+
+/// One measure of one sample window: a family, the subject it is of
+/// (one value for each of the family's subject labels; empty for the
+/// host as a whole), and the value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reading {
+    pub family: &'static str,
+    pub subject: Vec<String>,
+    pub value: f64,
+}
+
+/// The families whose value is a level read at a moment (memory in
+/// use, space taken, a process's size). Every other family is a share
+/// of the window's time or a rate over it.
+const LEVELS: &[&str] = &[
+    "sysmon_ram_util",
+    "sysmon_ram_util_cached",
+    "sysmon_storage_util",
+    "sysmon_proc_rss_bytes",
+    "sysmon_proc_threads",
+    "sysmon_cgroup_mem_bytes",
+];
+
+/// True when `family` is a level read at a moment, and not a share of
+/// or a rate over the window.
+pub fn is_level(family: &str) -> bool {
+    LEVELS.contains(&family)
+}
+
+/// The labels the subject of `family` is told apart by.
+pub fn subject_labels(family: &str) -> &'static [&'static str] {
+    FAMILIES
+        .iter()
+        .find(|f| f.name == family)
+        .map(|f| f.subject)
+        .unwrap_or(&[])
+}
+
+/// Every measure a sample window holds, by family.
+pub fn readings(sample: &SysmonSample) -> Vec<Reading> {
+    let mut out = Vec::new();
+    let mut host = |family: &'static str, value: f64| {
+        out.push(Reading {
+            family,
+            subject: Vec::new(),
+            value,
+        })
+    };
+    if let Some(cpu) = &sample.cpu {
+        host("sysmon_cpu_util", cpu.mean);
+        host("sysmon_cpu_core_p25", cpu.p25);
+        host("sysmon_cpu_core_p50", cpu.p50);
+        host("sysmon_cpu_core_p75", cpu.p75);
+    }
+    if let Some((committed, cached)) = sample.ram {
+        host("sysmon_ram_util", committed);
+        host("sysmon_ram_util_cached", cached);
+    }
+    if let Some(util) = sample.rambw {
+        host("sysmon_rambw_util", util);
+    }
+    if let Some(p) = &sample.pressure {
+        host("sysmon_pressure_cpu", p.cpu);
+        host("sysmon_pressure_mem", p.mem);
+        host("sysmon_pressure_mem_full", p.mem_full);
+        host("sysmon_pressure_io", p.io);
+        host("sysmon_pressure_io_full", p.io_full);
+    }
+    let mut of = |family: &'static str, subject: &[&str], value: f64| {
+        out.push(Reading {
+            family,
+            subject: subject.iter().map(|s| s.to_string()).collect(),
+            value,
+        })
+    };
+    if let Some(cpu) = &sample.cpu {
+        of(
+            "sysmon_cpu_core_max",
+            &[&cpu.top_core.to_string()],
+            cpu.max_core,
+        );
+    }
+    if let Some((device, util)) = &sample.io {
+        of("sysmon_io_util", &[device], *util);
+    }
+    for rate in &sample.io_rates {
+        let device = [rate.device.as_str()];
+        of("sysmon_io_read_bytes_per_s", &device, rate.read_bytes_per_s);
+        of(
+            "sysmon_io_write_bytes_per_s",
+            &device,
+            rate.write_bytes_per_s,
+        );
+        of("sysmon_io_read_ops_per_s", &device, rate.read_ops_per_s);
+        of("sysmon_io_write_ops_per_s", &device, rate.write_ops_per_s);
+    }
+    if let Some((mount, util)) = &sample.storage {
+        of("sysmon_storage_util", &[mount], *util);
+    }
+    for rate in &sample.net {
+        let iface = [rate.iface.as_str()];
+        of("sysmon_net_rx_bytes_per_s", &iface, rate.rx_bytes_per_s);
+        of("sysmon_net_tx_bytes_per_s", &iface, rate.tx_bytes_per_s);
+    }
+    for p in &sample.procs {
+        let name = [p.name.as_str()];
+        of("sysmon_proc_cpu_cores", &name, p.cpu_cores);
+        of("sysmon_proc_rss_bytes", &name, p.rss_bytes);
+        of("sysmon_proc_threads", &name, p.threads);
+        if let Some((read, write)) = p.io_bytes_per_s {
+            of("sysmon_proc_read_bytes_per_s", &name, read);
+            of("sysmon_proc_write_bytes_per_s", &name, write);
+        }
+    }
+    for group in &sample.cgroups {
+        let name = [group.name.as_str()];
+        if let Some(cores) = group.cpu_cores {
+            of("sysmon_cgroup_cpu_cores", &name, cores);
+        }
+        if let Some(bytes) = group.mem_bytes {
+            of("sysmon_cgroup_mem_bytes", &name, bytes);
+        }
+        for io in &group.io {
+            let at = [group.name.as_str(), io.device.as_str()];
+            of(
+                "sysmon_cgroup_io_read_bytes_per_s",
+                &at,
+                io.read_bytes_per_s,
+            );
+            of(
+                "sysmon_cgroup_io_write_bytes_per_s",
+                &at,
+                io.write_bytes_per_s,
+            );
+            of("sysmon_cgroup_io_read_ops_per_s", &at, io.read_ops_per_s);
+            of("sysmon_cgroup_io_write_ops_per_s", &at, io.write_ops_per_s);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -444,6 +500,20 @@ mod tests {
             gauges.subject["sysmon_cgroup_mem_bytes"]
                 .instances
                 .is_empty()
+        );
+    }
+
+    /// Every level is a family, and a family's subject is known by name.
+    #[test]
+    fn levels_and_subjects_are_of_the_families() {
+        for level in LEVELS {
+            assert!(FAMILIES.iter().any(|f| f.name == *level), "{level}");
+        }
+        assert!(is_level("sysmon_ram_util") && !is_level("sysmon_cpu_util"));
+        assert_eq!(subject_labels("sysmon_cpu_util"), &[] as &[&str]);
+        assert_eq!(
+            subject_labels("sysmon_cgroup_io_write_bytes_per_s"),
+            &["cgroup", "device"]
         );
     }
 

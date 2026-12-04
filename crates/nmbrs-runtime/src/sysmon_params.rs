@@ -23,6 +23,7 @@ pub const PARAMS: &[&str] = &[
     "sysmon_membw_gbps",
     "sysmon_procs",
     "sysmon_cgroups",
+    "sysmon_phases",
 ];
 
 /// The default sample window.
@@ -103,6 +104,15 @@ pub fn read(params: &HashMap<String, String>) -> Result<Option<(Selection, Sysmo
                 .to_string(),
         );
     }
+    let per_phase = match params.get("sysmon_phases").map(String::as_str) {
+        None | Some("off") => false,
+        Some("on") => true,
+        Some(other) => {
+            return Err(format!(
+                "sysmon_phases: expected `on` or `off`, got '{other}'"
+            ));
+        }
+    };
     let cats = match selection {
         Selection::Cats(cats) => cats,
         // Decided against the host by `start`.
@@ -116,19 +126,23 @@ pub fn read(params: &HashMap<String, String>) -> Result<Option<(Selection, Sysmo
             membw_peak_bytes_per_s,
             procs,
             cgroups,
+            per_phase,
         },
     )))
 }
 
 /// Start the sampler the session's params ask for, if they ask for
 /// one. Must be called inside the session's runtime.
+///
+/// Returns the way for a phase to record the host's measures over
+/// itself, when `sysmon_phases=on` and the sampler runs.
 pub fn start(
     params: &HashMap<String, String>,
     component: &Arc<RwLock<Component>>,
     observer: &Arc<dyn crate::observer::RunObserver>,
-) -> Result<(), String> {
+) -> Result<Option<sysmon::brackets::PhaseBrackets>, String> {
     let Some((selection, mut config)) = read(params)? else {
-        return Ok(());
+        return Ok(None);
     };
     match selection {
         // `any` — best-effort by stated request: enable what the host
@@ -143,7 +157,7 @@ pub fn start(
                 );
             }
             if !cats.any() {
-                return Ok(());
+                return Ok(None);
             }
         }
         // Named categories are REQUIRED: the gate runs before spawn so
@@ -161,12 +175,18 @@ pub fn start(
         );
     }
     let (names, interval) = (config.cats.names(), config.interval);
-    sysmon::spawn(config, component.clone(), observer.clone())?;
+    let per_phase = config.per_phase;
+    let brackets = sysmon::spawn(config, component.clone(), observer.clone())?;
     crate::diag!(
         crate::observer::LogLevel::Info,
-        "sysmon: sampling {names} every {interval:?}"
+        "sysmon: sampling {names} every {interval:?}{}",
+        if per_phase {
+            ", and over each phase"
+        } else {
+            ""
+        }
     );
-    Ok(())
+    Ok(brackets)
 }
 
 #[cfg(test)]
@@ -191,6 +211,11 @@ mod tests {
         assert!(matches!(selection, Selection::Cats(c) if c.cpu && c.proc && !c.io));
         assert_eq!(config.interval, DEFAULT_INTERVAL);
         assert!(config.procs.is_empty() && config.membw_peak_bytes_per_s.is_none());
+        assert!(!config.per_phase);
+        let (_, config) = read(&params(&[("sysmon", "cpu"), ("sysmon_phases", "on")]))
+            .unwrap()
+            .unwrap();
+        assert!(config.per_phase);
 
         let (_, config) = read(&params(&[
             ("sysmon", "any"),
@@ -248,6 +273,7 @@ mod tests {
             ("sysmon_membw_gbps", "fast"),
             ("sysmon_procs", "server"),
             ("sysmon_cgroups", "node"),
+            ("sysmon_phases", "yes"),
         ] {
             let err = read(&params(&[("sysmon", "cpu"), (key, value)])).unwrap_err();
             assert!(err.contains(key), "{key}={value}: {err}");

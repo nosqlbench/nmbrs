@@ -26,6 +26,19 @@ impl KeyMetric {
         family.starts_with("sysmon_")
     }
 
+    /// True when `family` is a phase's own record of a sampler family
+    /// (`sysmon_phases=on`, SRD-118 §11): a series of the phase, which
+    /// carries the same window statistics the sampler's does.
+    pub fn is_phase_host_family(family: &str) -> bool {
+        family.starts_with("phase_sysmon_")
+    }
+
+    /// True when `family` is a host measure, the session's or a
+    /// phase's own.
+    pub fn is_host_family(family: &str) -> bool {
+        Self::is_session_family(family) || Self::is_phase_host_family(family)
+    }
+
     /// The mode this designation's samples are counted by, when its
     /// family is the session sampler's.
     pub fn sample_mode(&self) -> Option<&str> {

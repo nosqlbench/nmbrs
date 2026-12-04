@@ -171,6 +171,7 @@ pub static RUN_KV_PARAMS: &[crate::cli_spec::KvParam] = &[
     SYSMON_MEMBW_GBPS_KV_PARAM,
     SYSMON_PROCS_KV_PARAM,
     SYSMON_CGROUPS_KV_PARAM,
+    SYSMON_PHASES_KV_PARAM,
     crate::cli_spec::KvParam {
         key: "watch=",
         provider: static_watch,
@@ -996,6 +997,7 @@ ff_kv!(SYSMON_INTERVAL_KV_PARAM, "sysmon_interval=");
 ff_kv!(SYSMON_MEMBW_GBPS_KV_PARAM, "sysmon_membw_gbps=");
 ff_kv!(SYSMON_PROCS_KV_PARAM, "sysmon_procs=");
 ff_kv!(SYSMON_CGROUPS_KV_PARAM, "sysmon_cgroups=");
+ff_kv!(SYSMON_PHASES_KV_PARAM, "sysmon_phases=");
 
 /// `adapter=` — adapter inventory lookup.
 pub(crate) const ADAPTER_KV_PARAM: crate::cli_spec::KvParam = crate::cli_spec::KvParam {

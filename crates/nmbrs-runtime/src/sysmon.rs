@@ -24,6 +24,7 @@
 //! value and any windowing beyond that belongs to MetricsQL at query
 //! time.
 
+pub mod brackets;
 pub mod gauges;
 mod sampler;
 
@@ -136,6 +137,9 @@ pub struct SysmonConfig {
     pub procs: Vec<process::ProcTarget>,
     /// The control groups `sysmon_cgroups=` names.
     pub cgroups: Vec<cgroup::CgroupTarget>,
+    /// `sysmon_phases=on`: each phase also records the host's measures
+    /// over itself, under its own labels (SRD-118 §11).
+    pub per_phase: bool,
 }
 
 /// What the platform check says when it fails.

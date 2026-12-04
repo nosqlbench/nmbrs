@@ -311,15 +311,83 @@ fn a_host_series_is_queried_over_a_phase() {
     );
     assert!(value(&written, r#"phase="b""#) > 0.0, "{written}");
 
+    // A stored sample keeps the least, the greatest and the mean of
+    // the readings in its window beside the last (SRD-42).
+    let stat = |suffix: &str| {
+        let name = format!("sysmon_cpu_util{suffix}");
+        value(&query(&dir, &[name.as_str()]), "session=")
+    };
+    assert!(stat("_min") <= stat("_mean") && stat("_mean") <= stat("_max"));
+    let whole_run = query(&dir, &["max_over_time(sysmon_cpu_util_count[1h])"]);
+    assert!(value(&whole_run, "session=") > 1.0, "{whole_run}");
+
     let bad = query(&dir, &["sysmon_cpu_util", "--phase-samples", "inside"]);
     assert!(
         bad.contains("within, overlapping, nearest, closing"),
         "{bad}"
     );
+    // A family a phase records itself is given as it is.
     let own = query(&dir, &["result_success", "--phase-samples", "within"]);
+    assert_eq!(value(&own, r#"phase="a""#), 30.0, "{own}");
+}
+
+/// With `sysmon_phases=on` each phase records the host's measures
+/// over itself, under its own labels and in families of their own
+/// (`phase_sysmon_…`), apart from the session's.
+#[test]
+fn each_phase_records_its_own_host_series() {
+    let dir = sandbox("per-phase");
+    let (printed, ok) = run(
+        &dir,
+        TWO_PHASES,
+        &[
+            "sysmon=cpu,ram,proc",
+            "sysmon_interval=0.25",
+            "sysmon_phases=on",
+        ],
+    );
+    assert!(ok, "{printed}");
+    assert!(printed.contains("and over each phase"), "{printed}");
+
+    let cpu = query(&dir, &["phase_sysmon_cpu_util"]);
+    for phase in ["a", "b"] {
+        let util = value(&cpu, &format!(r#"phase="{phase}""#));
+        assert!((0.0..=1.0).contains(&util), "{cpu}");
+    }
+    // The session's family holds the session's series alone.
+    let session = query(&dir, &["sysmon_cpu_util"]);
+    assert!(session.contains("sysmon_cpu_util{"), "{session}");
+    assert!(!session.contains("phase="), "{session}");
+    // A subject is a label beside the phase's, and the phase's series
+    // has the statistics of the samples taken inside it: a phase of a
+    // second and a half sampled four times a second has several.
+    let rss = query(
+        &dir,
+        &[r#"phase_sysmon_proc_rss_bytes_max{phase="b",proc="nmbrs"}"#],
+    );
+    assert!(value(&rss, r#"phase="b""#) > 0.0, "{rss}");
+    let seen = query(&dir, &[r#"phase_sysmon_ram_util_count{phase="a"}"#]);
+    assert!(value(&seen, r#"phase="a""#) >= 3.0, "{seen}");
+}
+
+/// Without `sysmon_phases` no phase family is written.
+#[test]
+fn no_phase_family_is_written_unless_asked_for() {
+    let dir = sandbox("no-per-phase");
+    let (printed, ok) = run(&dir, TWO_PHASES, &["sysmon=cpu", "sysmon_interval=0.25"]);
+    assert!(ok, "{printed}");
+    let cpu = query(&dir, &["phase_sysmon_cpu_util"]);
+    assert!(!cpu.contains("phase_sysmon_cpu_util{"), "{cpu}");
+}
+
+#[test]
+fn sysmon_phases_is_on_or_off() {
+    let dir = sandbox("phases-value");
+    let (printed, ok) = run(&dir, TWO_PHASES, &["sysmon=cpu", "sysmon_phases=yes"]);
+    assert!(!ok, "the workload ran:\n{printed}");
     assert!(
-        own.contains("result_success is recorded by a phase"),
-        "{own}"
+        printed.contains("sysmon_phases: expected `on` or `off`, got 'yes'"),
+        "{printed}"
     );
 }
 

@@ -39,6 +39,7 @@ fn rambw_without_resctrl_aborts_with_instructions() {
         membw_peak_bytes_per_s: Some(100e9),
         procs: Vec::new(),
         cgroups: Vec::new(),
+        per_phase: false,
     };
     if std::path::Path::new("/sys/fs/resctrl/mon_data").exists() {
         // Host actually has resctrl — the gate passes instead; nothing
@@ -66,6 +67,7 @@ fn rambw_without_a_peak_reference_aborts() {
         membw_peak_bytes_per_s: None,
         procs: Vec::new(),
         cgroups: Vec::new(),
+        per_phase: false,
     };
     let err = check_rambw_requirements(&config).unwrap_err();
     assert!(
@@ -83,6 +85,7 @@ fn no_rambw_no_requirements() {
         membw_peak_bytes_per_s: None,
         procs: Vec::new(),
         cgroups: Vec::new(),
+        per_phase: false,
     };
     assert!(check_rambw_requirements(&config).is_ok());
 }
@@ -108,6 +111,7 @@ fn any_downgrades_rambw_with_an_announced_reason() {
         membw_peak_bytes_per_s: None,
         procs: Vec::new(),
         cgroups: Vec::new(),
+        per_phase: false,
     };
     let (cats, skipped) = resolve_any(&config);
     if !platform_supported() {
@@ -143,6 +147,7 @@ fn procs_without_the_proc_category_are_refused() {
         membw_peak_bytes_per_s: None,
         procs: process::parse_procs("server:1").unwrap(),
         cgroups: Vec::new(),
+        per_phase: false,
     };
     let err = check_requirements(&config).unwrap_err();
     assert!(err.contains("add `proc` to `sysmon=`"), "{err}");
@@ -161,6 +166,7 @@ fn cgroups_without_the_cgroup_category_are_refused() {
         membw_peak_bytes_per_s: None,
         procs: Vec::new(),
         cgroups: cgroup::parse_cgroups("node:system.slice").unwrap(),
+        per_phase: false,
     };
     let err = check_requirements(&config).unwrap_err();
     assert!(err.contains("add `cgroup` to `sysmon=`"), "{err}");
