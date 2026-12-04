@@ -502,6 +502,7 @@ impl ActivityMetrics {
 
         component.set_dynamic_capture(Arc::new(ActivityMetricsDynamic {
             metrics: self.clone(),
+            base: component.effective_labels().clone(),
             prev_counters: std::sync::Mutex::new(std::collections::HashMap::new()),
         }));
         Ok(())
@@ -853,6 +854,11 @@ fn chip_display_label(name: &str) -> &str {
 /// component instrument registry.
 struct ActivityMetricsDynamic {
     metrics: Arc<ActivityMetrics>,
+    /// The phase component's effective labels. A dispenser's own
+    /// metrics name only what the adapter knows (`dir="data"`); these
+    /// are added so each series also says which session and phase it
+    /// belongs to, as every other series of the phase does.
+    base: Labels,
     /// Per-counter previous-value baseline for delta emission on
     /// the `drain=true` path. Keyed by `counter.labels().identity_hash()`.
     /// Mirrors the per-component baseline that `Component` keeps for
@@ -898,8 +904,8 @@ impl nmbrs_metrics::component::DynamicCapture for ActivityMetricsDynamic {
         }
 
         // Adapter-specific metrics from each registered dispenser.
-        // Passthrough — the adapter decides delta vs. absolute
-        // semantics for its own metrics.
+        // The adapter decides delta vs. absolute semantics for its
+        // own metrics; its labels refine the phase's.
         if let Some(ref disps) = *self
             .metrics
             .dispensers
@@ -916,7 +922,8 @@ impl nmbrs_metrics::component::DynamicCapture for ActivityMetricsDynamic {
                         MetricValue::Info(_) => MetricType::Info,
                         MetricValue::StateSet(_) => MetricType::StateSet,
                     };
-                    out.insert_metric(family, mtype, metric_labels, value, now);
+                    let labels = self.base.extend(&metric_labels);
+                    out.insert_metric(family, mtype, labels, value, now);
                 }
             }
         }

@@ -63,9 +63,39 @@ use crate::scope_kernel::ScopeKernel;
 pub fn build_workload_params_kernel(
     params: &HashMap<String, String>,
 ) -> Result<ScopeKernel, String> {
+    check_param_names(params.keys())?;
     let source = render_workload_params_source(params);
     crate::bindings::compile_scope_kernel(&source, &Default::default())
         .map_err(|e| format!("workload params kernel: {e}\n--- generated source ---\n{source}"))
+}
+
+/// Refuse a workload param whose name cannot be a binding's, naming
+/// the first such in sorted order and the name to write.
+///
+/// A param is a binding, so its name must be one a binding can have.
+/// It is said here by name: the compiler would report a line and
+/// column of generated source instead.
+pub fn check_param_names<'a>(names: impl Iterator<Item = &'a String>) -> Result<(), String> {
+    let mut unnameable: Vec<&String> = names.filter(|name| !is_binding_name(name)).collect();
+    unnameable.sort();
+    match unnameable.first() {
+        None => Ok(()),
+        Some(name) => Err(format!(
+            "workload param `{name}` cannot be named that: a param's name is letters, \
+             digits and `_`, and does not start with a digit (write `{}`)",
+            name.replace(|c: char| !(c.is_ascii_alphanumeric() || c == '_'), "_")
+        )),
+    }
+}
+
+/// True when `name` can be the name of a binding: an ASCII letter or
+/// `_`, then letters, digits and `_`.
+fn is_binding_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Render the Polydat source for the workload-params kernel. Public
@@ -191,6 +221,20 @@ fn is_polydat_array_literal(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A param whose name cannot be a binding's is refused by name,
+    /// with the name to write.
+    #[test]
+    fn a_param_that_cannot_be_named_is_refused_by_name() {
+        let Err(err) = build_workload_params_kernel(&h(&[("rate", "5"), ("warm-up", "1")])) else {
+            panic!("a hyphenated name was accepted");
+        };
+        assert_eq!(
+            err,
+            "workload param `warm-up` cannot be named that: a param's name is letters, \
+             digits and `_`, and does not start with a digit (write `warm_up`)"
+        );
+    }
 
     fn h(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs

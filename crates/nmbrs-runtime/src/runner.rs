@@ -2102,6 +2102,8 @@ async fn run_execution(
             ));
         }
 
+        crate::params::check_param_names(workload.declared_params.iter())?;
+
         let referenced = collect_param_references(&workload);
         let adapter_params: std::collections::HashSet<&'static str> =
             registered_adapter_params().into_iter().collect();
