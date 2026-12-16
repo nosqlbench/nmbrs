@@ -107,10 +107,32 @@ SRD-115 §4.8 is amended:
 - **A response with zero rows still passes.** It returned no row, so it
   returned no row the predicate excludes.
 
-## 6. Not in this record
+### 5a. Relevancy
 
-- A relevancy score on a cycle with no response (recall reads it as a
-  miss).
-- The optimizer's settle and servo scoring of a window with no data as
-  0.0.
-- `checkpoint.verify`, which is parsed and not run.
+A cycle with no response records no relevancy score. Scoring it would
+read the absent result as a miss. The cycle is a failed validation, or
+not evaluated on an op that declares an empty success. A response with
+zero rows is scored as usual: the target returned nothing, and that is
+a miss.
+
+## 6. The optimizer's settled objective
+
+A settled objective (SRD-86 §"Settling via the cadence pulse") has no
+value until a pulse produces one. An objective reading that is `None`,
+NaN or not numeric is held as no data, never read as 0.0. At completion:
+
+- a grid or search coordinate whose objective has no value is refused
+  ("produced no value"), as a coordinate-function objective already
+  was;
+- a servo setting whose settle ended with no value stops the servo,
+  naming the coordinate.
+
+A score of 0.0 for a window with no data could have won a maximizing
+search.
+
+## 7. `checkpoint.verify`
+
+`checkpoint.verify` (SRD-44) had the same shape: it was parsed and
+documented, and resume never ran it, so a phase declaring it was
+skipped without the check. It is removed, and a `verify:` key under
+`checkpoint:` is refused at load.

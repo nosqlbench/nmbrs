@@ -9,6 +9,13 @@
 > system's behaviour for an arbitrary new workload + resume
 > situation.
 
+> **`checkpoint.verify` was removed (2026-12-16).** Resume never ran
+> it, so this memo's `verify:` blocks, the `verify:` on phase 3
+> section, and Scenario E describe behaviour that never existed. A
+> `verify:` key under `checkpoint:` is now refused at load
+> ([SRD 44](../44_workload_checkpointing.md) §"Sub-properties"). Read
+> those passages as a design that was not built.
+
 ## The example workload
 
 A simplified vector-search workload — one CQL adapter, two
@@ -306,6 +313,8 @@ planner classifies:
 
 ### `verify:` on phase 3
 
+> Not built: `checkpoint.verify` was removed (see the note at the top).
+
 Phase 3 declares `verify:`. Resume planner runs the verify op
 *before* deciding to skip — but in this case the saved status
 is Failed, not Completed, so verify isn't even consulted. The
@@ -430,6 +439,8 @@ operator already paid for.
 ---
 
 ## Scenario E — external state lost; verify catches it
+
+> Not built: `checkpoint.verify` was removed (see the note at the top).
 
 Scenario A's run completed. Days pass. The operator drops the
 `bench` keyspace manually (or another team wiped the test

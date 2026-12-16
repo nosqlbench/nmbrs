@@ -207,6 +207,6 @@ give the parent in the path: `--session-path=/data/runs/SESSION`.
 ## See also
 
 - SRD-45 — Sessions (authoritative)
-- SRD-44 — Workload checkpointing (resume / skip / verify)
+- SRD-44 — Workload checkpointing (resume / skip)
 - `docs/guide/polydat_purity.md` — when to mark wires `volatile`
   to keep their values out of resume identity

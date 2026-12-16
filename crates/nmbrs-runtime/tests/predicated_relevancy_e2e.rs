@@ -481,6 +481,22 @@ async fn a_row_without_its_key_fails_admission() {
     assert!(message.contains("row 1 has no `key` field"), "{message}");
 }
 
+/// No response is not a miss: no recall score is recorded for it, and
+/// the cycle is a failed validation (SRD-125 §5a).
+#[tokio::test]
+async fn no_response_is_not_scored_as_a_miss() {
+    let op = probe(serde_json::json!({ "relevancy": {
+        "actual": "key", "expected": "ground_truth", "k": 5,
+        "functions": ["recall"],
+    }}));
+    let (wrapped, metrics) = wrap_target(Arc::new(Replies(None)), &op).unwrap();
+    let query = CycleValues::query(&[3, 7], &[3, 7]);
+    run(&wrapped, &query).await.expect("not strict");
+    let (n, _) = scores(&metrics, "recall");
+    assert_eq!(n, 0, "no score for a cycle with no response");
+    assert_eq!((metrics.passed(), metrics.failed()), (0, 1));
+}
+
 /// Zero rows returned no row the predicate excludes.
 #[tokio::test]
 async fn zero_rows_pass_admission() {

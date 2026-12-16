@@ -742,8 +742,26 @@ impl OpDispenser for ValidatingDispenser {
                 None => None,
             };
 
-            // Phase 2: Relevancy metrics
-            if let Some(config) = &self.relevancy {
+            // Phase 2: Relevancy metrics. With no response there is
+            // nothing to score (SRD-125 §5a): no score is recorded, which
+            // would read the absent result as a miss, and the cycle fails
+            // or, on an op that declares an empty success, is not
+            // evaluated.
+            let relevancy = match (&self.relevancy, &result.body) {
+                (Some(_), None) if self.succeeds_without_response => {
+                    not_evaluated = true;
+                    None
+                }
+                (Some(_), None) => {
+                    failed_assertions.push(format!(
+                        "relevancy: cycle {cycle}: the op returned no response, so it \
+                         could not be scored"
+                    ));
+                    None
+                }
+                (config, _) => config.as_ref(),
+            };
+            if let Some(config) = relevancy {
                 let actual_ordered = Self::actual_values(
                     &result,
                     ctx,

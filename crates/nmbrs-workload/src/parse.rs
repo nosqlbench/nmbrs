@@ -5148,7 +5148,6 @@ phases:
         let cp = parse_checkpoint_field("checkpoint: idempotent").expect("present");
         assert!(cp.idempotent);
         assert!(cp.hashed);
-        assert!(cp.verify.is_none());
     }
 
     #[test]
@@ -5159,7 +5158,6 @@ phases:
         // the disabled state is about skip eligibility, not
         // about the hash field.
         assert!(cp.hashed);
-        assert!(cp.verify.is_none());
     }
 
     #[test]
@@ -5209,20 +5207,17 @@ phases:
             .expect("present");
         assert!(cp.idempotent);
         assert!(!cp.hashed);
-        assert!(cp.verify.is_none());
     }
 
+    /// `verify:` under `checkpoint:` is refused: resume never ran it, so a
+    /// phase declaring one would be skipped without the check (SRD-44).
     #[test]
-    fn checkpoint_full_form_with_verify() {
-        let cp = parse_checkpoint_field(
-            "checkpoint:\n  idempotent: true\n  verify:\n    raw: 'SELECT 1'\n    poll: assert_one",
-        )
-        .expect("present");
-        assert!(cp.idempotent);
-        assert!(cp.hashed); // default
-        let v = cp.verify.expect("verify body");
-        assert_eq!(v.get("raw").and_then(|x| x.as_str()), Some("SELECT 1"));
-        assert_eq!(v.get("poll").and_then(|x| x.as_str()), Some("assert_one"));
+    fn checkpoint_verify_is_refused() {
+        let v = serde_json::json!({"idempotent": true, "verify": {"raw": "SELECT 1"}});
+        let err = serde_json::from_value::<crate::model::Checkpoint>(v)
+            .expect_err("refused")
+            .to_string();
+        assert!(err.contains("`verify:` is not supported"), "{err}");
     }
 
     #[test]

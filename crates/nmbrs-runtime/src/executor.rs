@@ -3371,7 +3371,7 @@ pub(crate) fn source_next(
 
 /// A stable per-coordinate key (per-axis display value) for matching an
 /// optimizer-produced coordinate back to its enumerated `IterationStep`.
-fn coord_key(coord: &crate::optimize::Coord) -> String {
+pub(crate) fn coord_key(coord: &crate::optimize::Coord) -> String {
     coord
         .iter()
         .map(|v| v.to_string())
@@ -6753,7 +6753,9 @@ async fn run_phase_inner(
     if let Some(h) = &settle {
         // Volatile objective: the one-shot read cannot capture it. Use
         // the windowed value settled (or last-smoothed) across the run.
-        ctx.optimize_objective_value = Some(h.register.load().value);
+        // `None` when no pulse produced data: the coordinate has no
+        // score, and the search refuses it rather than reading 0.0.
+        ctx.optimize_objective_value = h.register.load().value;
     } else if !stopped
         && let (Some(obj), Some(parent), Some(phase_kernel)) = (
             ctx.optimize_objective.clone(),

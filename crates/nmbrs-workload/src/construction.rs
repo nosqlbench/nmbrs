@@ -918,11 +918,6 @@ pub static CONTINUE_IF_ELEMENTS: &[ElementSpec] = &[
 pub static CHECKPOINT_ELEMENTS: &[ElementSpec] = &[
     el("idempotent", &[Form::Bool], "prereq-class skip eligibility"),
     el("hashed", &[Form::Bool], "provenance hashing toggle"),
-    el(
-        "verify",
-        &[Form::FreeMap],
-        "verify op-template body run before Skip",
-    ),
 ];
 
 pub static OPTIMIZE_ELEMENTS: &[ElementSpec] = &[

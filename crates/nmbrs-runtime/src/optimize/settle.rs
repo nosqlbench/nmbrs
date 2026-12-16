@@ -53,38 +53,31 @@ use crate::phase_outcome::Outcome;
 
 /// Convert a pulled objective wire to f64 with the same numeric
 /// coercion as `read_objective_at_completion` (F64 as-is, U64 widened,
-/// Bool 0/1); a non-numeric objective reads as 0.0 (the
-/// volatile-objective gate upstream only admits numeric readers).
-fn objective_to_f64(v: &Value) -> f64 {
+/// Bool 0/1). An objective that read nothing (`None`, or anything not
+/// numeric) has no value: it is held like a NaN "no data" reading,
+/// never scored as 0.0.
+fn objective_to_f64(v: &Value) -> Option<f64> {
     match v {
-        Value::F64(f) => *f,
-        Value::U64(u) => *u as f64,
-        Value::Bool(b) if *b => 1.0,
-        _ => 0.0,
+        Value::F64(f) if !f.is_nan() => Some(*f),
+        Value::U64(u) => Some(*u as f64),
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        _ => None,
     }
 }
 
 /// The latest reading a [`SettleInterpreter`] publishes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct SettleReading {
     /// The stabilized objective value — `stability`'s `stable_value`
     /// output (the median of the recent window). This is what the
-    /// phase executor reads as the objective at completion.
-    pub value: f64,
+    /// phase executor reads as the objective at completion. `None`
+    /// until a pulse produced a value: a run whose objective never read
+    /// data has no score, never 0.0.
+    pub value: Option<f64>,
     /// Whether the signal reached steady state on the latest pulse.
     pub stable: bool,
     /// Count of pulses delivered so far (viability / diagnostics).
     pub pulses: u64,
-}
-
-impl Default for SettleReading {
-    fn default() -> Self {
-        Self {
-            value: 0.0,
-            stable: false,
-            pulses: 0,
-        }
-    }
 }
 
 /// Per-pulse interpreter of objective settling. See the module docs.
@@ -165,7 +158,7 @@ impl SettleInterpreter {
             .expect("settle kernel refused its vec_f64 `samples` extern");
         // `stability` answers `None` on both outputs for an empty window,
         // which has no median: no verdict is not stable, and no level is
-        // NaN, the settle loop's "no data", never a 0.
+        // no value, never a 0.
         let stable = self
             .kernel
             .pull(&self.stable_wire)
@@ -175,7 +168,7 @@ impl SettleInterpreter {
             .kernel
             .pull(&self.value_wire)
             .try_as_f64()
-            .unwrap_or(f64::NAN);
+            .filter(|v| !v.is_nan());
 
         let reading = SettleReading {
             value,
@@ -293,7 +286,7 @@ impl PulseEvaluator for SettleEvaluator {
                 }
             }
         }
-        let obj = objective_to_f64(&self.objective.pull(&self.objective_wire));
+        let obj = objective_to_f64(&self.objective.pull(&self.objective_wire)).unwrap_or(f64::NAN);
         // SRD-89 — a NaN objective is a windowed metric reading **no data** (an
         // empty `rate(...[W])` lookback — see `nodes::no_data_value`), distinct
         // from a real 0. HOLD on it: do not feed the stability detector (a
@@ -573,9 +566,20 @@ mod tests {
         }
         assert!(last.stable, "a steady value settles");
         assert!(
-            (i.register().load().value - 5.0).abs() < 1e-9,
+            (i.register().load().value.expect("a value") - 5.0).abs() < 1e-9,
             "register holds the steady level"
         );
+    }
+
+    /// Before any pulse produced data the register holds no value, so
+    /// a coordinate whose objective never read data has no score, never
+    /// 0.0 (which a maximizing search could pick).
+    #[test]
+    fn the_register_has_no_value_until_a_pulse_produces_one() {
+        assert_eq!(settle_interp().register().load().value, None);
+        assert_eq!(objective_to_f64(&Value::None), None);
+        assert_eq!(objective_to_f64(&Value::F64(f64::NAN)), None);
+        assert_eq!(objective_to_f64(&Value::U64(3)), Some(3.0));
     }
 
     #[test]
@@ -600,7 +604,7 @@ mod tests {
         assert_eq!(o.disposition, Disposition::Interrupted);
         assert_eq!(o.validity, Validity::Succeeded);
         assert!(
-            (reg.load().value - 5.0).abs() < 1e-9,
+            (reg.load().value.expect("a value") - 5.0).abs() < 1e-9,
             "settled register reads 5.0"
         );
     }

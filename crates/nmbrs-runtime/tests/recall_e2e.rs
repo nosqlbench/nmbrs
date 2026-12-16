@@ -421,11 +421,12 @@ async fn zero_recall_when_column_name_does_not_match() {
 }
 
 #[tokio::test]
-async fn zero_recall_when_body_is_empty() {
-    // A query that returns no rows (body=None): recall must be 0.0
-    // and the pipeline should not crash or emit misleading scores.
-    struct NoBodyDispenser;
-    impl OpDispenser for NoBodyDispenser {
+async fn zero_recall_when_no_rows_are_returned() {
+    // A query that returns no rows is a response of zero rows
+    // (SRD-125 N1): recall must be 0.0, a miss, and the pipeline
+    // should not crash or emit misleading scores.
+    struct NoRowsDispenser;
+    impl OpDispenser for NoRowsDispenser {
         fn execute<'a>(
             &'a self,
             _cycle: u64,
@@ -435,7 +436,9 @@ async fn zero_recall_when_body_is_empty() {
         > {
             Box::pin(async move {
                 Ok(OpResult {
-                    body: None,
+                    body: Some(Box::new(nmbrs_runtime::adapter::JsonBody(
+                        serde_json::json!([]),
+                    ))),
                     skipped: false,
                 })
             })
@@ -444,7 +447,7 @@ async fn zero_recall_when_body_is_empty() {
 
     let program = make_gt_program();
     let template = make_template_with_relevancy(10);
-    let inner: Arc<dyn OpDispenser> = Arc::new(NoBodyDispenser);
+    let inner: Arc<dyn OpDispenser> = Arc::new(NoRowsDispenser);
     let (validated, vm, plan) = wrap_with_relevancy(inner, &template);
 
     let pulls = pulls_with_gt_string(&program, &plan, "[1,2,3]");
@@ -456,6 +459,6 @@ async fn zero_recall_when_body_is_empty() {
     validated.execute(0, &ctx).await.expect("ok");
 
     let (count, mean) = snapshot_mean(&vm, "recall");
-    assert_eq!(count, 1, "empty-body should still record a score");
-    assert_eq!(mean, 0.0, "empty body → recall=0.0");
+    assert_eq!(count, 1, "zero rows still record a score");
+    assert_eq!(mean, 0.0, "zero rows → recall=0.0");
 }

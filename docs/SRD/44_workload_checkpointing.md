@@ -59,10 +59,6 @@ phases:
     checkpoint:                  # full form
       idempotent: true
       hashed: true
-      verify:
-        raw: "SELECT count(*) FROM system_schema.tables WHERE keyspace_name = '{keyspace}'"
-        poll: assert_nonempty
-        timeout_ms: 5000
 
   destructive_setup:
     checkpoint: none             # explicit "considered, decided no"
@@ -90,7 +86,13 @@ write.
 |-----|---------|---------|
 | `idempotent` | `true` | Marks this phase as skip-eligible. Setting `false` is equivalent to `checkpoint: none`. |
 | `hashed` | `true` | When true, phase identity verification includes a hash of the phase's compiled program. Resume refuses to skip a phase whose hash differs from the saved one. Setting `false` opts the operator into "trust the structural identity tuple alone" — see §"Phase identity". |
-| `verify` | unset | An op-template body that resume runs to confirm "this phase actually is complete in the live system" before honouring the saved status. Reuses the existing op-template grammar; composes with SRD-32 wrappers and SRD-03 status-determination invariants. Verify failure causes the phase to re-run from scratch. |
+
+`verify:` was once listed here, as an op resume would run against the
+live system before honouring a saved status. Resume never ran it, so a
+phase declaring one was skipped without the check. It was removed on
+2026-12-16, and a `verify:` key under `checkpoint:` is now refused at
+load. A phase whose external state can be lost between invocations
+should not declare `checkpoint:`.
 
 ### No workload-level default
 
@@ -580,8 +582,6 @@ I2 carries through the rest of the design:
   `checkpoint: idempotent` for its whole body or not at all.
   There is no "skip the first 1000 cycles but redo the last
   200" construct.
-- **The `verify:` op** (when present) certifies the whole
-  phase, not a partial range of it.
 - **Hash identity** is per-phase, hashing the compiled
   program for the phase as a unit.
 - **Error-handler `errors:` rules** apply to the phase as a
@@ -808,7 +808,7 @@ table is a verification of the rule, not a list of exceptions.
   for an example workload at every level.
 - [SRD 03](03_error_handling.md) §"Status-Determination
   Invariant" — the fail-fast contract for fixture-verification
-  ops, of which `verify:` blocks are an instance.
+  ops.
 - [SRD 32](32_wrappers.md) §"Phase-execution wrappers" — the
   wrapper-architecture extension that the `ResumeSkipPhaseExecutor`
   attaches to.

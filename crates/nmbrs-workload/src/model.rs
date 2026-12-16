@@ -1229,7 +1229,7 @@ pub struct WorkloadPhase {
     pub iter_scope: Option<String>,
     /// Summary report configuration for this phase.
     /// Checkpoint declaration: skip-on-resume eligibility plus
-    /// optional sub-properties (hashing, verify op). `None` =
+    /// optional sub-properties (hashing). `None` =
     /// no declaration = phase always re-runs on resume. See
     /// SRD-44 §"Eligibility — `checkpoint:` per-phase declaration".
     ///
@@ -1585,16 +1585,16 @@ pub struct PhasePollSpec {
 /// Per-phase checkpoint declaration. Three legal forms in YAML:
 ///
 /// - `checkpoint: idempotent` — short form, equivalent to
-///   `Checkpoint { idempotent: true, hashed: true, verify: None }`.
+///   `Checkpoint { idempotent: true, hashed: true }`.
 /// - `checkpoint: none` (or `false`, or `no`) — explicitly not
 ///   skip-eligible. Equivalent to no declaration; the phase
 ///   always re-runs on resume.
-/// - `checkpoint: { idempotent: true, hashed: true, verify: ... }`
+/// - `checkpoint: { idempotent: true, hashed: true }`
 ///   — full mapping form with sub-properties.
 ///
 /// See SRD-44 §"Forms" and §"Sub-properties" for the full
-/// contract. The `Default` is "skip-eligible with hashing on,
-/// no verify" — what the short form `idempotent` produces.
+/// contract. The `Default` is "skip-eligible with hashing on" —
+/// what the short form `idempotent` produces.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Checkpoint {
     /// Marks this phase as skip-eligible on resume. `false`
@@ -1608,16 +1608,6 @@ pub struct Checkpoint {
     /// status. `false` is the operator opt-out — "trust
     /// structural identity (yaml_path + coords) alone".
     pub hashed: bool,
-    /// Optional verify op-template body. When present, the
-    /// resume planner runs this op against the live system
-    /// before classifying the phase as Skip; verify failure
-    /// reclassifies to re-run with wholesale purge.
-    /// Currently typed as a generic YAML value — the runtime
-    /// re-parses it through the op-template grammar so the
-    /// existing pipeline (SRD-32 wrappers, SRD-03 status-
-    /// determination invariants) governs the verify
-    /// execution.
-    pub verify: Option<serde_json::Value>,
 }
 
 impl Default for Checkpoint {
@@ -1625,7 +1615,6 @@ impl Default for Checkpoint {
         Self {
             idempotent: true,
             hashed: true,
-            verify: None,
         }
     }
 }
@@ -1657,7 +1646,6 @@ impl<'de> serde::Deserialize<'de> for Checkpoint {
                     "none" => Ok(Checkpoint {
                         idempotent: false,
                         hashed: true,
-                        verify: None,
                     }),
                     "true" | "false" => Err(E::custom(format!(
                         "checkpoint: {s} is not a checkpoint form; \
@@ -1692,25 +1680,29 @@ impl<'de> serde::Deserialize<'de> for Checkpoint {
             {
                 let mut idempotent = true;
                 let mut hashed = true;
-                let mut verify: Option<serde_json::Value> = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "idempotent" => idempotent = map.next_value::<bool>()?,
                         "hashed" => hashed = map.next_value::<bool>()?,
-                        "verify" => verify = Some(map.next_value::<serde_json::Value>()?),
+                        // SRD-44: resume never ran a verify op, so a phase
+                        // declaring one was skipped unchecked. Refused by
+                        // name rather than accepted and ignored.
+                        "verify" => {
+                            return Err(serde::de::Error::custom(
+                                "checkpoint: `verify:` is not supported; resume does \
+                                 not run a verify op, so the phase would be skipped \
+                                 without the check. Remove it",
+                            ));
+                        }
                         other => {
                             return Err(serde::de::Error::custom(format!(
                                 "checkpoint: unknown key '{other}'; \
-                                 expected 'idempotent', 'hashed', or 'verify'"
+                                 expected 'idempotent' or 'hashed'"
                             )));
                         }
                     }
                 }
-                Ok(Checkpoint {
-                    idempotent,
-                    hashed,
-                    verify,
-                })
+                Ok(Checkpoint { idempotent, hashed })
             }
         }
         deserializer.deserialize_any(CheckpointVisitor)

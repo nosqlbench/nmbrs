@@ -208,7 +208,22 @@ pub async fn servo(
                 if handle.outcome.load().is_some() {
                     let v = handle.register.load().value;
                     reporter.unsubscribe(handle.subscriber);
-                    break v;
+                    match v {
+                        Some(v) => break v,
+                        // No pulse produced data at this setting: it has
+                        // no score, and 0.0 would be a score a maximizing
+                        // search could pick.
+                        None => {
+                            err = Some(format!(
+                                "optimizer objective '{}' read no data at coordinate \
+                                 [{}] before its settle ended; a setting with no \
+                                 objective value cannot be scored",
+                                spec.objective,
+                                crate::executor::coord_key(&coord),
+                            ));
+                            break 'outer;
+                        }
+                    }
                 }
                 tokio::time::sleep(SETTLE_POLL).await;
             };
