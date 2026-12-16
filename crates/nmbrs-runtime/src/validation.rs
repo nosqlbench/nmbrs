@@ -20,6 +20,7 @@ use crate::adapter::{ExecutionError, OpDispenser, OpResult, WrappingDispenser};
 use crate::relevancy::{self, RelevancyFn};
 use crate::wires::WireSource;
 use crate::wrapper_registry::{WrapperName, WrapperRegistration, WrapperSubject};
+use nmbrs_workload::op_verify::VerifyClause;
 
 /// SRD-32a wrapper name for the validation layer. Exposed at
 /// the module level so other wrappers' `forbids_outer` /
@@ -160,106 +161,6 @@ pub struct RelevancyConfig {
     pub functions: Vec<RelevancyFn>,
 }
 
-/// A single field assertion from a `verify:` block.
-#[derive(Debug, Clone)]
-pub struct AssertionSpec {
-    /// Field name to check in the result.
-    pub field: String,
-    /// The predicate to apply.
-    pub predicate: AssertionPredicate,
-}
-
-/// Predicate for field assertion checks.
-#[derive(Debug, Clone)]
-pub enum AssertionPredicate {
-    /// Field must equal this value (string comparison).
-    Eq(String),
-    /// Field must not be null/absent.
-    NotNull,
-    /// Field must be null/absent.
-    IsNull,
-    /// Numeric: field >= threshold.
-    Gte(f64),
-    /// Numeric: field <= threshold.
-    Lte(f64),
-    /// String: field contains substring.
-    Contains(String),
-    /// A numeric bound (`gte:` / `lte:`) whose value is not a number.
-    ///
-    /// Carried rather than dropped, and ALWAYS fails: the previous
-    /// `as_f64().unwrap_or(0.0)` silently turned `lte: "5"` — or any
-    /// unresolved placeholder — into `<= 0`, which then failed against
-    /// perfectly good data with a message quoting a threshold the author
-    /// never wrote. A bound nobody can evaluate must say so, not pick zero.
-    MalformedBound { key: String, raw: String },
-    /// Body-level: result must contain at least N rows
-    /// (`element_count() >= N`). Use to make a SELECT
-    /// failsafe — empty result sets surface as a hard error
-    /// instead of silently passing per-row assertions vacuously.
-    /// Field name is ignored for this predicate.
-    MinRows(u64),
-}
-
-impl AssertionSpec {
-    /// Check this assertion against a result.
-    pub fn check(&self, result: &OpResult) -> bool {
-        // Body-level predicates are evaluated against the result's
-        // shape rather than a per-row field value. Handled before
-        // field extraction.
-        if let AssertionPredicate::MinRows(n) = &self.predicate {
-            let row_count = result.body.as_ref().map(|b| b.element_count()).unwrap_or(0);
-            return row_count >= *n;
-        }
-
-        let json = match &result.body {
-            Some(body) => body.to_json(),
-            // No body at all. A field predicate constrains the VALUE of
-            // something in the response, so with no response it is vacuous —
-            // it passes rather than failing. A succeeding op that returns
-            // nothing (HTTP 204, or `on_timeout: accept`, where the server is
-            // still working and the poll layer is the real observer) must not
-            // be failed by a `field: status, eq: 200` clause that was written
-            // to check a body when one arrives.
-            //
-            // Requiring a body is available, but must be ASKED for, and the
-            // two spellings already exist:
-            //   `is: not_null`  — this field must be present
-            //   `min_rows: 1`   — the result must carry at least one row
-            // Both of those constrain PRESENCE, not value, so both still fail
-            // here. That is the whole distinction: value predicates go quiet
-            // when there is nothing to read; presence predicates are exactly
-            // the ones that shouldn't.
-            None => {
-                return !matches!(
-                    self.predicate,
-                    AssertionPredicate::NotNull | AssertionPredicate::MalformedBound { .. }
-                );
-            }
-        };
-
-        let field_val = extract_field_from_json(&json, &self.field);
-
-        match &self.predicate {
-            AssertionPredicate::NotNull => field_val.is_some(),
-            AssertionPredicate::IsNull => field_val.is_none(),
-            AssertionPredicate::Eq(expected) => {
-                field_val.is_some_and(|v| json_value_as_string(v) == *expected)
-            }
-            AssertionPredicate::Gte(threshold) => field_val
-                .and_then(|v| v.as_f64())
-                .is_some_and(|v| v >= *threshold),
-            AssertionPredicate::Lte(threshold) => field_val
-                .and_then(|v| v.as_f64())
-                .is_some_and(|v| v <= *threshold),
-            AssertionPredicate::Contains(substr) => {
-                field_val.is_some_and(|v| json_value_as_string(v).contains(substr.as_str()))
-            }
-            AssertionPredicate::MalformedBound { .. } => false,
-            AssertionPredicate::MinRows(_) => unreachable!("MinRows handled in early-return above"),
-        }
-    }
-}
-
 // =========================================================================
 // ValidationMetrics
 // =========================================================================
@@ -333,6 +234,10 @@ pub struct RelevancyLive {
 pub struct ValidationMetrics {
     pub validations_passed: AtomicU64,
     pub validations_failed: AtomicU64,
+    /// Cycles whose `verify:` checks had no response to read, on an op
+    /// that declares it can succeed with none (SRD-124 V3). Neither
+    /// passed nor failed.
+    pub validations_not_evaluated: AtomicU64,
     /// Scored cycles whose ground-truth row held no neighbor at all
     /// (every entry within `k` a sentinel). Such a row has no
     /// attainable recall, so it adds nothing to `recall_attainable`;
@@ -386,6 +291,7 @@ impl ValidationMetrics {
         Self {
             validations_passed: AtomicU64::new(0),
             validations_failed: AtomicU64::new(0),
+            validations_not_evaluated: AtomicU64::new(0),
             relevancy_empty_rows: AtomicU64::new(0),
             relevancy_stats: stats,
             running_aggregates: running,
@@ -398,6 +304,7 @@ impl ValidationMetrics {
         Self {
             validations_passed: AtomicU64::new(0),
             validations_failed: AtomicU64::new(0),
+            validations_not_evaluated: AtomicU64::new(0),
             relevancy_empty_rows: AtomicU64::new(0),
             relevancy_stats: HashMap::new(),
             running_aggregates: HashMap::new(),
@@ -445,6 +352,12 @@ impl ValidationMetrics {
         self.validations_failed.load(Ordering::Relaxed)
     }
 
+    /// Cycles whose checks had no response to read, on an op that
+    /// declares it can succeed with none (SRD-124 V3).
+    pub fn not_evaluated(&self) -> u64 {
+        self.validations_not_evaluated.load(Ordering::Relaxed)
+    }
+
     /// Scored cycles whose ground-truth row held no neighbor.
     pub fn empty_rows(&self) -> u64 {
         self.relevancy_empty_rows.load(Ordering::Relaxed)
@@ -461,7 +374,12 @@ impl ValidationMetrics {
 /// blocks. Zero overhead for templates without validation.
 pub struct ValidatingDispenser {
     inner: Arc<dyn OpDispenser>,
-    assertions: Vec<AssertionSpec>,
+    /// The op's `verify:` checks (SRD-124).
+    checks: Vec<VerifyClause>,
+    /// Whether the op can succeed with no response
+    /// ([`OpDispenser::succeeds_without_response`]): a cycle with none
+    /// is then not evaluated rather than failed (SRD-124 V3).
+    succeeds_without_response: bool,
     relevancy: Option<RelevancyConfig>,
     /// Pre-stripped wire name for the relevancy `expected`
     /// binding. The workload author writes either
@@ -567,7 +485,12 @@ impl ValidatingDispenser {
             }
             resolved
         };
-        let assertions = parse_assertions(template);
+        // SRD-124 V5: placeholders have resolved, so every bound is a
+        // number or the op is refused here, before any cycle runs.
+        let checks = match template.params.get("verify") {
+            Some(block) => nmbrs_workload::op_verify::parse(&template.name, block)?,
+            None => Vec::new(),
+        };
         // Bare wire-name forms in `k:` / `r:` resolve against the same
         // kernel at wrap time, read as a `WireSource` through
         // `KernelWires` (SRD-68 Push 1). There is no per-cycle freshness
@@ -580,7 +503,7 @@ impl ValidatingDispenser {
             nmbrs_workload::boolean::json_bool("strict", v)
         })?;
 
-        if assertions.is_empty() && relevancy.is_none() && admission.is_none() {
+        if checks.is_empty() && relevancy.is_none() && admission.is_none() {
             return Ok((inner, None));
         }
 
@@ -653,8 +576,9 @@ impl ValidatingDispenser {
         };
 
         let wrapper = Arc::new(Self {
+            succeeds_without_response: inner.succeeds_without_response(),
             inner,
-            assertions,
+            checks,
             relevancy,
             expected_wire_name,
             actual_projection,
@@ -760,17 +684,31 @@ impl OpDispenser for ValidatingDispenser {
     > {
         Box::pin(async move {
             let result = self.inner.execute(cycle, ctx).await?;
+            // A skipped op ran nothing to verify; the activity counts it
+            // as a skip (SRD-124 §4).
+            if result.skipped {
+                return Ok(result);
+            }
 
-            // Phase 1: Field assertions. Track failed predicates
-            // so the strict-mode error can say which check failed
-            // (especially helpful for body-level checks like
-            // `min_rows: 1` where the user gets clear feedback that
-            // the result was empty rather than a generic "validation
-            // failed" message).
+            // Phase 1: the `verify:` checks (SRD-124). Each failure is
+            // described, so the strict-mode error says which check failed
+            // and what was there.
             let mut failed_assertions: Vec<String> = Vec::new();
-            for assertion in &self.assertions {
-                if !assertion.check(&result) {
-                    failed_assertions.push(describe_assertion_failure(assertion, &result));
+            let mut not_evaluated = false;
+            if !self.checks.is_empty() {
+                match &result.body {
+                    Some(body) => {
+                        for check in &self.checks {
+                            if !crate::verify_checks::holds(check, body.as_ref()) {
+                                failed_assertions.push(crate::verify_checks::describe_failure(
+                                    check,
+                                    body.as_ref(),
+                                ));
+                            }
+                        }
+                    }
+                    None if self.succeeds_without_response => not_evaluated = true,
+                    None => failed_assertions.push(crate::verify_checks::no_response(&self.checks)),
                 }
             }
 
@@ -1035,7 +973,17 @@ impl OpDispenser for ValidatingDispenser {
             }
             let all_pass = failed_assertions.is_empty();
 
-            if all_pass {
+            if all_pass && not_evaluated {
+                // SRD-124 V3: neither a pass nor a failure.
+                self.metrics
+                    .validations_not_evaluated
+                    .fetch_add(1, Ordering::Relaxed);
+                if let Some(cell) = &cell {
+                    cell.validation()
+                        .validations_not_evaluated
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            } else if all_pass {
                 self.metrics
                     .validations_passed
                     .fetch_add(1, Ordering::Relaxed);
@@ -1073,251 +1021,6 @@ impl OpDispenser for ValidatingDispenser {
 // =========================================================================
 // YAML parsing
 // =========================================================================
-
-/// Render a one-line description of an assertion that failed
-/// against `result`. Used by the strict-mode error message so
-/// the workload author sees exactly which predicate fired,
-/// what the resolved field value was (or why it couldn't be
-/// resolved), AND the body excerpt — without all three the
-/// operator has to manually re-run with logging cranked up
-/// just to figure out what came back.
-///
-/// The body excerpt is suppressed when the body is `None` —
-/// observed_field_repr's "<no body returned by op>" already
-/// communicates that case, and a trailing `; body: <no body>`
-/// duplicates the same signal.
-fn describe_assertion_failure(assertion: &AssertionSpec, result: &OpResult) -> String {
-    let body_tail = match &result.body {
-        Some(_) => format!("; body: {}", body_excerpt(result)),
-        None => String::new(),
-    };
-    let observed_repr = observed_field_repr(&assertion.field, result);
-    match &assertion.predicate {
-        AssertionPredicate::MinRows(n) => {
-            let got = result.body.as_ref().map(|b| b.element_count()).unwrap_or(0);
-            format!("min_rows: expected ≥{n}, got {got}{body_tail}")
-        }
-        AssertionPredicate::Eq(expected) => format!(
-            "field '{}' eq '{}' failed (observed: {observed_repr}){body_tail}",
-            assertion.field, expected
-        ),
-        AssertionPredicate::NotNull => format!(
-            "field '{}' must not be null (observed: {observed_repr}){body_tail}",
-            assertion.field
-        ),
-        AssertionPredicate::IsNull => format!(
-            "field '{}' must be null (observed: {observed_repr}){body_tail}",
-            assertion.field
-        ),
-        AssertionPredicate::Gte(t) => format!(
-            "field '{}' >= {t} failed (observed: {observed_repr}){body_tail}",
-            assertion.field
-        ),
-        AssertionPredicate::MalformedBound { key, raw } => format!(
-            "field '{}': `{key}: {raw}` is not a number — a numeric bound \
-                 must be a number (`{key}: 5`) or a string holding one \
-                 (`{key}: \"5\"`). If that is a `{{placeholder}}`, it did not \
-                 resolve.",
-            assertion.field
-        ),
-        AssertionPredicate::Lte(t) => format!(
-            "field '{}' <= {t} failed (observed: {observed_repr}){body_tail}",
-            assertion.field
-        ),
-        AssertionPredicate::Contains(sub) => format!(
-            "field '{}' contains '{}' failed (observed: {observed_repr}){body_tail}",
-            assertion.field, sub
-        ),
-    }
-}
-
-/// Best-effort description of the observed value of a field.
-/// Returns the JSON-extracted value (string-quoted if it is a
-/// JSON string) when the field is addressable; otherwise a
-/// diagnostic that surfaces *why* the field couldn't be read,
-/// so the operator can tell whether to fix the field name or
-/// the upstream response shape:
-///
-/// - `<no body returned by op — verify clause cannot read
-///   fields>` when the op produced no body at all. Often a
-///   sign the verify clause is structurally wrong for this
-///   op kind (DDL, flush, anything that doesn't return rows).
-/// - `<field absent; body keys: [a, b, c]>` when the body is
-///   a JSON object but doesn't contain the requested field —
-///   shows what IS there so the author can pick a real name.
-/// - `<field absent; body is a JSON array of N elements>`
-///   when the body is an array (`field:` addresses the first
-///   element by convention; if the array is empty there's
-///   nothing to address).
-/// - `<not-json: {short repr}>` when the body parses to a
-///   scalar or non-addressable JSON value (e.g. an HTML error
-///   page or a plain-text response). Shows the first chars
-///   so the operator can recognise the upstream's actual
-///   payload.
-/// - The extracted value otherwise, truncated for log
-///   readability.
-fn observed_field_repr(field: &str, result: &OpResult) -> String {
-    let Some(body) = &result.body else {
-        return "<no body returned by op — verify clause cannot read fields>".to_string();
-    };
-    let json = body.to_json();
-    if let Some(v) = extract_field_from_json(&json, field) {
-        let repr = match v {
-            serde_json::Value::String(s) => format!("\"{s}\""),
-            other => other.to_string(),
-        };
-        return truncate_for_message(&repr, 160);
-    }
-    // Field couldn't be resolved. The "why" guides the fix —
-    // either the field name is wrong (the body has different
-    // keys) or the response shape is wrong (not a structured
-    // JSON object at all).
-    match &json {
-        serde_json::Value::Object(map) => {
-            let keys: Vec<&str> = map.keys().map(|s| s.as_str()).collect();
-            if keys.is_empty() {
-                "<field absent; body is an empty JSON object>".to_string()
-            } else {
-                format!("<field absent; body keys: {keys:?}>")
-            }
-        }
-        serde_json::Value::Array(arr) => {
-            format!(
-                "<field absent; body is a JSON array of {} element{}>",
-                arr.len(),
-                if arr.len() == 1 { "" } else { "s" },
-            )
-        }
-        serde_json::Value::Null => "<field absent; body is JSON null>".to_string(),
-        other => {
-            let short = truncate_for_message(&other.to_string(), 80);
-            format!("<not-json: {short}>")
-        }
-    }
-}
-
-/// A short excerpt of the response body, embedded in
-/// assertion-failure messages so the operator can see what
-/// actually came back. Caller is responsible for skipping the
-/// excerpt when `result.body` is `None` — see
-/// `describe_assertion_failure`.
-fn body_excerpt(result: &OpResult) -> String {
-    let Some(body) = &result.body else {
-        return "<no body>".to_string();
-    };
-    truncate_for_message(&body.to_text(), 512)
-}
-
-/// Truncate a string to `max` chars with an ellipsis tail so
-/// failure messages stay readable. Avoids splitting inside a
-/// UTF-8 codepoint by using `char_indices`.
-fn truncate_for_message(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let cut: String = s.chars().take(max.saturating_sub(1)).collect();
-    format!("{cut}…")
-}
-
-/// Parse `verify:` block from a ParsedOp's params.
-///
-/// Expected YAML structure:
-/// ```yaml
-/// verify:
-///   - field: name
-///     is: not_null
-///   - field: balance
-///     gte: 0
-///   - field: data
-///     eq: "expected_value"
-///   - min_rows: 1     # body-level: result must have ≥1 row
-/// ```
-///
-/// Most predicates target a named field within each result row
-/// and require `field:`. The body-level `min_rows:` predicate is
-/// the exception — it asserts on the result's row count rather
-/// than any specific field, so it has no `field:` key.
-/// A `gte:` / `lte:` threshold, from either a JSON number or a string
-/// holding one.
-///
-/// YAML makes the string form easy to reach by accident — quoting, or a
-/// `{placeholder}` that substitutes to text — and the two spellings plainly
-/// mean the same bound, so both are accepted. What is NOT accepted is
-/// anything else: `None` here becomes a
-/// [`AssertionPredicate::MalformedBound`] that fails loudly, rather than the
-/// old silent `0.0`.
-fn numeric_bound(v: &serde_json::Value) -> Option<f64> {
-    v.as_f64()
-        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-}
-
-fn parse_assertions(template: &nmbrs_workload::model::ParsedOp) -> Vec<AssertionSpec> {
-    let Some(verify) = template.params.get("verify") else {
-        return Vec::new();
-    };
-
-    let Some(items) = verify.as_array() else {
-        return Vec::new();
-    };
-
-    let mut assertions = Vec::new();
-    for item in items {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-
-        // Body-level predicates first: `min_rows: N` doesn't take
-        // a `field:` because it asserts on the body's row count.
-        if let Some(v) = obj.get("min_rows") {
-            let n = v.as_u64().unwrap_or(0);
-            assertions.push(AssertionSpec {
-                field: String::new(), // ignored for MinRows
-                predicate: AssertionPredicate::MinRows(n),
-            });
-            continue;
-        }
-
-        let Some(field) = obj.get("field").and_then(|v| v.as_str()) else {
-            continue;
-        };
-
-        let predicate = if let Some(v) = obj.get("eq") {
-            AssertionPredicate::Eq(json_value_as_string(v))
-        } else if let Some(v) = obj.get("gte") {
-            match numeric_bound(v) {
-                Some(t) => AssertionPredicate::Gte(t),
-                None => AssertionPredicate::MalformedBound {
-                    key: "gte".into(),
-                    raw: json_value_as_string(v),
-                },
-            }
-        } else if let Some(v) = obj.get("lte") {
-            match numeric_bound(v) {
-                Some(t) => AssertionPredicate::Lte(t),
-                None => AssertionPredicate::MalformedBound {
-                    key: "lte".into(),
-                    raw: json_value_as_string(v),
-                },
-            }
-        } else if let Some(v) = obj.get("contains") {
-            AssertionPredicate::Contains(json_value_as_string(v))
-        } else if let Some(v) = obj.get("is") {
-            match v.as_str().unwrap_or("").to_lowercase().as_str() {
-                "not_null" | "notnull" => AssertionPredicate::NotNull,
-                "null" => AssertionPredicate::IsNull,
-                _ => continue,
-            }
-        } else {
-            continue;
-        };
-
-        assertions.push(AssertionSpec {
-            field: field.to_string(),
-            predicate,
-        });
-    }
-    assertions
-}
 
 /// Allowed sub-keys under `relevancy:`. Anything outside this
 /// vocabulary is a hard error — silent acceptance of typos
@@ -1696,48 +1399,9 @@ fn parse_int_array(s: &str) -> Vec<i64> {
         .collect()
 }
 
-/// Extract a field from JSON by name, checking both top-level and row arrays.
-fn extract_field_from_json<'a>(
-    json: &'a serde_json::Value,
-    field: &str,
-) -> Option<&'a serde_json::Value> {
-    match json {
-        serde_json::Value::Object(obj) => obj.get(field).or_else(|| {
-            obj.get("rows")
-                .and_then(|r| r.as_array())
-                .and_then(|rows| rows.first())
-                .and_then(|row| row.get(field))
-        }),
-        serde_json::Value::Array(rows) => rows.first().and_then(|row| row.get(field)),
-        _ => None,
-    }
-}
-
-/// Convert a JSON value to its string representation for comparison.
-fn json_value_as_string(v: &serde_json::Value) -> String {
-    match v {
-        serde_json::Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapter::ResultBody;
-    use std::any::Any;
-
-    #[derive(Debug)]
-    struct JsonBody(serde_json::Value);
-    impl ResultBody for JsonBody {
-        fn to_json(&self) -> serde_json::Value {
-            self.0.clone()
-        }
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-    }
-
     #[test]
     fn parse_int_array_bracket_format() {
         assert_eq!(parse_int_array("[1, 5, 12, 23]"), vec![1, 5, 12, 23]);
@@ -1826,279 +1490,6 @@ mod tests {
             ]
         });
         assert_eq!(extract_indices_from_json(&json, "key"), vec![5, 12]);
-    }
-
-    #[test]
-    fn assertion_not_null() {
-        let result = OpResult {
-            body: Some(Box::new(JsonBody(serde_json::json!({"name": "alice"})))),
-            skipped: false,
-        };
-        let spec = AssertionSpec {
-            field: "name".into(),
-            predicate: AssertionPredicate::NotNull,
-        };
-        assert!(spec.check(&result));
-
-        let spec_missing = AssertionSpec {
-            field: "age".into(),
-            predicate: AssertionPredicate::NotNull,
-        };
-        assert!(!spec_missing.check(&result));
-    }
-
-    #[test]
-    fn assertion_eq() {
-        let result = OpResult {
-            body: Some(Box::new(JsonBody(serde_json::json!({"status": "ok"})))),
-            skipped: false,
-        };
-        let spec = AssertionSpec {
-            field: "status".into(),
-            predicate: AssertionPredicate::Eq("ok".into()),
-        };
-        assert!(spec.check(&result));
-
-        let spec_fail = AssertionSpec {
-            field: "status".into(),
-            predicate: AssertionPredicate::Eq("error".into()),
-        };
-        assert!(!spec_fail.check(&result));
-    }
-
-    #[test]
-    fn assertion_gte() {
-        let result = OpResult {
-            body: Some(Box::new(JsonBody(serde_json::json!({"balance": 42.5})))),
-            skipped: false,
-        };
-        let spec = AssertionSpec {
-            field: "balance".into(),
-            predicate: AssertionPredicate::Gte(0.0),
-        };
-        assert!(spec.check(&result));
-
-        let spec_fail = AssertionSpec {
-            field: "balance".into(),
-            predicate: AssertionPredicate::Gte(100.0),
-        };
-        assert!(!spec_fail.check(&result));
-    }
-
-    #[test]
-    fn assertion_no_body() {
-        let result = OpResult {
-            body: None,
-            skipped: false,
-        };
-        let spec = AssertionSpec {
-            field: "anything".into(),
-            predicate: AssertionPredicate::IsNull,
-        };
-        assert!(spec.check(&result));
-
-        let spec_not_null = AssertionSpec {
-            field: "anything".into(),
-            predicate: AssertionPredicate::NotNull,
-        };
-        assert!(!spec_not_null.check(&result));
-    }
-
-    /// Body whose `element_count()` reflects the number of items
-    /// in a JSON array — exercises body-level predicates like
-    /// `MinRows` that read from `element_count` rather than
-    /// inspecting fields.
-    #[derive(Debug)]
-    struct CountedBody {
-        rows: Vec<serde_json::Value>,
-    }
-    impl ResultBody for CountedBody {
-        fn to_json(&self) -> serde_json::Value {
-            serde_json::Value::Array(self.rows.clone())
-        }
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-        fn element_count(&self) -> u64 {
-            self.rows.len() as u64
-        }
-    }
-
-    #[test]
-    fn assertion_min_rows_passes_when_threshold_met() {
-        let result = OpResult {
-            body: Some(Box::new(CountedBody {
-                rows: vec![
-                    serde_json::json!({"index_name": "vec_idx"}),
-                    serde_json::json!({"index_name": "meta_idx"}),
-                ],
-            })),
-            skipped: false,
-        };
-        let spec = AssertionSpec {
-            field: String::new(),
-            predicate: AssertionPredicate::MinRows(1),
-        };
-        assert!(spec.check(&result));
-
-        let spec_two = AssertionSpec {
-            field: String::new(),
-            predicate: AssertionPredicate::MinRows(2),
-        };
-        assert!(spec_two.check(&result));
-    }
-
-    #[test]
-    fn assertion_min_rows_fails_when_below_threshold() {
-        // Empty array: element_count = 0, MinRows(1) must fail.
-        let result = OpResult {
-            body: Some(Box::new(CountedBody { rows: Vec::new() })),
-            skipped: false,
-        };
-        let spec = AssertionSpec {
-            field: String::new(),
-            predicate: AssertionPredicate::MinRows(1),
-        };
-        assert!(!spec.check(&result));
-
-        // No body at all: element_count defaults to 0 → MinRows(1) fails.
-        let result_none = OpResult {
-            body: None,
-            skipped: false,
-        };
-        assert!(!spec.check(&result_none));
-    }
-
-    #[test]
-    fn parse_assertions_min_rows_from_yaml() {
-        // SRD-40b-shaped failsafe verify form:
-        //   verify:
-        //     - min_rows: 1
-        let mut template = nmbrs_workload::model::ParsedOp::simple("await", "test");
-        template.params.insert(
-            "verify".into(),
-            serde_json::json!([
-                {"min_rows": 1},
-            ]),
-        );
-        let assertions = parse_assertions(&template);
-        assert_eq!(assertions.len(), 1);
-        match &assertions[0].predicate {
-            AssertionPredicate::MinRows(n) => assert_eq!(*n, 1),
-            other => panic!("expected MinRows(1), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn eq_failure_includes_body_and_distinguishes_absent_vs_not_json() {
-        // JSON body that has fields but lacks the one we asked
-        // for: observed reads `<field absent; …>` and lists the
-        // keys that ARE present so the operator can pick a real
-        // field name without re-running the workload.
-        let result = OpResult {
-            body: Some(Box::new(JsonBody(serde_json::json!({
-                "value": null, "request": {"type": "exec"}
-            })))),
-            skipped: false,
-        };
-        let spec = AssertionSpec {
-            field: "status".into(),
-            predicate: AssertionPredicate::Eq("200".into()),
-        };
-        let msg = describe_assertion_failure(&spec, &result);
-        assert!(
-            msg.contains("field absent"),
-            "json-without-field should mark observed as absent, got: {msg}"
-        );
-        assert!(
-            msg.contains("body keys"),
-            "absent message should enumerate present keys, got: {msg}"
-        );
-        assert!(
-            msg.contains("\"value\"") && msg.contains("\"request\""),
-            "key list should include both present keys, got: {msg}"
-        );
-        assert!(msg.contains("body: "), "body excerpt missing: {msg}");
-        assert!(
-            msg.contains("\"request\""),
-            "body excerpt should echo the actual JSON: {msg}"
-        );
-
-        // Plain-text body: observed reads `<not-json: …>` with a
-        // short preview so the operator can recognise the actual
-        // payload (HTML error page, plain-text response, etc.).
-        #[derive(Debug)]
-        struct PlainBody(String);
-        impl ResultBody for PlainBody {
-            fn to_json(&self) -> serde_json::Value {
-                serde_json::Value::String(self.0.clone())
-            }
-            fn as_any(&self) -> &dyn Any {
-                self
-            }
-            fn to_text(&self) -> String {
-                self.0.clone()
-            }
-        }
-        let text_result = OpResult {
-            body: Some(Box::new(PlainBody(
-                "<html><body>404 Not Found</body></html>".into(),
-            ))),
-            skipped: false,
-        };
-        let msg2 = describe_assertion_failure(&spec, &text_result);
-        assert!(
-            msg2.contains("not-json"),
-            "text body should mark observed as not-json, got: {msg2}"
-        );
-        assert!(
-            msg2.contains("404 Not Found"),
-            "body excerpt should include the text: {msg2}"
-        );
-    }
-
-    /// When the op produced no body at all, the message must
-    /// communicate that clearly (not just '<no body>' twice),
-    /// AND must NOT duplicate the same '<no body>' phrase in
-    /// both the observed-field slot and the body excerpt.
-    #[test]
-    fn eq_failure_with_no_body_explains_situation() {
-        let result = OpResult {
-            body: None,
-            skipped: false,
-        };
-        let spec = AssertionSpec {
-            field: "status".into(),
-            predicate: AssertionPredicate::Eq("200".into()),
-        };
-        let msg = describe_assertion_failure(&spec, &result);
-        assert!(
-            msg.contains("no body returned by op"),
-            "no-body case should explain why the field can't be read, got: {msg}"
-        );
-        assert!(
-            !msg.contains("body: "),
-            "no-body case should suppress the redundant body excerpt, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn min_rows_failure_describes_actual_vs_expected() {
-        // Strict-mode error renderer should name the predicate
-        // and the actual count so the user sees "expected ≥1, got 0"
-        // rather than a generic "validation failed".
-        let result = OpResult {
-            body: Some(Box::new(CountedBody { rows: Vec::new() })),
-            skipped: false,
-        };
-        let spec = AssertionSpec {
-            field: String::new(),
-            predicate: AssertionPredicate::MinRows(1),
-        };
-        let msg = describe_assertion_failure(&spec, &result);
-        assert!(msg.contains("min_rows"), "got: {msg}");
-        assert!(msg.contains("≥1"), "got: {msg}");
-        assert!(msg.contains("got 0"), "got: {msg}");
     }
 
     #[test]
@@ -2299,179 +1690,5 @@ mod tests {
             err.contains("'k' is not a valid non-negative integer"),
             "diagnostic should describe the parse failure: {err}"
         );
-    }
-
-    /// A succeeding op that returns NO body must not be failed by a value
-    /// predicate. `on_timeout: accept` (the server is still working; the poll
-    /// layer observes it) and HTTP 204 both land here, and a
-    /// `field: status, eq: 200` clause written for the normal response was
-    /// failing them — it cost a live benchmark run at tier 6.
-    #[test]
-    fn value_predicates_are_vacuous_without_a_body() {
-        let result = OpResult {
-            body: None,
-            ..Default::default()
-        };
-        for predicate in [
-            AssertionPredicate::Eq("200".into()),
-            AssertionPredicate::Lte(5.0),
-            AssertionPredicate::Gte(1.0),
-            AssertionPredicate::Contains("ok".into()),
-            AssertionPredicate::IsNull,
-        ] {
-            let spec = AssertionSpec {
-                field: "status".into(),
-                predicate,
-            };
-            assert!(
-                spec.check(&result),
-                "a value predicate has nothing to contradict it: {:?}",
-                spec.predicate
-            );
-        }
-    }
-
-    /// Presence predicates are the explicit "a body is required" spelling, so
-    /// they must still fail when none arrives — otherwise there would be no
-    /// way to demand one.
-    #[test]
-    fn presence_predicates_still_fail_without_a_body() {
-        let result = OpResult {
-            body: None,
-            ..Default::default()
-        };
-        let not_null = AssertionSpec {
-            field: "status".into(),
-            predicate: AssertionPredicate::NotNull,
-        };
-        assert!(
-            !not_null.check(&result),
-            "`is: not_null` is how an author demands the field exist"
-        );
-        let min_rows = AssertionSpec {
-            field: String::new(),
-            predicate: AssertionPredicate::MinRows(1),
-        };
-        assert!(
-            !min_rows.check(&result),
-            "`min_rows: 1` is how an author demands a non-empty result"
-        );
-    }
-
-    /// A malformed bound can never pass, body or no body — otherwise a typo
-    /// would turn into a silently-skipped check on exactly the ops that
-    /// return nothing.
-    #[test]
-    fn malformed_bounds_fail_even_without_a_body() {
-        let result = OpResult {
-            body: None,
-            ..Default::default()
-        };
-        let spec = AssertionSpec {
-            field: "value".into(),
-            predicate: AssertionPredicate::MalformedBound {
-                key: "lte".into(),
-                raw: "{unresolved}".into(),
-            },
-        };
-        assert!(!spec.check(&result));
-    }
-
-    /// A quoted numeric bound means the same as an unquoted one. YAML makes
-    /// the string form easy to reach — quoting, or a `{placeholder}` that
-    /// substitutes to text — and it used to silently become `<= 0`, failing
-    /// good data against a threshold nobody wrote. Cost a live benchmark run.
-    #[test]
-    fn numeric_bounds_accept_quoted_numbers() {
-        let mut template = nmbrs_workload::model::ParsedOp::simple("t", "noop");
-        template.params.insert(
-            "verify".into(),
-            serde_json::json!([
-                {"field": "value", "lte": "5"},
-                {"field": "value", "gte": " 2 "},
-                {"field": "other", "lte": 7},
-            ]),
-        );
-        let a = parse_assertions(&template);
-        assert!(
-            matches!(a[0].predicate, AssertionPredicate::Lte(t) if t == 5.0),
-            "quoted lte must parse: {:?}",
-            a[0].predicate
-        );
-        assert!(
-            matches!(a[1].predicate, AssertionPredicate::Gte(t) if t == 2.0),
-            "surrounding whitespace is not a malformed bound: {:?}",
-            a[1].predicate
-        );
-        assert!(
-            matches!(a[2].predicate, AssertionPredicate::Lte(t) if t == 7.0),
-            "the unquoted form is unchanged: {:?}",
-            a[2].predicate
-        );
-    }
-
-    /// A bound that is not a number at all must FAIL LOUDLY and name itself —
-    /// never default to zero, which reads as a real threshold in the failure
-    /// message and sends the reader hunting for a data problem that does not
-    /// exist.
-    #[test]
-    fn non_numeric_bounds_are_malformed_not_zero() {
-        let mut template = nmbrs_workload::model::ParsedOp::simple("t", "noop");
-        template.params.insert(
-            "verify".into(),
-            serde_json::json!([
-                {"field": "value", "lte": "{unresolved}"},
-                {"field": "value", "gte": "abc"},
-            ]),
-        );
-        let a = parse_assertions(&template);
-        for spec in &a {
-            match &spec.predicate {
-                AssertionPredicate::MalformedBound { raw, .. } => {
-                    assert!(
-                        !raw.is_empty(),
-                        "the offending text is carried for the message"
-                    );
-                }
-                other => panic!("expected MalformedBound, got {other:?}"),
-            }
-        }
-        // And the rendered failure names the malformed bound rather than
-        // quoting a threshold the author never wrote.
-        let msg = format!("{:?}", a[0].predicate);
-        assert!(
-            msg.contains("MalformedBound"),
-            "the predicate stays malformed all the way to reporting: {msg}"
-        );
-    }
-
-    #[test]
-    fn parse_assertions_from_params() {
-        let mut template = nmbrs_workload::model::ParsedOp::simple("test", "SELECT");
-        template.params.insert(
-            "verify".into(),
-            serde_json::json!([
-                {"field": "name", "is": "not_null"},
-                {"field": "balance", "gte": 0},
-                {"field": "status", "eq": "active"},
-            ]),
-        );
-        let assertions = parse_assertions(&template);
-        assert_eq!(assertions.len(), 3);
-        assert_eq!(assertions[0].field, "name");
-        assert!(matches!(
-            assertions[0].predicate,
-            AssertionPredicate::NotNull
-        ));
-        assert_eq!(assertions[1].field, "balance");
-        assert!(matches!(assertions[1].predicate, AssertionPredicate::Gte(v) if v == 0.0));
-        assert_eq!(assertions[2].field, "status");
-        assert!(matches!(&assertions[2].predicate, AssertionPredicate::Eq(s) if s == "active"));
-    }
-
-    #[test]
-    fn parse_assertions_missing() {
-        let template = nmbrs_workload::model::ParsedOp::simple("test", "INSERT");
-        assert!(parse_assertions(&template).is_empty());
     }
 }

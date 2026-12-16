@@ -1120,7 +1120,7 @@ phases:
           local_doubled := mul(cycle, 2)
         stmt: "n={cycle}"
         verify:
-          min_rows: 0
+          - min_rows: 1
 "#;
     let (path, session) = write_inline_workload("validation_op_template", yaml);
     let mut cmd = nmbrs(&session);

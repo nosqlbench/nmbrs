@@ -480,6 +480,12 @@ struct HttpDispenser {
 }
 
 impl OpDispenser for HttpDispenser {
+    /// `on_timeout: accept` makes a request timeout a success with no
+    /// response (SRD-124 §3).
+    fn succeeds_without_response(&self) -> bool {
+        self.on_timeout_accept
+    }
+
     fn execute<'a>(
         &'a self,
         _cycle: u64,
@@ -607,16 +613,12 @@ impl OpDispenser for HttpDispenser {
                     // canonical waiter / observer.
                     if e.is_timeout() && self.on_timeout_accept {
                         // Diagnostic: this branch is the ONLY way
-                        // the HTTP adapter returns `body: None`.
-                        // Value predicates downstream go vacuous
-                        // rather than failing, so without this log
-                        // an accepted timeout would be entirely
-                        // silent — and "the call timed out but the
-                        // server is still working" is exactly the
-                        // state an operator needs to see. Surfacing
-                        // the accept here makes the chain obvious
-                        // in session.log without changing the
-                        // success-shape semantics.
+                        // the HTTP adapter returns `body: None`. A
+                        // downstream `verify:` counts the cycle as
+                        // not evaluated (SRD-124 V3), and "the call
+                        // timed out but the server is still working"
+                        // is exactly the state an operator needs to
+                        // see, so the accept is logged here.
                         let elapsed_ms = request_start.elapsed().as_millis();
                         let configured_ms = self
                             .per_op_timeout_ms
@@ -637,12 +639,10 @@ impl OpDispenser for HttpDispenser {
                                 "http: `on_timeout: accept` swallowed a \
                                  request timeout after {elapsed_ms}ms \
                                  (configured per_op_timeout_ms={configured_ms}) \
-                                 → returning Ok(body=None). \
+                                 → returning a success with no response. \
                                  URL={full_url}. \
-                                 Value predicates in a downstream `verify:` \
-                                 go vacuous (nothing to read); `is: not_null` \
-                                 or `min_rows:` still fail, which is how to \
-                                 demand a body here."
+                                 A `verify:` on this op counts the cycle \
+                                 as not evaluated."
                             ),
                         );
                         return Ok(OpResult {

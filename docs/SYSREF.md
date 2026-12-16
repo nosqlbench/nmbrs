@@ -143,6 +143,7 @@ specifies how the kernel runs.
 - [SRD 121: A Bound Op Owns Its Program](SRD/121_bound_op.md) *(IMPLEMENTED)* — the dispenser, the program it was bound against and its pull plan are one object the runtime makes; no dispenser reports its kernel. Amends SRD-68 I-3.
 - [SRD 122: A Secret Param's Value Is Never Written Down](SRD/122_secret_params.md) *(IMPLEMENTED 2026-12-09)* — adapters declare their secret params; one function gives the recordable form of a param map; the session stores `<secret>`.
 - [SRD 123: The CQL Adapter Connects Through a Secure Connect Bundle](SRD/123_cql_secure_connect_bundle.md) *(IMPLEMENTED 2026-12-09)* — `secure_connect_bundle=` on the cassandra-cpp engine; depends on SRD-122.
+- [SRD 124: Op Result Verification](SRD/124_op_result_verification.md) *(IMPLEMENTED 2026-12-16)* — a `verify:` check with no response fails, unless the op declares it can succeed without one, which counts as not evaluated; a malformed block or bound is refused before the first cycle.
 
 ## Design-discussion docs
 

@@ -631,6 +631,20 @@ pub trait OpDispenser: Send + Sync {
             .unwrap_or(1)
     }
 
+    /// Whether this op can succeed with no response (`body: None`), as
+    /// its own fields declare: an HTTP op with `on_timeout: accept`
+    /// turns a request timeout into such a success. A `verify:` check
+    /// with no response is then counted as not evaluated, where it
+    /// would otherwise fail (SRD-124 §3).
+    ///
+    /// A fact fixed when the dispenser is built, never learned while
+    /// running. The default delegates to the inner dispenser, so a
+    /// wrapped op answers for its leaf; a leaf answers `false`.
+    fn succeeds_without_response(&self) -> bool {
+        self.inner_dispenser()
+            .is_some_and(|inner| inner.succeeds_without_response())
+    }
+
     /// Returns the wrapped dispenser when this is a
     /// wrapper, `None` when this is a leaf (the adapter's
     /// base dispenser — e.g. CQL raw / prepared / batch,

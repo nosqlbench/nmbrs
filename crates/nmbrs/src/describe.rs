@@ -2823,7 +2823,8 @@ phases:
     ops:
       check:
         stmt: "SELECT 1"
-        verify: "min_rows >= 1"
+        verify:
+          - min_rows: 1
 "#;
         let dir = std::env::temp_dir().join("nmbrs_describe_op_validate");
         let _ = std::fs::create_dir_all(&dir);

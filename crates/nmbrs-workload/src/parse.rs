@@ -2780,6 +2780,10 @@ fn normalize_op_object(
                 .map_err(|e| format!("op '{name}' {section} '{field}': {e}"))?;
         }
     }
+    // SRD-124 V4: a `verify:` block is a list of well-formed checks.
+    if let Some(verify) = op_params.get("verify") {
+        crate::op_verify::check_shape(&name, verify)?;
+    }
 
     Ok(ParsedOp {
         traverse,

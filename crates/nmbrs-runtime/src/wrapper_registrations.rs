@@ -139,10 +139,8 @@ mod tests {
         let r = WrapperRegistry::from_inventory();
         let resolver = WrapperResolver::with_default_order(&r).unwrap();
         let mut t = empty_template("v_op");
-        t.params.insert(
-            "verify".into(),
-            serde_json::Value::String("min_rows >= 1".into()),
-        );
+        t.params
+            .insert("verify".into(), serde_json::json!([{"min_rows": 1}]));
         let plan = resolver.resolve(WrapperSubject::Op(&t), &r).unwrap();
 
         // Traverse must be present and must precede validate.
@@ -173,10 +171,8 @@ mod tests {
         let r = WrapperRegistry::from_inventory();
         let resolver = WrapperResolver::with_default_order(&r).unwrap();
         let mut t = empty_template("v_op");
-        t.params.insert(
-            "verify".into(),
-            serde_json::Value::String("min_rows >= 1".into()),
-        );
+        t.params
+            .insert("verify".into(), serde_json::json!([{"min_rows": 1}]));
         match resolver.resolve_with_order(WrapperSubject::Op(&t), &r, &["validate", "result"]) {
             Err(crate::wrapper_resolver::ResolveError::OverridePermutationMismatch {
                 missing: Some(_),
@@ -254,7 +250,7 @@ mod tests {
         let resolver = WrapperResolver::with_default_order(&r).unwrap();
         let mut t = empty_template("flexible");
         t.params
-            .insert("verify".into(), serde_json::Value::String("ok".into()));
+            .insert("verify".into(), serde_json::json!([{"min_rows": 1}]));
         t.params.insert(
             "poll".into(),
             serde_json::Value::String("await_empty".into()),
@@ -324,7 +320,7 @@ mod tests {
         let mut t = empty_template("full");
         t.delay = Some(nmbrs_workload::model::DelaySpec::Before("rate".into()));
         t.params
-            .insert("verify".into(), serde_json::Value::String("ok".into()));
+            .insert("verify".into(), serde_json::json!([{"min_rows": 1}]));
         t.params.insert(
             "poll".into(),
             serde_json::Value::String("await_empty".into()),
@@ -403,7 +399,7 @@ mod tests {
         let mut t = empty_template("full");
         t.delay = Some(nmbrs_workload::model::DelaySpec::Before("rate".into()));
         t.params
-            .insert("verify".into(), serde_json::Value::String("ok".into()));
+            .insert("verify".into(), serde_json::json!([{"min_rows": 1}]));
         t.params.insert(
             "poll".into(),
             serde_json::Value::String("await_empty".into()),

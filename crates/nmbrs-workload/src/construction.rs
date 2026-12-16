@@ -503,12 +503,8 @@ pub static OP_ACTIVITY_ELEMENTS: &[ElementSpec] = &[
     el("stop-timers", &[Form::StrList], "timer stops"),
     el(
         "verify",
-        &[
-            Form::ListOfForm(&Form::FreeMap),
-            Form::FreeMap,
-            Form::GkExpr,
-        ],
-        "response verification clauses (string = predicate expression)",
+        &[Form::ListOfForm(&Form::FreeMap)],
+        "response checks, one per list item (SRD-124)",
     ),
     el(
         "relevancy",
@@ -754,7 +750,11 @@ pub static EVALUATIONS_ELEMENTS: &[ElementSpec] = &[
         &[Form::Node(&RELEVANCY)],
         "recall/ndcg scoring against ground truth",
     ),
-    el("verify", &[Form::FreeMap], "field-equality verification"),
+    el(
+        "verify",
+        &[Form::ListOfForm(&Form::FreeMap)],
+        "response checks, one per list item (SRD-124)",
+    ),
     el(
         "admission",
         &[Form::Node(&ADMISSION)],

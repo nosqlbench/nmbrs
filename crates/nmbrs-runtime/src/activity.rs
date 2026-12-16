@@ -3808,6 +3808,7 @@ impl Activity {
         if !validation_metrics.is_empty() {
             let mut total_passed = 0u64;
             let mut total_failed = 0u64;
+            let mut total_not_evaluated = 0u64;
             let mut total_empty_rows = 0u64;
             let now = Instant::now();
             let mut final_snapshot = MetricSet::at(now, Duration::ZERO);
@@ -3816,6 +3817,7 @@ impl Activity {
             for vm in validation_metrics.iter() {
                 total_passed += vm.passed();
                 total_failed += vm.failed();
+                total_not_evaluated += vm.not_evaluated();
                 total_empty_rows += vm.empty_rows();
 
                 for (name, stats) in &vm.relevancy_stats {
@@ -3944,6 +3946,16 @@ impl Activity {
                     now,
                 );
             }
+            // SRD-124 V3: cycles whose checks had no response to read,
+            // on an op that declares it can succeed with none.
+            if total_not_evaluated > 0 {
+                final_snapshot.insert_counter(
+                    "validations_not_evaluated",
+                    activity_labels.clone(),
+                    total_not_evaluated,
+                    now,
+                );
+            }
 
             // Scored cycles whose ground-truth row held no neighbor
             // (SRD-115 §4.5). Reported only when there were some: an
@@ -3965,13 +3977,24 @@ impl Activity {
             // duplicate text on every phase. On failure runs the
             // line is signal — promote it to Warn so it stands
             // out and route only when failed > 0.
-            if total_failed > 0 {
+            if total_failed > 0 || total_not_evaluated > 0 {
                 let depth_indent = crate::scene_tree::running_phase_indent();
+                let failed = if total_failed > 0 {
+                    format!("{total_failed} FAILED")
+                } else {
+                    "0 failed".to_string()
+                };
+                let not_evaluated = if total_not_evaluated > 0 {
+                    format!(
+                        ", {total_not_evaluated} not evaluated (the op accepted \
+                         a result with no response)"
+                    )
+                } else {
+                    String::new()
+                };
                 crate::diag!(
                     crate::observer::LogLevel::Warn,
-                    "{depth_indent}validation: {} passed, {} FAILED",
-                    total_passed,
-                    total_failed
+                    "{depth_indent}validation: {total_passed} passed, {failed}{not_evaluated}"
                 );
             }
 
@@ -4085,6 +4108,16 @@ fn publish_op_cells(cells: &crate::op_cells::OpCells, snapshot: &mut MetricSet, 
         if failed > 0 {
             parts.push(format!("validations_failed={failed}"));
             snapshot.insert_counter("validations_failed", cell.labels().clone(), failed, now);
+        }
+        let not_evaluated = validation.not_evaluated();
+        if not_evaluated > 0 {
+            parts.push(format!("validations_not_evaluated={not_evaluated}"));
+            snapshot.insert_counter(
+                "validations_not_evaluated",
+                cell.labels().clone(),
+                not_evaluated,
+                now,
+            );
         }
         let empty = validation.empty_rows();
         if empty > 0 {

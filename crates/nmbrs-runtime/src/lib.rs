@@ -158,6 +158,7 @@ pub mod throttle;
 pub mod timeval;
 pub(crate) mod trace_router;
 pub mod validation;
+pub(crate) mod verify_checks;
 pub mod wires;
 pub mod workload_lint;
 pub(crate) mod workload_shell;
