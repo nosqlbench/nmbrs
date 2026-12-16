@@ -280,6 +280,7 @@ impl DriverAdapter for ScyllaCqlAdapter {
             // the scope doesn't bind contribute nothing. Critical-path
             // execute() just calls `chain.apply(&mut stmt)` — no
             // re-evaluation.
+            let (unset, paged) = paging_and_unset(template, &bind_names)?;
             let op_label = template.name.clone();
             let modifiers_for_raw = crate::common::op_modifier::build_cql_modifier_chain::<
                 op_modifier::ScyllaModifierFactory<scylla::statement::Statement>,
@@ -348,12 +349,21 @@ impl DriverAdapter for ScyllaCqlAdapter {
             };
 
             match mode {
-                OpMode::Raw => Ok(Box::new(raw::ScyllaRawDispenser::new(
-                    self.session.clone(),
-                    self.consistency,
-                    stmt_text,
-                    modifiers_for_raw,
-                )) as Box<dyn OpDispenser>),
+                OpMode::Raw => {
+                    if !unset.is_empty() {
+                        return Err(format!(
+                            "op '{}': `unset:` needs a prepared statement; a raw one has no bound values",
+                            template.name
+                        ));
+                    }
+                    Ok(Box::new(raw::ScyllaRawDispenser::new(
+                        self.session.clone(),
+                        self.consistency,
+                        stmt_text,
+                        modifiers_for_raw,
+                        paged,
+                    )) as Box<dyn OpDispenser>)
+                }
                 OpMode::Prepared | OpMode::Batch => {
                     // Prepare against the cluster and verify the binder
                     // against the dispenser's parent kernel — the per-op
@@ -511,6 +521,8 @@ impl DriverAdapter for ScyllaCqlAdapter {
                             prepared_text,
                             bind_names,
                             fragment_statements,
+                            unset,
+                            paged,
                         )) as Box<dyn OpDispenser>),
                         OpMode::Batch => {
                             let batch_type_name = template
@@ -684,6 +696,72 @@ inventory::submit! {
 // Helpers shared across dispenser modules
 // =========================================================================
 
+/// The op fields `paged:` (a boolean: read every page) and `unset:`
+/// (comma-separated bind names sent as UNSET). An `unset:` name that is
+/// not one of the statement's bind points is refused.
+fn paging_and_unset(
+    template: &ParsedOp,
+    bind_names: &[String],
+) -> Result<(Vec<String>, bool), String> {
+    let paged = match template.op.get("paged") {
+        None => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) if s == "true" || s == "false" => s == "true",
+        Some(other) => {
+            return Err(format!(
+                "op '{}': paged {other} is not true or false",
+                template.name
+            ));
+        }
+    };
+    let unset: Vec<String> = match template.op.get("unset") {
+        None => Vec::new(),
+        Some(serde_json::Value::String(s)) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(String::from)
+            .collect(),
+        Some(other) => {
+            return Err(format!(
+                "op '{}': unset {other} is not a comma-separated list of bind names",
+                template.name
+            ));
+        }
+    };
+    if let Some(bad) = unset.iter().find(|n| !bind_names.contains(n)) {
+        return Err(format!(
+            "op '{}': unset names `{bad}`, which is not a bind point of the statement ({})",
+            template.name,
+            bind_names.join(", ")
+        ));
+    }
+    Ok((unset, paged))
+}
+
+/// Every row of every page a pager yields, as one body.
+async fn collect_pages(
+    pager: scylla::client::pager::QueryPager,
+    text: &str,
+) -> Result<ScyllaResultBody, ExecutionError> {
+    use futures_util::StreamExt;
+    let cols: Vec<String> = pager
+        .column_specs()
+        .iter()
+        .map(|spec| spec.name().to_string())
+        .collect();
+    let mut stream = pager
+        .rows_stream::<scylla::value::Row>()
+        .map_err(|e| op_error("decode_error", format!("{text}: {e}"), false))?;
+    let mut rows = Vec::new();
+    while let Some(next) = stream.next().await {
+        rows.push(
+            next.map_err(|e| op_error("cql_error", format_cql_error(&e.to_string(), text), false))?,
+        );
+    }
+    Ok(ScyllaResultBody::from_rows(&cols, rows))
+}
+
 pub(super) fn op_error(
     error_name: &str,
     msg: impl Into<String>,
@@ -804,6 +882,36 @@ fn parse_line_col(err: &str) -> Option<(usize, usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn op_with(fields: &[(&str, serde_json::Value)]) -> ParsedOp {
+        let mut t = ParsedOp::simple("o", "INSERT INTO t (k, v) VALUES ({k}, {v})");
+        for (k, v) in fields {
+            t.op.insert((*k).into(), v.clone());
+        }
+        t
+    }
+
+    #[test]
+    fn paged_and_unset_fields_parse_or_refuse() {
+        let names = vec!["k".to_string(), "v".to_string()];
+        assert_eq!(
+            paging_and_unset(&op_with(&[]), &names).unwrap(),
+            (vec![], false)
+        );
+        let (unset, paged) = paging_and_unset(
+            &op_with(&[
+                ("paged", serde_json::json!(true)),
+                ("unset", serde_json::json!("v")),
+            ]),
+            &names,
+        )
+        .unwrap();
+        assert_eq!((unset, paged), (vec!["v".to_string()], true));
+        let err = paging_and_unset(&op_with(&[("unset", serde_json::json!("nope"))]), &names)
+            .unwrap_err();
+        assert!(err.contains("not a bind point"), "{err}");
+        assert!(paging_and_unset(&op_with(&[("paged", serde_json::json!(3))]), &names).is_err());
+    }
 
     #[test]
     fn parses_line_col_with_message() {

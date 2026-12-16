@@ -28,9 +28,27 @@ fn category_subsets_parse_and_typos_are_named_errors() {
     assert!(parse_categories("").is_err(), "empty enables nothing");
 }
 
-/// rambw enabled on a host without resctrl is an ABORT with instructions,
-/// not a skip. (This box has no resctrl, so this exercises the real
-/// probe.)
+/// Outside Linux the platform check runs before the resctrl and peak checks.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn rambw_requires_linux_with_or_without_a_peak_reference() {
+    for peak in [None, Some(100e9)] {
+        let config = SysmonConfig {
+            cats: parse_categories("rambw").unwrap(),
+            interval: Duration::from_secs(5),
+            membw_peak_bytes_per_s: peak,
+            procs: Vec::new(),
+            cgroups: Vec::new(),
+            per_phase: false,
+        };
+        let err = check_rambw_requirements(&config).unwrap_err();
+        assert!(err.contains("Linux only"), "{err}");
+        assert!(err.contains("sysmon=any"), "{err}");
+    }
+}
+
+/// A Linux host without resctrl must explain how to enable it.
+#[cfg(target_os = "linux")]
 #[test]
 fn rambw_without_resctrl_aborts_with_instructions() {
     let config = SysmonConfig {
@@ -59,6 +77,7 @@ fn rambw_without_resctrl_aborts_with_instructions() {
 
 /// rambw with resctrl but no peak reference is equally an abort — a
 /// bytes/s figure with no denominator is not a utilization.
+#[cfg(target_os = "linux")]
 #[test]
 fn rambw_without_a_peak_reference_aborts() {
     let config = SysmonConfig {

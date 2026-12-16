@@ -1,0 +1,76 @@
+description: |
+  The pg adapter (SRD-124): a table loaded with `copy:`, then read with
+  `prepared:` and `simple:` ops.
+
+    nmbrs run workload=examples/pg/analytics host=localhost port=5432 \
+      username=postgres password_file=/path/to/password
+
+  - `load` sends `rows_per_copy` rows per `COPY … FROM STDIN`; each row comes
+    from moving the op's cursor, so `rows` cycles write `rows` rows.
+    `columns` names the wires as bind points, which is what makes the
+    workload compile them.
+  - `lookup` is prepared once per connection. Its parameter types come
+    from the server and are checked against the bindings before the
+    first cycle: `id` is a `bigint`, so the binding is an `i64`.
+  - `totals` sends its text through the simple-query protocol; its cells
+    are the server's text.
+  - Every execution is written to `results_file` as one JSON line, and
+    `record_rows: true` adds the rows `totals` returned.
+
+  The cases below need no server: each is a run the adapter refuses
+  before it connects.
+
+params:
+  adapter: pg
+  table: nmbrs_pg_analytics
+  rows: 10000
+  rows_per_copy: 1000
+  results_file: pg_analytics_results.jsonl
+
+bindings: |
+  id := to_i64(cycle + 1)
+  region := format_u64(cycle % 8, 10)
+  amount := to_f64(cycle % 1000) * 0.25
+
+phases:
+  make:
+    cycles: 1
+    ops:
+      drop:
+        simple: "DROP TABLE IF EXISTS {table}"
+      create:
+        simple: "CREATE TABLE {table} (id bigint PRIMARY KEY, region text, amount double precision)"
+  load:
+    cycles: "{rows}"
+    ops:
+      rows:
+        copy: "COPY {table} (id, region, amount) FROM STDIN"
+        columns: "{id}, {region}, {amount}"
+        params:
+          batch: "{rows_per_copy}"
+  read:
+    cycles: 100
+    ops:
+      lookup:
+        prepared: "SELECT region, amount FROM {table} WHERE id = {id}"
+  report:
+    cycles: 1
+    ops:
+      totals:
+        simple: "SELECT region, count(*) AS n, sum(amount) AS total FROM {table} GROUP BY region ORDER BY region"
+        record_rows: true
+  unmake:
+    cycles: 1
+    ops:
+      table:
+        simple: "DROP TABLE IF EXISTS {table}"
+
+#@ case tls_is_refused_by_name
+#@   run sslmode=require
+#@   expect-fail sslmode 'require' is not supported
+#@ case a_password_given_twice_is_refused
+#@   run password=x password_file=no_such_file
+#@   expect-fail `password` and `password_file` were both given
+#@ case a_host_list_is_refused
+#@   run host=10.0.0.1,10.0.0.2
+#@   expect-fail `host` names one server

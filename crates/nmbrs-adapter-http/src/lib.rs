@@ -10,6 +10,14 @@
 //! - `content_type` — Content-Type header (default: application/json)
 //! - `headers` — additional headers as "Name: Value" lines
 //! - `ok_status` — expected status codes (default: 200-299)
+//! - `rows_at` — JSON pointer to the array of result rows
+//!   (`/results/bindings`); the op's result is that array
+//! - `auth` — `basic` (default) or `none`: whether this op sends the
+//!   adapter's Basic credentials
+//!
+//! Adapter params `username` with `password` or `password_file` give
+//! HTTP Basic credentials, sent with every request unless an op says
+//! `auth: none`. `password` is a secret param (SRD-122).
 //!
 //! Example workload:
 //! ```yaml
@@ -46,6 +54,58 @@ pub struct HttpConfig {
     pub connect_timeout_ms: Option<u64>,
     /// Whether to follow redirects.
     pub follow_redirects: bool,
+    /// HTTP Basic credentials sent with every request unless the op says
+    /// `auth: none`: `username` plus `password` or `password_file`.
+    pub basic_auth: Option<BasicAuth>,
+}
+
+/// Basic-auth credentials. `Debug` never prints the password.
+#[derive(Clone)]
+pub struct BasicAuth {
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for BasicAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BasicAuth")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The credentials part of the shared-resource key: the username and a
+/// hash of the password, so phases with different credentials never
+/// share a client and the key never holds the password.
+fn auth_key(auth: Option<&BasicAuth>) -> String {
+    use std::hash::{Hash, Hasher};
+    match auth {
+        None => String::new(),
+        Some(a) => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            a.password.hash(&mut h);
+            format!("{}:{:016x}", a.username, h.finish())
+        }
+    }
+}
+
+/// `username` with `password` / `password_file`: Basic credentials. A
+/// password without a username is refused, as the other adapters do.
+fn basic_auth_from_params(
+    params: &std::collections::HashMap<String, String>,
+) -> Result<Option<BasicAuth>, String> {
+    let password = nmbrs_runtime::secret_params::password_from_params("http", params)?;
+    let username = params.get("username").filter(|v| !v.is_empty()).cloned();
+    match (username, password) {
+        (Some(username), Some(password)) => Ok(Some(BasicAuth { username, password })),
+        (Some(username), None) => Ok(Some(BasicAuth {
+            username,
+            password: String::new(),
+        })),
+        (None, Some(_)) => Err("http: a password was given without `username`".into()),
+        (None, None) => Ok(None),
+    }
 }
 
 impl Default for HttpConfig {
@@ -55,19 +115,26 @@ impl Default for HttpConfig {
             timeout_ms: 30_000,
             connect_timeout_ms: None,
             follow_redirects: true,
+            basic_auth: None,
         }
     }
 }
 
 impl HttpConfig {
     /// Construct a config from CLI/workload params.
-    pub fn from_params(params: &std::collections::HashMap<String, String>) -> Self {
-        Self {
+    ///
+    /// `timeout` is whole milliseconds (`5000`) or a duration with a
+    /// unit (`5s`, `250ms`). Any other value is an error: falling back
+    /// to the default would run the whole workload on a timeout nobody
+    /// chose.
+    pub fn from_params(params: &std::collections::HashMap<String, String>) -> Result<Self, String> {
+        let timeout_ms = match params.get("timeout") {
+            Some(s) => parse_timeout_param(s)?,
+            None => 30_000,
+        };
+        Ok(Self {
             base_url: params.get("base_url").or(params.get("host")).cloned(),
-            timeout_ms: params
-                .get("timeout")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(30_000),
+            timeout_ms,
             // No client-wide `connect_timeout` from workload params: that
             // name is already the CQL cluster-connect timeout at the workload
             // root, and one value can't be both. HTTP takes `connect_timeout`
@@ -75,8 +142,25 @@ impl HttpConfig {
             // fail-fast without touching the CQL connect budget.
             connect_timeout_ms: None,
             follow_redirects: true,
-        }
+            basic_auth: basic_auth_from_params(params)?,
+        })
     }
+}
+
+/// The `timeout` param: a bare integer is milliseconds (the adapter's
+/// long-standing reading); a value with a unit goes through the shared
+/// duration parser.
+fn parse_timeout_param(s: &str) -> Result<u64, String> {
+    if let Ok(ms) = s.trim().parse::<u64>() {
+        return Ok(ms);
+    }
+    if s.trim().ends_with(|c: char| c.is_ascii_alphabetic()) {
+        return nmbrs_runtime::timeval::parse_time_ms(s)
+            .map_err(|e| format!("http: timeout '{s}': {e}"));
+    }
+    Err(format!(
+        "http: timeout '{s}' is neither whole milliseconds (5000) nor a duration with a unit (5s)"
+    ))
 }
 
 /// The HTTP adapter: executes ops as HTTP requests.
@@ -299,6 +383,8 @@ impl DriverAdapter for HttpAdapter {
             "connect_timeout",
             "expect_body",
             "ok_status",
+            "rows_at",
+            "auth",
         ])
     }
 
@@ -359,10 +445,19 @@ impl DriverAdapter for HttpAdapter {
             // Named `request_timeout_ms` (not `timeout_ms`) so it
             // doesn't collide with the polling wrapper's loop-level
             // `timeout_ms`.
-            let per_op_timeout_ms = template.op.get("request_timeout_ms").and_then(|v| {
-                v.as_u64()
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-            });
+            let per_op_timeout_ms = match template.op.get("request_timeout_ms") {
+                None => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                        .ok_or_else(|| {
+                            format!(
+                                "op '{}': request_timeout_ms {v} is not whole milliseconds",
+                                template.name
+                            )
+                        })?,
+                ),
+            };
 
             // `on_timeout: accept` is the fire-and-yield modifier
             // (SRD-74-style). When a request_timeout_ms is set and
@@ -404,11 +499,24 @@ impl DriverAdapter for HttpAdapter {
             // `request_timeout_ms` (the response deadline): this bounds the TCP
             // CONNECT phase, so an unreachable endpoint fails fast and `retries:`
             // kicks in instead of hanging on the OS default (~tens of seconds).
-            let connect_timeout_ms = template
-                .op
-                .get("connect_timeout")
-                .and_then(|v| v.as_str())
-                .and_then(|s| nmbrs_runtime::timeval::parse_time_ms(s).ok());
+            let connect_timeout_ms = match template.op.get("connect_timeout") {
+                None => None,
+                Some(v) => {
+                    let text = match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        serde_json::Value::Number(n) => n.to_string(),
+                        other => {
+                            return Err(format!(
+                                "op '{}': connect_timeout {other} is not a duration",
+                                template.name
+                            ));
+                        }
+                    };
+                    Some(nmbrs_runtime::timeval::parse_time_ms(&text).map_err(|e| {
+                        format!("op '{}': connect_timeout '{text}': {e}", template.name)
+                    })?)
+                }
+            };
             let client = match connect_timeout_ms {
                 Some(_) => build_http_client(&self.config, connect_timeout_ms),
                 None => self.client.clone(),
@@ -427,8 +535,42 @@ impl DriverAdapter for HttpAdapter {
                 None => None,
             };
 
+            // `rows_at` — a JSON pointer (RFC 6901) to the array of
+            // rows in the response: `/results/bindings` for SPARQL
+            // results, `/rows` for an endpoint that wraps them. The
+            // op's result is then that array, so `min_rows` counts rows
+            // and `field:` reads the first one.
+            let rows_at = match template.op.get("rows_at") {
+                None => None,
+                Some(serde_json::Value::String(p)) if p.is_empty() || p.starts_with('/') => {
+                    Some(p.clone())
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "op '{}': rows_at {other} is not a JSON pointer; write one that \
+                         starts with `/`, such as `/results/bindings`",
+                        template.name
+                    ));
+                }
+            };
+
+            // `auth: none` sends this op without the adapter's Basic
+            // credentials (an unauthenticated probe); `basic` (the
+            // default) sends them when the adapter has them.
+            let basic_auth = match template.op.get("auth").and_then(|v| v.as_str()) {
+                None | Some("basic") => self.config.basic_auth.clone(),
+                Some("none") => None,
+                Some(other) => {
+                    return Err(format!(
+                        "op '{}': auth '{other}' is neither `basic` nor `none`",
+                        template.name
+                    ));
+                }
+            };
+
             Ok(Box::new(HttpDispenser {
                 client,
+                basic_auth,
                 base_url: self.base_url.clone(),
                 method,
                 content_type,
@@ -439,6 +581,7 @@ impl DriverAdapter for HttpAdapter {
                 on_timeout_accept,
                 expect_body,
                 ok_status,
+                rows_at,
             }) as Box<dyn OpDispenser>)
         })
     }
@@ -448,6 +591,9 @@ impl DriverAdapter for HttpAdapter {
 /// at init time; resolves URI and body from wires per-cycle.
 struct HttpDispenser {
     client: reqwest::Client,
+    /// Credentials for this op, `None` for `auth: none` or an adapter
+    /// without them.
+    basic_auth: Option<BasicAuth>,
     base_url: Option<String>,
     method: String,
     content_type: String,
@@ -477,6 +623,56 @@ struct HttpDispenser {
     /// Op-declared success statuses (`ok_status:`); `None` means
     /// the 2xx default.
     ok_status: Option<OkStatusSpec>,
+    /// `rows_at:` — a JSON pointer to the array of result rows in a
+    /// successful response. `None`: the whole body is the result.
+    rows_at: Option<String>,
+}
+
+/// The array `pointer` names in a successful response, as the op's
+/// result. A body that is not JSON, a pointer that names nothing, and
+/// a value that is not an array are errors: the op declared where its
+/// rows are, and a response without them did not return rows.
+fn select_rows(
+    pointer: &str,
+    parsed: Option<serde_json::Value>,
+    body_text: &str,
+) -> Result<serde_json::Value, ExecutionError> {
+    let fail = |message: String| {
+        ExecutionError::Op(AdapterError {
+            error_name: "RowsAtMissing".into(),
+            message,
+            retryable: false,
+        })
+    };
+    let snippet = || body_text.chars().take(200).collect::<String>();
+    let Some(mut json) = parsed else {
+        return Err(fail(format!(
+            "rows_at '{pointer}': the response is not JSON: {}",
+            snippet()
+        )));
+    };
+    match json.pointer_mut(pointer).map(serde_json::Value::take) {
+        Some(rows @ serde_json::Value::Array(_)) => Ok(rows),
+        Some(other) => Err(fail(format!(
+            "rows_at '{pointer}' names a {} in the response, not an array",
+            json_kind(&other)
+        ))),
+        None => Err(fail(format!(
+            "rows_at '{pointer}' names nothing in the response: {}",
+            snippet()
+        ))),
+    }
+}
+
+fn json_kind(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
 }
 
 impl OpDispenser for HttpDispenser {
@@ -574,6 +770,9 @@ impl OpDispenser for HttpDispenser {
             };
 
             builder = builder.header("Content-Type", &self.content_type);
+            if let Some(a) = &self.basic_auth {
+                builder = builder.basic_auth(&a.username, Some(&a.password));
+            }
 
             for (name, value) in &extra_headers {
                 builder = builder.header(name.as_str(), value.as_str());
@@ -714,9 +913,12 @@ impl OpDispenser for HttpDispenser {
                 } else {
                     None
                 };
-                let body: Box<dyn ResultBody> = match parsed_json {
-                    Some(v) => Box::new(JsonBody(v)),
-                    None => Box::new(TextBody(body_text)),
+                let body: Box<dyn ResultBody> = match (&self.rows_at, parsed_json) {
+                    (Some(pointer), parsed) => {
+                        Box::new(JsonBody(select_rows(pointer, parsed, &body_text)?))
+                    }
+                    (None, Some(v)) => Box::new(JsonBody(v)),
+                    (None, None) => Box::new(TextBody(body_text)),
                 };
                 Ok(OpResult {
                     body: Some(body),
@@ -751,6 +953,100 @@ mod tests {
         let _adapter = HttpAdapter::new();
     }
 
+    fn params(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// `timeout` is whole milliseconds or a duration with a unit; any
+    /// other value fails the run instead of quietly becoming 30s.
+    #[test]
+    fn timeout_param_parses_or_fails() {
+        let ms =
+            |v: &str| HttpConfig::from_params(&params(&[("timeout", v)])).map(|c| c.timeout_ms);
+        assert_eq!(ms("5000"), Ok(5000));
+        assert_eq!(ms("5s"), Ok(5000));
+        assert_eq!(ms("250ms"), Ok(250));
+        for bad in ["soon", "-5", "1.5", ""] {
+            let err = ms(bad).expect_err(bad);
+            assert!(err.contains("timeout"), "{bad}: {err}");
+        }
+        assert_eq!(
+            HttpConfig::from_params(&params(&[])).map(|c| c.timeout_ms),
+            Ok(30_000)
+        );
+    }
+
+    /// `rows_at` makes the named array the result, so `min_rows`
+    /// counts rows; a response without that array is an error.
+    #[test]
+    fn rows_at_selects_the_row_array_or_fails() {
+        let sparql = serde_json::json!({
+            "head": {"vars": ["p"]},
+            "results": {"bindings": [{"p": {"value": "a"}}, {"p": {"value": "b"}}]}
+        });
+        let rows = select_rows("/results/bindings", Some(sparql.clone()), "").unwrap();
+        assert_eq!(JsonBody(rows).element_count(), 2);
+
+        let name = |r: Result<serde_json::Value, ExecutionError>| match r {
+            Err(ExecutionError::Op(e)) => (e.error_name, e.message),
+            other => panic!("expected an op error, got {other:?}"),
+        };
+        let (n, m) = name(select_rows("/rows", Some(sparql.clone()), "{}"));
+        assert_eq!(n, "RowsAtMissing");
+        assert!(m.contains("names nothing"), "{m}");
+        let (_, m) = name(select_rows("/head", Some(sparql), ""));
+        assert!(m.contains("object"), "{m}");
+        let (_, m) = name(select_rows("/rows", None, "plain text"));
+        assert!(m.contains("not JSON"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn rows_at_must_be_a_json_pointer() {
+        let adapter = HttpAdapter::new();
+        let mut op = http_op("GET", "http://127.0.0.1:1/", None, None);
+        op.op.insert(
+            "rows_at".into(),
+            serde_json::Value::String("results.bindings".into()),
+        );
+        let err = adapter
+            .map_op(&op, test_kernel())
+            .await
+            .err()
+            .expect("refused");
+        assert!(err.contains("JSON pointer"), "{err}");
+    }
+
+    /// An op-level timeout that does not parse is a `map_op` error.
+    #[tokio::test]
+    async fn bad_op_timeouts_fail_map_op() {
+        let adapter = HttpAdapter::new();
+        let mut op = http_op("GET", "http://127.0.0.1:1/", Some("quick"), None);
+        let err = adapter
+            .map_op(&op, test_kernel())
+            .await
+            .err()
+            .expect("request_timeout_ms 'quick' must fail");
+        assert!(err.contains("request_timeout_ms"), "{err}");
+
+        op.op.remove("request_timeout_ms");
+        op.op.insert(
+            "connect_timeout".into(),
+            serde_json::Value::String("fast".into()),
+        );
+        let err = adapter
+            .map_op(&op, test_kernel())
+            .await
+            .err()
+            .expect("connect_timeout 'fast' must fail");
+        assert!(err.contains("connect_timeout"), "{err}");
+
+        op.op.insert("connect_timeout".into(), serde_json::json!(2));
+        assert!(adapter.map_op(&op, test_kernel()).await.is_ok());
+    }
+
     /// Spin up a TCP listener that accepts a single connection
     /// and then sleeps forever — the canonical "server is busy
     /// doing the long thing, won't answer" shape that
@@ -779,6 +1075,129 @@ mod tests {
             }
         });
         port
+    }
+
+    /// A server that answers every request with the Authorization
+    /// header it received (or `-`) as a JSON string body.
+    async fn spawn_auth_echo() -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind 127.0.0.1:0");
+        let port = listener.local_addr().expect("local_addr").port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.expect("read request");
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let auth = req
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .starts_with("authorization:")
+                                .then(|| l["authorization:".len()..].trim().to_string())
+                        })
+                        .unwrap_or_else(|| "-".into());
+                    let body = serde_json::to_string(&auth).expect("json string");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes())
+                        .await
+                        .expect("write response");
+                });
+            }
+        });
+        port
+    }
+
+    async fn run_once(adapter: &HttpAdapter, template: &ParsedOp) -> serde_json::Value {
+        let dispenser = adapter
+            .map_op(template, test_kernel())
+            .await
+            .expect("map_op");
+        let mut k =
+            polydat::dsl::compile_interpreter("input cycle: u64\n", &Default::default()).unwrap();
+        let cw = nmbrs_runtime::wires::CycleWires::new(&mut k);
+        let pulls = nmbrs_runtime::fixture::ResolvedPulls::empty();
+        let empty = nmbrs_runtime::adapter::ResolvedFields::new(Vec::new(), Vec::new());
+        let ctx = nmbrs_runtime::adapter::ExecCtx::with_wires(&empty, &pulls, &cw);
+        let r = dispenser.execute(0, &ctx).await.expect("request succeeds");
+        r.body.expect("a body").to_json()
+    }
+
+    #[test]
+    fn basic_auth_params() {
+        let dir = std::env::temp_dir().join(format!("nmbrs-http-auth-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let pw = dir.join("pw");
+        std::fs::write(&pw, "s3cret\n").expect("write pw");
+        let cfg = HttpConfig::from_params(&params(&[
+            ("username", "admin"),
+            ("password_file", pw.to_str().unwrap()),
+        ]))
+        .expect("username + password_file");
+        let a = cfg.basic_auth.expect("credentials");
+        assert_eq!(
+            (a.username.as_str(), a.password.as_str()),
+            ("admin", "s3cret")
+        );
+        assert!(
+            !format!("{a:?}").contains("s3cret"),
+            "Debug must not print the password"
+        );
+        let err = HttpConfig::from_params(&params(&[("password", "x")]))
+            .err()
+            .expect("password without username is refused");
+        assert!(err.contains("username"), "{err}");
+        assert!(
+            HttpConfig::from_params(&params(&[]))
+                .unwrap()
+                .basic_auth
+                .is_none()
+        );
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[tokio::test]
+    async fn basic_auth_is_sent_unless_the_op_says_none() {
+        let port = spawn_auth_echo().await;
+        let cfg = HttpConfig {
+            basic_auth: Some(BasicAuth {
+                username: "admin".into(),
+                password: "pw".into(),
+            }),
+            ..Default::default()
+        };
+        let adapter = HttpAdapter::with_config(cfg);
+        let url = format!("http://127.0.0.1:{port}/");
+        let with = run_once(&adapter, &http_op("GET", &url, None, None)).await;
+        // base64("admin:pw")
+        assert_eq!(with, serde_json::json!("Basic YWRtaW46cHc="));
+        let mut anon = http_op("GET", &url, None, None);
+        anon.op.insert("auth".into(), serde_json::json!("none"));
+        assert_eq!(run_once(&adapter, &anon).await, serde_json::json!("-"));
+        let mut bad = http_op("GET", &url, None, None);
+        bad.op.insert("auth".into(), serde_json::json!("bearer"));
+        assert!(adapter.map_op(&bad, test_kernel()).await.is_err());
+    }
+
+    #[test]
+    fn auth_key_separates_credentials_without_holding_them() {
+        let a = BasicAuth {
+            username: "u".into(),
+            password: "p1".into(),
+        };
+        let b = BasicAuth {
+            username: "u".into(),
+            password: "p2".into(),
+        };
+        assert_ne!(auth_key(Some(&a)), auth_key(Some(&b)));
+        assert!(!auth_key(Some(&a)).contains("p1"));
+        assert_eq!(auth_key(None), "");
     }
 
     fn test_kernel() -> std::sync::Arc<dyn nmbrs_runtime::adapter::Kernel> {
@@ -983,12 +1402,12 @@ mod tests {
 inventory::submit! {
     nmbrs_runtime::adapter::AdapterRegistration {
         name: "http",
-        known_params: || &["base_url", "host", "timeout"],
-        secret_params: || &[],
+        known_params: || &["base_url", "host", "timeout", "username", "password", "password_file"],
+        secret_params: || &["password"],
         display_preference: |_params| nmbrs_runtime::adapter::DisplayPreference::Auto,
         supported_controls: || &[],
         create: |params| Box::pin(async move {
-            Ok(std::sync::Arc::new(HttpAdapter::with_config(HttpConfig::from_params(&params)))
+            Ok(std::sync::Arc::new(HttpAdapter::with_config(HttpConfig::from_params(&params)?))
                 as std::sync::Arc<dyn nmbrs_runtime::adapter::DriverAdapter>)
         }),
     }
@@ -1011,10 +1430,11 @@ inventory::submit! {
         driver: nmbrs_runtime::adapter::DEFAULT_DRIVER_NAME,
         share_capability: nmbrs_runtime::resource_pool::ShareCapability::Shared,
         resource_key: |params| {
-            let cfg = HttpConfig::from_params(params);
+            let cfg = HttpConfig::from_params(params)?;
             Ok(nmbrs_runtime::resource_pool::ResourceKey::new("http")
                 .with("base_url", cfg.base_url.unwrap_or_default())
-                .with("timeout_ms", cfg.timeout_ms.to_string()))
+                .with("timeout_ms", cfg.timeout_ms.to_string())
+                .with("auth", auth_key(cfg.basic_auth.as_ref())))
         },
     }
 }

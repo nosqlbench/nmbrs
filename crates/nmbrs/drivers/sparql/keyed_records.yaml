@@ -1,0 +1,162 @@
+#!/usr/bin/env nmbrs
+# nmbrs/drivers/sparql/keyed_records.yaml — the sparql driver's library
+# (SRD-109 web-only client driver).
+#
+# Keyed records in one named graph. Record `pk` is the subject
+# <{prefix}row:{pk}> with three properties:
+#
+#   <{prefix}pk>      pk as xsd:integer
+#   <{prefix}bucket>  pk % buckets as xsd:integer
+#   <{prefix}payload> a `payload_len`-character alphabetic string,
+#                     one of `payloads` distinct values (pk % payloads)
+#
+# Every op is a literal SPARQL 1.1 Protocol request. Group braces are
+# written `\{ \}` (op-text escaping); `{name}` is a bind point.
+#
+# Phases:
+#   clear    CLEAR SILENT GRAPH
+#   rampup   one INSERT DATA per record
+#   verify   ASK for each sampled record's three triples; the answer
+#            must be true
+#   main     time-boxed mix: point SELECT 4, bucket join 2, payload
+#            update 2
+#
+#   nmbrs run driver=sparql scenario=smoke query_url=… update_url=…
+
+description: |
+  Keyed records over the SPARQL 1.1 Protocol: per-record INSERT DATA
+  load, ASK read-back, then a time-boxed mix of point SELECTs, a
+  two-pattern join on a shared bucket, and DELETE/INSERT updates.
+
+params:
+  query_url: "http://localhost:8080/sparql"
+  update_url: "http://localhost:8080/sparql/update"
+  graph: "urn:nmbrs:records"
+  prefix: "urn:nmbrs:records:"
+  rows: "100000"
+  buckets: "64"
+  payloads: "512"
+  payload_len: "96"
+  concurrency: "32"
+  verify_count: "1000"
+  join_limit: "10"
+  main_ms: "60000"
+  main_chunk: "10000"
+
+scenarios:
+  default:
+    - clear
+    - rampup
+    - verify
+    - main
+  load_only:
+    - clear
+    - rampup
+  verify_only:
+    - verify
+  main_only:
+    - main
+  smoke:
+    - clear
+    - set: { concurrency: 2, rows: 1000, verify_count: 100, main_ms: 2000, main_chunk: 500 }
+      phases:
+        - rampup
+        - verify
+        - main
+
+phases:
+
+  clear:
+    concurrency: 1
+    ops:
+      clear_graph:
+        method: POST
+        uri: "{update_url}"
+        content_type: application/sparql-update
+        body: "CLEAR SILENT GRAPH <{graph}>"
+
+  rampup:
+    concurrency: "{concurrency}"
+    errors: ".*Timeout.*:retry,warn;.*:stop"
+    bindings: |
+      cursor row = range(0, assert_positive(rows))
+      pk      := row.ordinal
+      bucket  := u64_mod(pk, assert_positive(buckets))
+      payload := char_buf(u64_mod(pk, assert_positive(payloads)), "a-zA-Z", assert_positive(payload_len))
+    ops:
+      insert_record:
+        method: POST
+        uri: "{update_url}"
+        content_type: application/sparql-update
+        body: |
+          INSERT DATA \{ GRAPH <{graph}> \{
+            <{prefix}row:{pk}> <{prefix}pk> "{pk}"^^<http://www.w3.org/2001/XMLSchema#integer> ;
+              <{prefix}bucket> "{bucket}"^^<http://www.w3.org/2001/XMLSchema#integer> ;
+              <{prefix}payload> "{payload}" .
+          \} \}
+
+  verify:
+    concurrency: "{concurrency}"
+    bindings: |
+      const n := assert_positive(rows)
+      cursor i = range(0, assert_in_range(verify_count, 1, 100000000))
+      pk      := u64_mod(u64_mul(i.ordinal, 7919), n)
+      bucket  := u64_mod(pk, assert_positive(buckets))
+      payload := char_buf(u64_mod(pk, assert_positive(payloads)), "a-zA-Z", assert_positive(payload_len))
+    ops:
+      ask_record:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        body: |
+          ASK \{ GRAPH <{graph}> \{
+            <{prefix}row:{pk}> <{prefix}pk> "{pk}"^^<http://www.w3.org/2001/XMLSchema#integer> ;
+              <{prefix}bucket> "{bucket}"^^<http://www.w3.org/2001/XMLSchema#integer> ;
+              <{prefix}payload> "{payload}" .
+          \} \}
+        verify:
+          - field: boolean
+            eq: "true"
+        strict: true
+
+  main:
+    concurrency: "{concurrency}"
+    bindings: |
+      const n := assert_positive(rows)
+      cursor op = until_elapsed(main_chunk, main_ms)
+      pk          := u64_mod(hash(op.ordinal), n)
+      new_payload := char_buf(hash(op.ordinal), "a-zA-Z", assert_positive(payload_len))
+    ops:
+      point_select:
+        ratio: 4
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          SELECT ?bucket ?payload WHERE \{ GRAPH <{graph}> \{
+            <{prefix}row:{pk}> <{prefix}bucket> ?bucket ; <{prefix}payload> ?payload .
+          \} \}
+      bucket_join:
+        ratio: 2
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          SELECT ?other ?payload WHERE \{ GRAPH <{graph}> \{
+            <{prefix}row:{pk}> <{prefix}bucket> ?b .
+            ?other <{prefix}bucket> ?b ; <{prefix}payload> ?payload .
+          \} \} LIMIT {join_limit}
+      update_payload:
+        ratio: 2
+        method: POST
+        uri: "{update_url}"
+        content_type: application/sparql-update
+        body: |
+          DELETE \{ GRAPH <{graph}> \{ <{prefix}row:{pk}> <{prefix}payload> ?old \} \}
+          INSERT \{ GRAPH <{graph}> \{ <{prefix}row:{pk}> <{prefix}payload> "{new_payload}" \} \}
+          WHERE \{ GRAPH <{graph}> \{ <{prefix}row:{pk}> <{prefix}payload> ?old \} \}

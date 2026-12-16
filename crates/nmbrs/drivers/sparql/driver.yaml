@@ -1,0 +1,24 @@
+# nmbrs/drivers/sparql/driver.yaml — SRD-109 driver manifest.
+#
+# A SPARQL 1.1 Protocol client on the http module: queries are POSTed
+# as `application/sparql-query`, updates as `application/sparql-update`
+# (SPARQL 1.1 Protocol §2.1.3, §2.2.2), results read as
+# `application/sparql-results+json`. Any store that serves the
+# protocol runs the library unchanged; point `query_url` and
+# `update_url` at it.
+#
+#   nmbrs describe drivers
+#   nmbrs run driver=sparql scenario=smoke query_url=http://localhost:3030/ds/sparql \
+#     update_url=http://localhost:3030/ds/update
+
+driver: sparql
+adapter: http
+library: keyed_records
+description: |
+  SPARQL 1.1 Protocol client on the http module: keyed records in one
+  named graph — load, ASK read-back, point lookups, a BGP join and
+  updates.
+defaults:
+  params:
+    query_url: "http://localhost:8080/sparql"
+    update_url: "http://localhost:8080/sparql/update"

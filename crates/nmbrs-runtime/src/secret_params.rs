@@ -130,6 +130,41 @@ fn check_workload_defaults_by(
     }
 }
 
+/// The password an adapter was given, from `password` or `password_file`.
+///
+/// An empty value is how a workload declares a param without giving
+/// it, so it counts as absent. Giving both is refused, as is a file
+/// that cannot be read or holds nothing; one trailing newline is not
+/// part of the password. Every message starts with `{adapter}: ` and
+/// names the file, never its contents.
+pub fn password_from_params(
+    adapter: &str,
+    params: &HashMap<String, String>,
+) -> Result<Option<String>, String> {
+    let given = |name: &str| params.get(name).filter(|v| !v.is_empty());
+    match (given("password"), given("password_file")) {
+        (Some(_), Some(_)) => Err(format!(
+            "{adapter}: `password` and `password_file` were both given; give one"
+        )),
+        (Some(v), None) => Ok(Some(v.clone())),
+        (None, Some(path)) => read_password_file(adapter, path).map(Some),
+        (None, None) => Ok(None),
+    }
+}
+
+fn read_password_file(adapter: &str, path: &str) -> Result<String, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("{adapter}: cannot read password_file '{path}': {e}"))?;
+    let password = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(&text);
+    if password.is_empty() {
+        return Err(format!("{adapter}: password_file '{path}' is empty"));
+    }
+    Ok(password.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

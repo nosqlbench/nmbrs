@@ -143,6 +143,8 @@ specifies how the kernel runs.
 - [SRD 121: A Bound Op Owns Its Program](SRD/121_bound_op.md) *(IMPLEMENTED)* — the dispenser, the program it was bound against and its pull plan are one object the runtime makes; no dispenser reports its kernel. Amends SRD-68 I-3.
 - [SRD 122: A Secret Param's Value Is Never Written Down](SRD/122_secret_params.md) *(IMPLEMENTED 2026-12-09)* — adapters declare their secret params; one function gives the recordable form of a param map; the session stores `<secret>`.
 - [SRD 123: The CQL Adapter Connects Through a Secure Connect Bundle](SRD/123_cql_secure_connect_bundle.md) *(IMPLEMENTED 2026-12-09)* — `secure_connect_bundle=` on the cassandra-cpp engine; depends on SRD-122.
+- [SRD 124: PostgreSQL Adapter](SRD/124_pg_adapter.md) *(IMPLEMENTED 2026-12-11)* — `adapter=pg`: simple, prepared and COPY ops over the PostgreSQL wire protocol, binder-verified parameters, and a per-execution results file.
+- [SRD 125: The Bolt Adapter](SRD/125_bolt_adapter.md) *(IMPLEMENTED 2026-12-11)* — `adapter=bolt`: Cypher over Bolt 5.0 / 4.4, typed parameters, a concurrency-sized pool.
 
 ## Design-discussion docs
 

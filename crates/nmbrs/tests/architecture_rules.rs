@@ -53,6 +53,8 @@ fn layer(crate_name: &str) -> Option<u32> {
         | "nmbrs-adapter-host"
         | "nmbrs-adapter-plotter"
         | "nmbrs-adapter-cql"
+        | "nmbrs-adapter-pg"
+        | "nmbrs-adapter-bolt"
         | "nmbrs-tui"
         | "nmbrs-web" => 4,
         "nmbrs-adapter-testkit" => 5,
@@ -68,6 +70,8 @@ const ADAPTERS: &[&str] = &[
     "nmbrs-adapter-host",
     "nmbrs-adapter-plotter",
     "nmbrs-adapter-cql",
+    "nmbrs-adapter-pg",
+    "nmbrs-adapter-bolt",
     "nmbrs-adapter-openapi",
     "nmbrs-adapter-testkit",
 ];

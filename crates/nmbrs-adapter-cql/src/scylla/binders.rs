@@ -37,6 +37,8 @@ pub(super) enum NmbrsCell<'a> {
     CqlRef(&'a CqlValue),
     /// No value.
     Null,
+    /// Not set: the column is left as it is (CQL protocol v4+ UNSET).
+    Unset,
     F32Slice(&'a [f32]),
     I32Slice(&'a [i32]),
 }
@@ -51,6 +53,7 @@ impl<'a> SerializeValue for NmbrsCell<'a> {
             NmbrsCell::Cql(c) => <CqlValue as SerializeValue>::serialize(c, typ, writer),
             NmbrsCell::CqlRef(c) => <CqlValue as SerializeValue>::serialize(c, typ, writer),
             NmbrsCell::Null => Ok(writer.set_null()),
+            NmbrsCell::Unset => Ok(writer.set_unset()),
             NmbrsCell::F32Slice(s) => <[f32] as SerializeValue>::serialize(*s, typ, writer),
             NmbrsCell::I32Slice(s) => <[i32] as SerializeValue>::serialize(*s, typ, writer),
         }
@@ -144,6 +147,13 @@ fn native_to_cql(native: &NativeType, value: &Value) -> Result<CqlValue, String>
                 .map(|u| CqlValue::Timeuuid(scylla::value::CqlTimeuuid::from(u)))
                 .map_err(|e| format!("timeuuid parse '{s}': {e}"))
         }
+        // Milliseconds since the epoch, as CQL's timestamp encodes
+        // it. Before this arm a timestamp fell to the text path below,
+        // and the driver refused every row ("expected Ascii or Text").
+        NT::Timestamp => Ok(CqlValue::Timestamp(scylla::value::CqlTimestamp(bind_int(
+            value,
+            "timestamp",
+        )?))),
         // Less-common natives: pass through as text.
         _ => Ok(CqlValue::Text(value.to_display_string())),
     }
@@ -189,4 +199,28 @@ fn parse_float_array(s: &str) -> Option<Vec<f32>> {
         .split(',')
         .map(|p| p.trim().parse::<f32>().ok())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A timestamp column takes whole milliseconds; anything else is a
+    /// bind error, not text the driver refuses later.
+    #[test]
+    fn timestamps_bind_as_epoch_millis() {
+        let ts = |v: Value| native_to_cql(&NativeType::Timestamp, &v);
+        assert_eq!(
+            ts(Value::U64(1_700_000_000_000)),
+            Ok(CqlValue::Timestamp(scylla::value::CqlTimestamp(
+                1_700_000_000_000
+            )))
+        );
+        assert_eq!(
+            ts(Value::I64(-5)),
+            Ok(CqlValue::Timestamp(scylla::value::CqlTimestamp(-5)))
+        );
+        assert!(ts(Value::Str("yesterday".into())).is_err());
+        assert!(ts(Value::F64(1.5)).is_err());
+    }
 }

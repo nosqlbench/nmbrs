@@ -24,7 +24,7 @@ legitimately pull in real adapters as fixtures.)
 | **L1** | `nmbrs-metrics`, `nmbrs-workload` | consume the external `polydat` contract |
 | **L2** | `nmbrs-rate`, `nmbrs-adapter-openapi`, `nmbrs-metricsql` | `rate`→`metrics`; `openapi`→`workload`; `metricsql`→`metrics` (the query language atop the metric query API, [SRD 40c](40c_metric_query_api.md)) |
 | **L3** | `nmbrs-runtime` | the integration hub: `polydat` + `metrics` + `rate` + `errorhandler` + `workload` + `host` |
-| **L4** | `nmbrs-adapter-{stdout,http,plotter,cql}`, `nmbrs-tui`, `nmbrs-web`, `nmbrs-optimizers` | implement / consume the activity contract (`nmbrs-optimizers` registers optimizer plugins via inventory — SRD-86) |
+| **L4** | `nmbrs-adapter-{stdout,http,plotter,cql,pg}`, `nmbrs-tui`, `nmbrs-web`, `nmbrs-optimizers` | implement / consume the activity contract (`nmbrs-optimizers` registers optimizer plugins via inventory — SRD-86) |
 | **L5** | `nmbrs-adapter-testkit` | composite adapter (`→ stdout`) |
 | **L6** | `nmbrs` (binary) | composition root; depends on everything |
 

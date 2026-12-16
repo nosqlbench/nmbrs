@@ -31,6 +31,9 @@ pub(super) struct ScyllaRawDispenser {
     /// `consistency` is set first below; the chain then layers
     /// per-op overrides on top.
     modifiers: ModifierChain<Statement>,
+    /// `paged: true`: fetch every page (at the op's `page_size`) and
+    /// return all their rows, so the server's paging state is used.
+    paged: bool,
 }
 
 impl ScyllaRawDispenser {
@@ -39,12 +42,14 @@ impl ScyllaRawDispenser {
         consistency: Consistency,
         stmt_template: String,
         modifiers: ModifierChain<Statement>,
+        paged: bool,
     ) -> Self {
         Self {
             session,
             consistency,
             stmt_template,
             modifiers,
+            paged,
         }
     }
 }
@@ -69,6 +74,17 @@ impl OpDispenser for ScyllaRawDispenser {
             // the user didn't bind any per-op field.
             self.modifiers.apply(&mut stmt);
 
+            if self.paged {
+                let pager = self.session.query_iter(stmt, ()).await.map_err(|e| {
+                    op_error("cql_error", format_cql_error(&e.to_string(), &text), false)
+                })?;
+                let body = super::collect_pages(pager, &text).await?;
+                return Ok(OpResult {
+                    body: Some(Box::new(body)),
+                    skipped: false,
+                });
+            }
+
             let result = self.session.query_unpaged(stmt, ()).await.map_err(|e| {
                 op_error(
                     "cql_error",
@@ -77,7 +93,8 @@ impl OpDispenser for ScyllaRawDispenser {
                 )
             })?;
 
-            let body = ScyllaResultBody::from_query_result(result);
+            let body = ScyllaResultBody::from_query_result(result)
+                .map_err(|e| op_error("decode_error", e, false))?;
             let body_box: Option<Box<dyn ResultBody>> = if body.element_count() > 0 {
                 Some(Box::new(body))
             } else {

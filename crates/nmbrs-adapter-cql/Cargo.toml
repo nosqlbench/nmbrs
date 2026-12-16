@@ -46,6 +46,7 @@ half = "2"
 nmbrs-workload = { workspace = true }
 serde_json = "1"
 tokio = { version = "1", features = ["sync", "rt"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 inventory = "0.3"
 # `cql_timeuuid` Polydat node uses xxh3 to derive deterministic UUID
 # bits from a u64 seed — see common/nodes.rs.

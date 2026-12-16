@@ -567,7 +567,7 @@ impl ValidatingDispenser {
             }
             resolved
         };
-        let assertions = parse_assertions(template);
+        let assertions = parse_assertions(template)?;
         // Bare wire-name forms in `k:` / `r:` resolve against the same
         // kernel at wrap time, read as a `WireSource` through
         // `KernelWires` (SRD-68 Push 1). There is no per-cycle freshness
@@ -1251,25 +1251,49 @@ fn numeric_bound(v: &serde_json::Value) -> Option<f64> {
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
 }
 
-fn parse_assertions(template: &nmbrs_workload::model::ParsedOp) -> Vec<AssertionSpec> {
+/// Parse an op's `verify:` into assertions.
+///
+/// `verify:` is a list of assertions, or one assertion written as a
+/// map (`verify: { min_rows: 1 }`). Anything the parser cannot read
+/// is an error naming the op and the entry: an assertion that was
+/// written and then skipped would let every cycle pass unchecked,
+/// which is the failure `verify:` exists to catch.
+fn parse_assertions(
+    template: &nmbrs_workload::model::ParsedOp,
+) -> Result<Vec<AssertionSpec>, String> {
     let Some(verify) = template.params.get("verify") else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-
-    let Some(items) = verify.as_array() else {
-        return Vec::new();
+    let op = &template.name;
+    let items: Vec<&serde_json::Value> = match verify {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        serde_json::Value::Object(_) => vec![verify],
+        other => {
+            return Err(format!(
+                "op '{op}': verify must be a list of assertions or one assertion map, \
+                 not {other}"
+            ));
+        }
     };
 
     let mut assertions = Vec::new();
     for item in items {
         let Some(obj) = item.as_object() else {
-            continue;
+            return Err(format!(
+                "op '{op}': verify entry {item} is not a map; write \
+                 `- {{ field: <name>, eq: <value> }}` or `- {{ min_rows: <n> }}`"
+            ));
         };
 
         // Body-level predicates first: `min_rows: N` doesn't take
         // a `field:` because it asserts on the body's row count.
         if let Some(v) = obj.get("min_rows") {
-            let n = v.as_u64().unwrap_or(0);
+            let n = v
+                .as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                .ok_or_else(|| {
+                    format!("op '{op}': verify min_rows {v} is not a whole number of rows")
+                })?;
             assertions.push(AssertionSpec {
                 field: String::new(), // ignored for MinRows
                 predicate: AssertionPredicate::MinRows(n),
@@ -1278,7 +1302,9 @@ fn parse_assertions(template: &nmbrs_workload::model::ParsedOp) -> Vec<Assertion
         }
 
         let Some(field) = obj.get("field").and_then(|v| v.as_str()) else {
-            continue;
+            return Err(format!(
+                "op '{op}': verify entry {item} has neither `min_rows` nor a string `field`"
+            ));
         };
 
         let predicate = if let Some(v) = obj.get("eq") {
@@ -1305,10 +1331,18 @@ fn parse_assertions(template: &nmbrs_workload::model::ParsedOp) -> Vec<Assertion
             match v.as_str().unwrap_or("").to_lowercase().as_str() {
                 "not_null" | "notnull" => AssertionPredicate::NotNull,
                 "null" => AssertionPredicate::IsNull,
-                _ => continue,
+                _ => {
+                    return Err(format!(
+                        "op '{op}': verify `is: {v}` on field '{field}' — `is` takes \
+                         `null` or `not_null`"
+                    ));
+                }
             }
         } else {
-            continue;
+            return Err(format!(
+                "op '{op}': verify entry for field '{field}' has no predicate; use one of \
+                 eq, gte, lte, contains, is"
+            ));
         };
 
         assertions.push(AssertionSpec {
@@ -1316,7 +1350,7 @@ fn parse_assertions(template: &nmbrs_workload::model::ParsedOp) -> Vec<Assertion
             predicate,
         });
     }
-    assertions
+    Ok(assertions)
 }
 
 /// Allowed sub-keys under `relevancy:`. Anything outside this
@@ -1981,7 +2015,7 @@ mod tests {
                 {"min_rows": 1},
             ]),
         );
-        let assertions = parse_assertions(&template);
+        let assertions = parse_assertions(&template).unwrap();
         assert_eq!(assertions.len(), 1);
         match &assertions[0].predicate {
             AssertionPredicate::MinRows(n) => assert_eq!(*n, 1),
@@ -2392,7 +2426,7 @@ mod tests {
                 {"field": "other", "lte": 7},
             ]),
         );
-        let a = parse_assertions(&template);
+        let a = parse_assertions(&template).unwrap();
         assert!(
             matches!(a[0].predicate, AssertionPredicate::Lte(t) if t == 5.0),
             "quoted lte must parse: {:?}",
@@ -2424,7 +2458,7 @@ mod tests {
                 {"field": "value", "gte": "abc"},
             ]),
         );
-        let a = parse_assertions(&template);
+        let a = parse_assertions(&template).unwrap();
         for spec in &a {
             match &spec.predicate {
                 AssertionPredicate::MalformedBound { raw, .. } => {
@@ -2456,7 +2490,7 @@ mod tests {
                 {"field": "status", "eq": "active"},
             ]),
         );
-        let assertions = parse_assertions(&template);
+        let assertions = parse_assertions(&template).unwrap();
         assert_eq!(assertions.len(), 3);
         assert_eq!(assertions[0].field, "name");
         assert!(matches!(
@@ -2472,6 +2506,53 @@ mod tests {
     #[test]
     fn parse_assertions_missing() {
         let template = nmbrs_workload::model::ParsedOp::simple("test", "INSERT");
-        assert!(parse_assertions(&template).is_empty());
+        assert!(parse_assertions(&template).unwrap().is_empty());
+    }
+
+    /// One assertion may be written as a map; it is the same as a
+    /// one-item list.
+    #[test]
+    fn a_single_assertion_map_is_one_assertion() {
+        let mut template = nmbrs_workload::model::ParsedOp::simple("test", "SELECT");
+        template
+            .params
+            .insert("verify".into(), serde_json::json!({"min_rows": 1}));
+        let a = parse_assertions(&template).unwrap();
+        assert!(matches!(
+            a[..],
+            [AssertionSpec {
+                predicate: AssertionPredicate::MinRows(1),
+                ..
+            }]
+        ));
+    }
+
+    /// An assertion the parser cannot read fails the op's setup. It
+    /// used to be skipped, and an op whose only assertion was skipped
+    /// ran every cycle unchecked.
+    #[test]
+    fn an_unreadable_assertion_is_an_error_not_a_skip() {
+        for (verify, why) in [
+            (serde_json::json!("ok"), "list of assertions"),
+            (serde_json::json!([1]), "not a map"),
+            (serde_json::json!([{"min_rows": "many"}]), "whole number"),
+            (serde_json::json!([{"eq": "x"}]), "neither `min_rows`"),
+            (
+                serde_json::json!([{"field": "a", "is": "set"}]),
+                "`is` takes",
+            ),
+            (
+                serde_json::json!([{"field": "a", "equals": "x"}]),
+                "no predicate",
+            ),
+        ] {
+            let mut template = nmbrs_workload::model::ParsedOp::simple("t", "SELECT");
+            template.params.insert("verify".into(), verify.clone());
+            let err = parse_assertions(&template).expect_err(&verify.to_string());
+            assert!(
+                err.contains(why) && err.contains("op 't'"),
+                "{verify}: {err}"
+            );
+        }
     }
 }

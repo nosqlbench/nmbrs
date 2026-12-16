@@ -76,7 +76,10 @@ $ ./service.yaml cycles=100 concurrency=4 rate=1000
 
 **Adapters** — Protocol drivers for:
 - stdout (debugging, dry-run, format=json/csv/stmt)
-- HTTP (REST APIs, configurable timeouts)
+- HTTP (REST APIs, configurable timeouts, Basic authentication and JSON Pointer row selection)
+- [PostgreSQL](crates/nmbrs-adapter-pg/README.md) (`adapter=pg`, simple queries, prepared statements and COPY)
+- [Bolt](crates/nmbrs-adapter-bolt/README.md) (`adapter=bolt`, Cypher over Bolt 5.0 or 4.4)
+- [SPARQL 1.1](crates/nmbrs/drivers/sparql/driver.yaml) (`driver=sparql`, queries and updates over HTTP)
 - CQL (Cassandra/ScyllaDB — `cassandra-cpp` or `scylla` driver)
 - testkit (simulated service: latency, errors, capacity limits)
 
@@ -85,6 +88,16 @@ $ ./service.yaml cycles=100 concurrency=4 rate=1000
 - OpenMetrics push to Prometheus/VictoriaMetrics
 - Live TUI dashboard (`--tui`)
 - Web dashboard (`nmbrs web`)
+
+### Comparing operation results
+
+Declare `record_file: ""` in a workload’s `params` and set
+`record_file=results.jsonl` on the command line to append one JSON
+record per operation. Each record identifies the operation and cycle
+and captures the result or error after retries and verification.
+Use a fresh file for each target. The file can include statement text,
+response data and error messages, so treat it as sensitive.
+Leave the value empty for timing runs.
 
 ## Build
 

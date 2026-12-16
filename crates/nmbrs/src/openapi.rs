@@ -201,6 +201,7 @@ pub async fn run_command(args: &[String]) {
                     .unwrap_or(30_000),
                 connect_timeout_ms: None,
                 follow_redirects: true,
+                basic_auth: None,
             }))
         }
         "stdout" => {

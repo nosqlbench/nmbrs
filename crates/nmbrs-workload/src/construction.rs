@@ -564,6 +564,11 @@ pub static OP_ACTIVITY_ELEMENTS: &[ElementSpec] = &[
         &[Form::Vocab(&["visible", "hidden"])],
         "SRD-63 op-level status visibility",
     ),
+    el(
+        "record_file",
+        &[Form::Str],
+        "JSONL file each execution's outcome is appended to",
+    ),
     el("errors", &[Form::Str], "per-op error-routing override"),
     el(
         "tries",

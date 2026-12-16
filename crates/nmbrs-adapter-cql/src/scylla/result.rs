@@ -34,7 +34,10 @@ pub(super) struct ScyllaResultBody {
 }
 
 impl ScyllaResultBody {
-    pub fn from_query_result(result: QueryResult) -> Self {
+    /// The body of one response. A row that cannot be read is an
+    /// error naming it: dropping it would report a short result as the
+    /// server's answer.
+    pub fn from_query_result(result: QueryResult) -> Result<Self, String> {
         // Classify by whether the server sent a result-set schema:
         // `into_rows_result()` is Ok for a rows result (a SELECT/LWT,
         // possibly zero rows) and Err for a write/DDL acknowledgment
@@ -47,27 +50,45 @@ impl ScyllaResultBody {
                     .iter()
                     .map(|spec| spec.name().to_string())
                     .collect();
-                let mut row_maps: Vec<HashMap<String, serde_json::Value>> = Vec::new();
-                if let Ok(iter) = rows_result.rows::<Row>() {
-                    for row_result in iter {
-                        let Ok(row) = row_result else { continue };
-                        let mut row_map = HashMap::new();
-                        for (idx, cell) in row.columns.iter().enumerate() {
-                            let name = cols.get(idx).cloned().unwrap_or_default();
-                            row_map.insert(name, cql_to_json(cell.as_ref()));
-                        }
-                        row_maps.push(row_map);
-                    }
+                let iter = rows_result
+                    .rows::<Row>()
+                    .map_err(|e| format!("result rows cannot be read: {e}"))?;
+                let mut rows = Vec::new();
+                for (i, row_result) in iter.enumerate() {
+                    rows.push(
+                        row_result.map_err(|e| format!("result row {i} cannot be read: {e}"))?,
+                    );
                 }
-                Self {
-                    rows: row_maps,
-                    written_rows: 0,
-                }
+                Ok(Self::from_rows(&cols, rows))
             }
-            Err(_) => Self {
+            Err(_) => Ok(Self {
                 rows: Vec::new(),
                 written_rows: 1,
-            },
+            }),
+        }
+    }
+
+    /// A read's body from its column names and rows (every page of a
+    /// paged read).
+    pub fn from_rows(cols: &[String], rows: Vec<Row>) -> Self {
+        let rows = rows
+            .into_iter()
+            .map(|row| {
+                row.columns
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, cell)| {
+                        (
+                            cols.get(idx).cloned().unwrap_or_default(),
+                            cql_to_json(cell.as_ref()),
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            rows,
+            written_rows: 0,
         }
     }
 

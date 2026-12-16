@@ -39,6 +39,10 @@ pub(super) struct ScyllaPreparedDispenser {
     /// each cycle's statement is selected by its predicate's form and
     /// its values gathered through the plan, and `prepared` is unused.
     fragments: Option<FragmentStatements>,
+    /// Bind names sent as UNSET (op field `unset:`), never as a value.
+    unset: Vec<String>,
+    /// `paged: true`: fetch every page and return all their rows.
+    paged: bool,
 }
 
 impl ScyllaPreparedDispenser {
@@ -48,6 +52,8 @@ impl ScyllaPreparedDispenser {
         stmt_text: String,
         bind_names: Vec<String>,
         fragments: Option<FragmentStatements>,
+        unset: Vec<String>,
+        paged: bool,
     ) -> Self {
         Self {
             session,
@@ -55,6 +61,8 @@ impl ScyllaPreparedDispenser {
             stmt_text,
             bind_names,
             fragments,
+            unset,
+            paged,
         }
     }
 }
@@ -91,19 +99,52 @@ impl OpDispenser for ScyllaPreparedDispenser {
                 }
                 None => {
                     // SRD-68 Push 5: pull values by bind-point name in
-                    // `?` order through the generic wires API. Empty
-                    // string is the legacy fallback for an unresolved
-                    // bind name; the Polydat compiler should have
-                    // provisioned every name, but an absent name
-                    // shouldn't fail-stop the cycle.
+                    // `?` order through the generic wires API. A name
+                    // with no value is a bind error: sending an empty
+                    // string in its place would write a value nobody
+                    // chose. A name listed in `unset:` is sent as UNSET.
                     let bind_values: Vec<Value> = self
                         .bind_names
                         .iter()
-                        .map(|name| wires.get(name).unwrap_or(Value::Str(String::new().into())))
-                        .collect();
+                        .map(|name| {
+                            if self.unset.contains(name) {
+                                return Ok(Value::None);
+                            }
+                            wires.get(name).ok_or_else(|| {
+                                op_error(
+                                    "bind_error",
+                                    format!("bind point `{name}` has no value this cycle"),
+                                    false,
+                                )
+                            })
+                        })
+                        .collect::<Result<_, _>>()?;
                     let col_specs = self.prepared.get_variable_col_specs();
-                    let row = binders::build_row(col_specs, &bind_values)
+                    let mut row = binders::build_row(col_specs, &bind_values)
                         .map_err(|e| op_error("bind_error", e, false))?;
+                    for (cell, name) in row.iter_mut().zip(&self.bind_names) {
+                        if self.unset.contains(name) {
+                            *cell = binders::NmbrsCell::Unset;
+                        }
+                    }
+                    if self.paged {
+                        let pager = self
+                            .session
+                            .execute_iter((*self.prepared).clone(), row)
+                            .await
+                            .map_err(|e| {
+                                op_error(
+                                    "cql_error",
+                                    format_cql_error(&e.to_string(), &self.stmt_text),
+                                    false,
+                                )
+                            })?;
+                        let body = super::collect_pages(pager, &self.stmt_text).await?;
+                        return Ok(OpResult {
+                            body: Some(Box::new(body)),
+                            skipped: false,
+                        });
+                    }
                     self.session
                         .execute_unpaged(&self.prepared, row)
                         .await
@@ -111,7 +152,8 @@ impl OpDispenser for ScyllaPreparedDispenser {
                 }
             };
 
-            let body = ScyllaResultBody::from_query_result(result);
+            let body = ScyllaResultBody::from_query_result(result)
+                .map_err(|e| op_error("decode_error", e, false))?;
             let body_box: Option<Box<dyn ResultBody>> = if body.element_count() > 0 {
                 Some(Box::new(body))
             } else {

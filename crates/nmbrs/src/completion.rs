@@ -252,6 +252,13 @@ pub static RUN_KV_PARAMS: &[crate::cli_spec::KvParam] = &[
     },
     RATE_KV_PARAM,
     ERRORS_KV_PARAM,
+    // The `record_file` wrapper (wrappers/record.rs): a workload declares
+    // it once in `params:` and every op inherits it; nothing references
+    // it as `{record_file}`.
+    crate::cli_spec::KvParam {
+        key: "record_file=",
+        provider: free_form,
+    },
     // SRD-82 Part 3b — workload-root total-attempts budget (the `tries`
     // sigil for the conditional tries wrapper). Absent → single attempt.
     crate::cli_spec::KvParam {

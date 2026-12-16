@@ -732,6 +732,17 @@ impl DriverAdapter for CqlAdapter {
         Box<dyn std::future::Future<Output = Result<Box<dyn OpDispenser>, String>> + Send + 'a>,
     > {
         Box::pin(async move {
+            // `paged:` and `unset:` are read by the scylla engine only;
+            // ignoring them here would run a different test than asked.
+            if let Some(f) = ["paged", "unset"]
+                .into_iter()
+                .find(|f| template.op.contains_key(*f))
+            {
+                return Err(format!(
+                    "op '{}': `{f}:` is supported by the scylla engine only (cqldriver=scylla)",
+                    template.name
+                ));
+            }
             // Find the statement text and determine execution mode from the field name.
             let (stmt_text, mode) = STMT_FIELD_NAMES
                 .iter()

@@ -1,0 +1,22 @@
+[package]
+name = "nmbrs-adapter-bolt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bolt adapter for nmbrs: runs Cypher workloads over the Bolt protocol"
+keywords = ["nosqlbench", "workload", "benchmark", "bolt", "cypher"]
+categories = ["command-line-utilities", "database"]
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+nmbrs-runtime = { workspace = true }
+polydat = "0.17.0"
+nmbrs-workload = { workspace = true }
+serde_json = "1"
+inventory = "0.3.24"
+tokio = { version = "1", features = ["net", "io-util", "time", "sync", "rt"] }
+
+[dev-dependencies]
+# The connection tests stand up an in-process Bolt server.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }

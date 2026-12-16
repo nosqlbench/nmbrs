@@ -136,7 +136,9 @@ not share a session.
 
 ## `password_file`
 
-The `cql` adapter takes `password_file=<path>`:
+The `cql`, `pg` and `bolt` adapters take `password_file=<path>`. All three
+read it through one function, `secret_params::password_from_params`, so the
+rules below hold for each and every message starts with the adapter's name:
 
 - the file's content, with one trailing line ending removed, is the
   password;

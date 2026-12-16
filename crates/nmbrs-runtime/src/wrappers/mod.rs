@@ -34,6 +34,7 @@
 //! | `rate:` | [`rate`] | Per-op rate limiter, independent of the activity-level limiter and of every other op's. Each instance owns its own limiter and acquires on every dispatch. |
 //! | `fields:` | [`fields`] | Prints the rendered op text per cycle — the "what did this op actually send" surface. |
 //! | `readout:` | [`readout`] | Opt-in per-op status visibility: reports an op-level lifecycle (start / complete / fail) so a long op appears as its own timed leaf rather than silence. |
+//! | `record_file:` | [`record`] | Appends each execution's terminal outcome (status, body or error, the op's fields) to a JSONL file, for any adapter. Usually set once as a workload param; empty is off. |
 //! | `memo:` | [`memo`] | Publishes a short human-visible string to the activity's memo slot before and/or after the op — the `[[ … ]]` line. |
 //! | `gutter:` | [`gutter`] | Publishes the phase's contextual left-gutter cell from polydat templates. Distinct from `memo`, which owns the memo line. |
 //! | `errors:` | [`errors`] | Error routing. The outermost OP-level wrapper: it sees the one terminal outcome of the whole stack and applies the op's error policy (warn / count / stop). |
@@ -75,6 +76,8 @@ pub mod poll;
 pub use poll::{PollingDispenser, PollingMetrics};
 pub mod readout;
 pub use readout::ReadoutDispenser;
+pub mod record;
+pub use record::RecordDispenser;
 pub mod result;
 pub use result::ResultDispenser;
 pub mod metrics;

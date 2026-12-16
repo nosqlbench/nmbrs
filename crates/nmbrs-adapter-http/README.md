@@ -14,7 +14,7 @@ This adapter is used through the `nmbrs` CLI. Select it with `adapter=http`.
 | Param | Default | Effect |
 |-------|---------|--------|
 | `base_url` (alias `host`) | none | Prefix for any op URL that does not start with `http://` or `https://`. |
-| `timeout` | `30000` | Timeout for the whole request, in milliseconds. It applies to every request unless an op sets `request_timeout_ms`. |
+| `timeout` | `30000` | Timeout for the whole request: whole milliseconds (`5000`) or a duration with a unit (`5s`). It applies to every request unless an op sets `request_timeout_ms`. A value that does not parse fails the run. |
 
 Redirects are followed, up to 10.
 
@@ -31,9 +31,10 @@ the workload is initialized.
 | `content_type` | `application/json` | The `Content-Type` header, which is sent on every request. Fixed per op. |
 | `headers` | none | Extra headers, one `Name: Value` per line. Bind points are filled in on each cycle. |
 | `ok_status` | 2xx | The status codes that count as success, as codes and inclusive ranges: `"200-299,404"`. |
-| `request_timeout_ms` | adapter `timeout` | Request timeout for this op, in milliseconds. |
-| `connect_timeout` | OS default | Connect-phase timeout for this op, as a duration string such as `"15s"` or `"500ms"`. |
+| `request_timeout_ms` | adapter `timeout` | Request timeout for this op, in whole milliseconds. Any other value fails the op's setup. |
+| `connect_timeout` | OS default | Connect-phase timeout for this op, as a duration such as `"15s"` or `"500ms"` (a bare number is seconds). Any other value fails the op's setup. |
 | `on_timeout` | none | `accept` turns a client-side request timeout into a success with no body, instead of an error. Other errors are not affected. |
+| `rows_at` | none | A JSON pointer to the array of result rows in the response, such as `/results/bindings` for SPARQL results. The op's result is then that array, so `min_rows` counts its rows and `verify:` fields read the first one. A success response without an array there fails the op with `RowsAtMissing`. |
 | `expect_body` | `true` | Set `false` when an empty result is normal for this op. The log line for an accepted timeout then drops from Warn to Debug. |
 
 ### Results and errors

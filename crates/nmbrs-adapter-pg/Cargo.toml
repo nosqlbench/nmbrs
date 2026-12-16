@@ -1,0 +1,31 @@
+[package]
+name = "nmbrs-adapter-pg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PostgreSQL wire-protocol adapter for nmbrs: simple, prepared and COPY operations"
+keywords = ["nosqlbench", "workload", "benchmark", "postgres"]
+categories = ["command-line-utilities", "database"]
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+nmbrs-runtime = { workspace = true }
+nmbrs-workload = { workspace = true }
+polydat = "0.17.0"
+tokio = { version = "1", features = ["rt", "sync", "time", "net", "io-util"] }
+# The pure-Rust PostgreSQL client: async on tokio (nmbrs's runtime), the
+# extended protocol with server-reported parameter types (what binder
+# verification reads), and the simple-query protocol.
+tokio-postgres = { version = "0.7.18", default-features = false, features = ["runtime"] }
+# Its message codec and authentication, for COPY through the simple-query
+# protocol, which tokio-postgres does not offer (SRD-124 §3.3).
+postgres-protocol = "0.6.12"
+fallible-iterator = "0.2"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+serde_json = "1"
+inventory = "0.3.24"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

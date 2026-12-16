@@ -234,14 +234,7 @@ impl CqlConfig {
         // An empty value is how a workload declares the param without
         // giving it; it is the same as leaving the param out.
         let given = |name: &str| params.get(name).filter(|v| !v.is_empty());
-        config.password = match (given("password"), given("password_file")) {
-            (Some(_), Some(_)) => {
-                return Err("`password` and `password_file` were both given; give one".into());
-            }
-            (Some(v), None) => Some(v.clone()),
-            (None, Some(path)) => Some(read_password_file(path)?),
-            (None, None) => None,
-        };
+        config.password = nmbrs_runtime::secret_params::password_from_params("cql", params)?;
         config.username = given("username").cloned();
         // Credentials are a pair. One without the other would open an
         // unauthenticated session and say nothing.
@@ -430,22 +423,6 @@ impl CqlEndpoint {
             ),
         }
     }
-}
-
-/// The password a `password_file` holds: the file's content with one
-/// trailing line ending removed (SRD-122). The path, not the content,
-/// is what a run's params record.
-fn read_password_file(path: &str) -> Result<String, String> {
-    let content =
-        std::fs::read_to_string(path).map_err(|e| format!("password_file '{path}': {e}"))?;
-    let password = content
-        .strip_suffix("\r\n")
-        .or_else(|| content.strip_suffix('\n'))
-        .unwrap_or(&content);
-    if password.is_empty() {
-        return Err(format!("password_file '{path}' is empty"));
-    }
-    Ok(password.to_string())
 }
 
 impl CqlConsistency {

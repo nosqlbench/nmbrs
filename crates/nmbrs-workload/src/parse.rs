@@ -2399,6 +2399,10 @@ fn normalize_op_object(
         // `readout` wrapper's trigger (which reads params) sees it rather
         // than the field falling through to the adapter op payload.
         "readout",
+        // `record_file:` names the JSONL file the record wrapper appends
+        // each execution's outcome to; excised into params so the
+        // wrapper's trigger sees it and the adapter never does.
+        "record_file",
         // SRD-82 op shell — a per-op error-routing override (`errors:
         // "<pattern>:<actions>"`), resolved into a child of the phase policy
         // and pinned to this op's dispenser, and the op-level `tries:`
