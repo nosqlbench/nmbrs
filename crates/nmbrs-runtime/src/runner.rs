@@ -2266,9 +2266,20 @@ async fn run_execution(
         }
     }
 
-    // For non-phased workloads, require at least some ops
+    // For non-phased workloads, require at least some ops. Say why there
+    // are none: the tag filter excluded them, or the workload declares
+    // none to run (a file of `op_templates:` is extended, not run).
     if ops.is_empty() && phases.is_empty() {
-        return Err("no ops selected (tag filter may have excluded all ops)".into());
+        return Err(match &tag_filter {
+            Some(filter) => format!(
+                "no ops selected: the tag filter `tags={filter}` excluded every op \
+                 of the workload"
+            ),
+            None => "no ops to run: the workload declares no `ops:` and no `phases:`; \
+                     a file of `op_templates:` alone is meant to be extended \
+                     (`extends:`) by a workload that uses them"
+                .to_string(),
+        });
     }
 
     if phases.is_empty() {
@@ -6008,6 +6019,26 @@ pub fn load_bound_workload_from_path(
         Some(target) => {
             let file = path.to_string_lossy();
             bind_into_declared_blueprint(workload, &target, Some(file.as_ref()), false, params)
+        }
+        None => Ok(workload),
+    }
+}
+
+/// Load the bundled workload `bundled` as a run of it by name would: its
+/// `extends:` chain merged through the catalog and, when it is an
+/// implementation, bound into its blueprint (SRD-108).
+pub fn load_bound_bundled_workload(
+    bundled: &'static nmbrs_workload::catalog::BundledWorkload,
+    params: &HashMap<String, String>,
+) -> Result<nmbrs_workload::model::Workload, String> {
+    let (merged, res_warnings) = nmbrs_workload::extends::load_and_merge_bundled(bundled)
+        .map_err(|e| format!("bundled workload `{}`: {e}", bundled.name))?;
+    let mut workload = nmbrs_workload::parse::parse_workload(&merged, params)
+        .map_err(|e| format!("parse bundled workload `{}`: {e}", bundled.name))?;
+    workload.resolution_warnings.extend(res_warnings);
+    match workload.implements.clone() {
+        Some(target) => {
+            bind_into_declared_blueprint(workload, &target, Some(bundled.name), true, params)
         }
         None => Ok(workload),
     }

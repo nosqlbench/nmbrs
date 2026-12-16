@@ -70,4 +70,4 @@ op_templates:
 # only where a workload instantiates them (see petstore_workload.yaml).
 #@ case a_library_runs_nothing_by_itself
 #@   run adapter=stdout
-#@   expect-fail no ops selected
+#@   expect-fail no ops to run

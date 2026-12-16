@@ -1299,6 +1299,27 @@ async fn run_scenario_body(
 // (run_phase) work; at depth = Phase the walker still pushes every
 // node but skips the execution at run_phase's internal short-circuit.
 
+/// Mark a phase a dry run's structural walk passed over without running
+/// it (`dryrun=phase`): a zero-duration completion on the scene tree and
+/// the observer, so the post-run summary shows it walked and the
+/// unreached-phase check does not report it as never run.
+fn mark_walked_phase_completed(
+    ctx: &mut ExecCtx,
+    phase_node_id: crate::scene_tree::SceneNodeId,
+    name: &str,
+    labels: &str,
+) {
+    crate::scene_tree::with_global_mut(|t| {
+        t.set_phase_running_at(phase_node_id, 0);
+        t.set_phase_completed_at(phase_node_id, 0.0);
+    });
+    ctx.observer
+        .phase_starting(phase_node_id, name, labels, 0, 0, 0);
+    ctx.observer
+        .phase_completed(phase_node_id, name, labels, 0.0);
+    crate::phase_end_triggers::fire_phase_completed(name, labels, 0.0);
+}
+
 fn push_phase_scene_node(
     parent_id: crate::scene_tree::SceneNodeId,
     yaml_path: Vec<crate::checkpoint::PathSegment>,
@@ -1857,25 +1878,7 @@ fn execute_node<'a>(
                         // makes the TUI margin read `N/N` 50 ms
                         // into the run.
                         if !ctx.pre_map_only {
-                            crate::scene_tree::with_global_mut(|t| {
-                                t.set_phase_running_at(phase_node_id, 0);
-                                t.set_phase_completed_at(phase_node_id, 0.0);
-                            });
-                            ctx.observer.phase_starting(
-                                phase_node_id,
-                                name,
-                                &phase_labels,
-                                0,
-                                0,
-                                0,
-                            );
-                            ctx.observer
-                                .phase_completed(phase_node_id, name, &phase_labels, 0.0);
-                            crate::phase_end_triggers::fire_phase_completed(
-                                name,
-                                &phase_labels,
-                                0.0,
-                            );
+                            mark_walked_phase_completed(ctx, phase_node_id, name, &phase_labels);
                         }
                     } else if refine_missing_skip {
                         // SRD-77 refine `scope=missing` skip:
@@ -3931,15 +3934,24 @@ async fn run_one_iteration(
             // spawning this iteration; the executional
             // `run_phase` only runs at depth >= Op. SRD 18b
             // §"Single Walker Contract" point 3.
+            // SRD-100 P1c — for a Phase terminal, the dispatcher
+            // (comprehension / optimize) set this ctx's
+            // `scene_tree_parent_id` to the per-iter Phase node
+            // itself before spawning the iteration, so it IS this
+            // phase's dispatch-time row key.
+            let phase_node_id = ctx.scene_tree_parent_id;
             if ctx.diag.depth >= crate::runner::ExecDepth::Op {
-                // SRD-100 P1c — for a Phase terminal, the dispatcher
-                // (comprehension / optimize) set this ctx's
-                // `scene_tree_parent_id` to the per-iter Phase node
-                // itself before spawning the iteration, so it IS this
-                // phase's dispatch-time row key.
-                let phase_node_id = ctx.scene_tree_parent_id;
                 run_phase_layered(ctx, name, phase_node_id).await
             } else {
+                // A dry run's structural walk (`dryrun=phase`) passes the
+                // iteration's phase over, as it does an ordinary phase: it
+                // is marked walked, or the post-run check reports it as
+                // never run and the run exits 2. The pre-map pass walks the
+                // same depth but is not a run, so it marks nothing.
+                if !ctx.pre_map_only {
+                    let labels = canonical_phase_label(&ctx.coord_path);
+                    mark_walked_phase_completed(ctx, phase_node_id, name, &labels);
+                }
                 crate::phase_outcome::Outcome::skipped()
             }
         }
