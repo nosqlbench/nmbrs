@@ -514,12 +514,11 @@ phases:
     );
     // SRD-82 §"Panic reporting: one full render" (catchup C3):
     // the runtime declares downstream reporting, so the hook
-    // prints ONE short first-line notice; headlines (stop_reason,
-    // footer) are first-line short form; the `errors:` block owns
-    // the full multi-line render.
+    // prints nothing; headlines (stop_reason, footer) are first-line
+    // short form; the `errors:` block owns the full multi-line render.
     assert!(
-        stderr.contains("op eval panic (detail in phase errors)"),
-        "hook prints the short notice: {stderr}"
+        !stderr.contains("op eval panic"),
+        "the hook prints no notice of its own: {stderr}"
     );
     assert!(
         !stderr

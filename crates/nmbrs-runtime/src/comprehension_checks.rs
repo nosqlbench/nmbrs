@@ -26,7 +26,7 @@ use polydat::kernel::interp::Lookup;
 
 /// Validate a scenario comprehension as polydat's `for` statement does
 /// before it dispenses tuples: context-free sources flattened against
-/// `scope`, the V-axioms checked (`Strict` mode promotes degenerate
+/// `scope` (one that is evaluated and fails is an error), the V-axioms checked (`Strict` mode promotes degenerate
 /// compositions to errors), and a continuous space with no sampling
 /// order refused.
 ///
@@ -43,7 +43,9 @@ pub(crate) fn validate_for_dispense(
     } else {
         polydat::iteration::comprehension::validate::Mode::Permissive
     };
-    let flat = flatten_static_sources(comp, scope);
+    // A source the compile evaluates and that fails is refused here, in
+    // the words the traversal would report it with.
+    let flat = flatten_static_sources(comp, scope).map_err(|e| e.to_string())?;
     let validated = validate(&flat, mode).map_err(|e| format!("for_each: {e}"))?;
     check_dispensable(&validated).map_err(|e| format!("for_each: {e}"))?;
     let warnings = validated
@@ -224,6 +226,35 @@ mod tests {
     fn a_filter_that_keeps_something_is_not_an_error() {
         let (_, empty) = outcome(r#"size in ["1m","10m"] where {size} == "1m""#);
         assert!(empty.is_none(), "{empty:?}");
+    }
+
+    /// A cartesian whose sources name params the scope holds has a
+    /// closed-form index, so `extrema` can order it (the shape of a
+    /// workload's parameter sweep), whether a source names its param
+    /// bare or as a placeholder.
+    #[test]
+    fn extrema_orders_a_cartesian_of_param_sources() {
+        use polydat::iteration::comprehension::spec::{ComprehensionSpec, ForSpec};
+        let scope = crate::interpreter_kernel(
+            r#"
+            extern a_v: str = "1, 2"
+            extern b_v: str = "x, y"
+            const a := a_v
+            const b := b_v
+        "#,
+        )
+        .expect("compile");
+        for text in ["a in a_v, b in b_v", "a in {a_v}, b in {b_v}"] {
+            let comp = ComprehensionSpec {
+                r#for: ForSpec::Inline(text.into()),
+                r#where: None,
+                order: Some("extrema/1".into()),
+            }
+            .into_algebra()
+            .expect("algebra");
+            let result = validate_for_dispense(&comp, &scope, false);
+            assert!(result.is_ok(), "`{text}`: {:?}", result.err());
+        }
     }
 
     /// No filter, no filter error: an empty source is another rule's.

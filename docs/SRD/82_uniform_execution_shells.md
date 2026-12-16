@@ -808,12 +808,12 @@ The contract now:
   catcher) and the phase footer row render only the first line of
   the message. Multi-line text in a status row was a display bug
   in its own right.
-- **The panic hook degrades to one short line when a downstream
-  reporter exists.** The runtime declares
+- **The panic hook is silent when a downstream reporter exists.**
+  The runtime declares
   `polydat::set_panic_reporting_downstream(true)` when it installs
-  its fiber machinery; the enrich-and-re-raise hook then prints a
-  single first-line notice instead of the full body + backtrace
-  pointer. Bare polydat consumers (tools, tests, library callers)
+  its fiber machinery; the enrich-and-re-raise hook then prints
+  nothing (polydat ≥ 0.17.1), so the cause appears once, in the
+  `errors:` block. Bare polydat consumers (tools, tests, library callers)
   never set the hint, so the hook's full print — the guarantee
   that a panic is never invisible — is unchanged for them. The
   hint means "a reporter exists", not "suppress": the full text

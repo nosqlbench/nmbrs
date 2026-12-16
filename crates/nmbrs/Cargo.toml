@@ -8,6 +8,9 @@ keywords = ["nosqlbench", "workload", "benchmark", "data-generation"]
 categories = ["command-line-utilities", "simulation"]
 repository.workspace = true
 readme = "README.md"
+# The interim dataset fixture the workspace's own checks read; the
+# published crate does not carry it (see its README).
+exclude = ["tests/fixtures/synthetic-1k/"]
 
 [[bin]]
 name = "nmbrs"
@@ -43,7 +46,7 @@ openapi = ["dep:nmbrs-adapter-openapi", "dep:openapiv3"]
 flamegraph = ["nmbrs-runtime/flamegraph"]
 
 [dependencies]
-polydat = "0.17.0"
+polydat = "0.18.0"
 # The sqlite metrics-access backend now lives in nmbrs-metrics (SRD-86
 # §"The metric-reader surface"); the CLI locates it via the queryapi.
 nmbrs-host = { workspace = true }
@@ -117,7 +120,7 @@ regex = "1"
 # The small predicated dataset vectordata embeds, reached through
 # polydat: the fixture `vector_predicated_workload` runs the predicated
 # blueprint over (SRD-115).
-polydat = { version = "0.17.0", features = ["vectordata-fixtures"] }
+polydat = { version = "0.18.0", features = ["vectordata-fixtures"] }
 # SRD-100 P2 — the `tui_display_harness` example builds a
 # `PhaseRenderHandle` (whose `memo` is an `ArcSwap<String>`) to drive the
 # consumer-side status fold without a real activity.
