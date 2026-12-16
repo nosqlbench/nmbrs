@@ -12,6 +12,7 @@
 #
 #   nmbrs run driver=vendorx scenario=search_perf
 
+#@ requires dataset {dataset} (the vector dataset the suite reads)
 description: |
   vendorx implementation of the vector_suite blueprint: literal
   REST requests for the full suite — schema, loads, build-wait,

@@ -1,0 +1,370 @@
+# Fully synthetic BQGDMPRF dataset — 1K base vectors, dim=128
+#
+# This dataset is self-contained: every artifact is generated from
+# scratch by the pipeline. No external source files are needed.
+# It serves as the canonical test fixture for:
+#   - Full pipeline execution (all facets)
+#   - vectordata unified API integration tests
+#   - Remote (HTTP) access tests via test server
+#   - Variable-length vvec with offset index
+#
+# Usage:
+#   veks run dataset.yaml          # generate everything
+#   veks run dataset.yaml --clean  # regenerate from scratch
+#
+# Pipeline stages:
+#   1. Generate random base vectors (1K × 128, f32)
+#   2. Generate random query vectors (100 × 128, f32)
+#   3. Compute brute-force KNN ground truth (k=100)
+#   4. Verify KNN correctness
+#   5. Generate random metadata labels (1K × u8, range 0..12)
+#   6. Generate random equality predicates (100 × u8, range 0..12)
+#   7. Evaluate predicates → variable-length ivvec results
+#   8. Verify predicates via SQLite oracle
+#   9. Compute filtered KNN (brute-force, predicate pre-filtering)
+#  10. Verify filtered KNN
+#  11. Build vvec offset indices
+#  12. Generate merkle trees + catalog
+
+format_version: 1
+name: synthetic-1k
+
+attributes:
+  distance_function: L2
+  is_zero_vector_free: true
+  is_duplicate_vector_free: true
+
+upstream:
+  defaults:
+    seed: '42'
+  steps:
+  - id: generate-base
+    run: generate vectors
+    description: Generate 1K random base vectors
+    output: profiles/base/base_vectors.fvec
+    dimension: 128
+    count: 1000
+    seed: 42
+    distribution: gaussian
+  - id: generate-queries
+    run: generate vectors
+    description: Generate 100 random query vectors
+    output: profiles/base/query_vectors.fvec
+    dimension: 128
+    count: 100
+    seed: 1337
+    distribution: gaussian
+  - id: scan-zeros
+    run: analyze find-zeros
+    description: Scan base vectors for zero vectors
+    after:
+    - generate-base
+    source: profiles/base/base_vectors.fvec
+  - id: scan-duplicates
+    run: analyze find-duplicates
+    description: Scan base vectors for duplicates
+    after:
+    - generate-base
+    source: profiles/base/base_vectors.fvec
+  - id: compute-knn
+    run: compute knn
+    description: Compute brute-force exact KNN ground truth
+    after:
+    - generate-base
+    - generate-queries
+    per_profile: true
+    base: profiles/base/base_vectors.fvec
+    query: profiles/base/query_vectors.fvec
+    indices: neighbor_indices.ivec
+    distances: neighbor_distances.fvec
+    neighbors: 100
+    metric: L2
+    normalized: false
+  - id: verify-knn
+    run: verify knn-consolidated
+    description: Verify KNN ground truth via brute-force recomputation
+    after:
+    - compute-knn
+    base: profiles/base/base_vectors.fvec
+    query: profiles/base/query_vectors.fvec
+    metric: L2
+    normalized: false
+    sample: 100
+    seed: 42
+    output: ${cache}/verify_knn.json
+  - id: generate-metadata
+    run: generate metadata
+    description: Generate random integer metadata labels
+    after:
+    - generate-base
+    output: profiles/base/metadata_content.u8
+    count: 1000
+    fields: 1
+    range-min: 0
+    range-max: 12
+    seed: 42
+    format: u8
+  - id: generate-predicates
+    run: generate simple-predicates
+    description: Generate simple integer equality predicates
+    after:
+    - generate-metadata
+    output: profiles/base/predicates.u8
+    count: 100
+    seed: 42
+    fields: 1
+    range-min: 0
+    range-max: 12
+    format: u8
+  - id: partition-profiles
+    run: compute partition-profiles
+    description: Create per-label oracle partition profiles
+    after:
+    - verify-knn
+    - generate-metadata
+    - generate-predicates
+    base: profiles/base/base_vectors.fvec
+    query: profiles/base/query_vectors.fvec
+    metadata: profiles/base/metadata_content.u8
+    predicates: profiles/base/predicates.u8
+    neighbors: 100
+    metric: L2
+    allowed-partitions: 12
+    on-undersized: include
+  - id: evaluate-predicates
+    run: compute evaluate-predicates
+    description: Evaluate predicates against metadata
+    after:
+    - generate-predicates
+    - generate-metadata
+    per_profile: true
+    phase: 1
+    source: profiles/base/metadata_content.u8
+    predicates: profiles/base/predicates.u8
+    selectivity: 0.08333333333333333
+    mode: simple-int-eq
+    fields: 1
+    range: '[0,1000)'
+    output: metadata_indices.ivvec
+  - id: verify-predicates-sqlite
+    run: verify predicates-sqlite
+    description: Verify predicate evaluations using SQLite oracle
+    after:
+    - evaluate-predicates
+    per_profile: true
+    phase: 1
+    metadata: profiles/base/metadata_content.u8
+    predicates: profiles/base/predicates.u8
+    results: metadata_indices.ivvec
+    fields: 1
+    output: ${cache}/verify_predicates_sqlite_${profile_name}.json
+  - id: compute-prefiltered-knn
+    run: compute prefiltered-knn
+    description: Compute pre-filter KNN ground truth (F facet)
+    after:
+    - verify-predicates-sqlite
+    per_profile: true
+    phase: 2
+    base: profiles/base/base_vectors.fvec
+    query: profiles/base/query_vectors.fvec
+    metadata-indices: metadata_indices.ivvec
+    indices: prefiltered_neighbor_indices.ivec
+    distances: prefiltered_neighbor_distances.fvec
+    neighbors: 100
+    metric: L2
+  - id: verify-prefiltered-knn
+    run: verify prefiltered-knn-consolidated
+    description: Verify pre-filter KNN results
+    after:
+    - compute-prefiltered-knn
+    base: profiles/base/base_vectors.fvec
+    query: profiles/base/query_vectors.fvec
+    metadata: profiles/base/metadata_content.u8
+    predicates: profiles/base/predicates.u8
+    metric: L2
+    normalized: false
+    sample: 50
+    seed: 42
+    output: ${cache}/verify_prefiltered_knn.json
+  - id: compute-postfiltered-knn
+    run: compute postfiltered-knn
+    description: Derive post-filter KNN ground truth (E = G ∩ R)
+    after:
+    - compute-knn
+    - evaluate-predicates
+    per_profile: true
+    phase: 2
+    ground-truth: neighbor_indices.ivec
+    ground-truth-distances: neighbor_distances.fvec
+    metadata-indices: metadata_indices.ivvec
+    indices: postfiltered_neighbor_indices.ivec
+    distances: postfiltered_neighbor_distances.fvec
+  - id: verify-postfiltered-knn
+    run: verify postfiltered-knn-consolidated
+    description: Verify post-filter KNN (E = G ∩ R) via re-derivation
+    after:
+    - compute-postfiltered-knn
+    sample: 50
+    seed: 42
+    output: ${cache}/verify_postfiltered_knn.json
+  - id: generate-dataset-json
+    run: generate dataset-json
+    description: Generate dataset.json
+    after:
+    - verify-prefiltered-knn
+    - verify-postfiltered-knn
+    - verify-predicates-sqlite
+    finalize: true
+  - id: generate-variables-json
+    run: generate variables-json
+    description: Generate variables.json
+    after:
+    - generate-dataset-json
+    finalize: true
+  - id: generate-dataset-log-jsonl
+    run: generate dataset-log-jsonl
+    description: Generate dataset.jsonl
+    after:
+    - generate-dataset-json
+    finalize: true
+  - id: generate-catalog
+    run: catalog generate
+    description: Generate catalog index
+    after:
+    - generate-variables-json
+    - generate-dataset-log-jsonl
+    finalize: true
+    source: .
+  - id: generate-merkle
+    run: merkle create
+    description: Create merkle hash trees
+    after:
+    - generate-catalog
+    finalize: true
+    source: .
+    min-size: 0
+
+profiles:
+  default:
+    maxk: 100
+    base_vectors: profiles/base/base_vectors.fvec
+    query_vectors: profiles/base/query_vectors.fvec
+    neighbor_indices: profiles/default/neighbor_indices.ivec
+    neighbor_distances: profiles/default/neighbor_distances.fvec
+    metadata_content: profiles/base/metadata_content.u8
+    metadata_predicates: profiles/base/predicates.u8
+    metadata_results: profiles/default/metadata_indices.ivvec
+    prefiltered_neighbor_indices: profiles/default/prefiltered_neighbor_indices.ivec
+    prefiltered_neighbor_distances: profiles/default/prefiltered_neighbor_distances.fvec
+    postfiltered_neighbor_indices: profiles/default/postfiltered_neighbor_indices.ivec
+    postfiltered_neighbor_distances: profiles/default/postfiltered_neighbor_distances.fvec
+    metadata_indices: profiles/default/metadata_indices.ivvec
+  label_05:
+    maxk: 100
+    base_count: 73
+    base_vectors: profiles/label_05/base_vectors.fvecs
+    query_vectors: profiles/label_05/query_vectors.fvecs
+    neighbor_indices: profiles/label_05/neighbor_indices.ivec
+    neighbor_distances: profiles/label_05/neighbor_distances.fvec
+  label_01:
+    maxk: 100
+    base_count: 77
+    base_vectors: profiles/label_01/base_vectors.fvecs
+    query_vectors: profiles/label_01/query_vectors.fvecs
+    neighbor_indices: profiles/label_01/neighbor_indices.ivec
+    neighbor_distances: profiles/label_01/neighbor_distances.fvec
+  label_08:
+    maxk: 100
+    base_count: 77
+    base_vectors: profiles/label_08/base_vectors.fvecs
+    query_vectors: profiles/label_08/query_vectors.fvecs
+    neighbor_indices: profiles/label_08/neighbor_indices.ivec
+    neighbor_distances: profiles/label_08/neighbor_distances.fvec
+  label_00:
+    maxk: 100
+    base_count: 80
+    base_vectors: profiles/label_00/base_vectors.fvecs
+    query_vectors: profiles/label_00/query_vectors.fvecs
+    neighbor_indices: profiles/label_00/neighbor_indices.ivec
+    neighbor_distances: profiles/label_00/neighbor_distances.fvec
+  label_02:
+    maxk: 100
+    base_count: 80
+    base_vectors: profiles/label_02/base_vectors.fvecs
+    query_vectors: profiles/label_02/query_vectors.fvecs
+    neighbor_indices: profiles/label_02/neighbor_indices.ivec
+    neighbor_distances: profiles/label_02/neighbor_distances.fvec
+  label_09:
+    maxk: 100
+    base_count: 81
+    base_vectors: profiles/label_09/base_vectors.fvecs
+    query_vectors: profiles/label_09/query_vectors.fvecs
+    neighbor_indices: profiles/label_09/neighbor_indices.ivec
+    neighbor_distances: profiles/label_09/neighbor_distances.fvec
+  label_07:
+    maxk: 100
+    base_count: 84
+    base_vectors: profiles/label_07/base_vectors.fvecs
+    query_vectors: profiles/label_07/query_vectors.fvecs
+    neighbor_indices: profiles/label_07/neighbor_indices.ivec
+    neighbor_distances: profiles/label_07/neighbor_distances.fvec
+  label_10:
+    maxk: 100
+    base_count: 85
+    base_vectors: profiles/label_10/base_vectors.fvecs
+    query_vectors: profiles/label_10/query_vectors.fvecs
+    neighbor_indices: profiles/label_10/neighbor_indices.ivec
+    neighbor_distances: profiles/label_10/neighbor_distances.fvec
+  label_04:
+    maxk: 100
+    base_count: 87
+    base_vectors: profiles/label_04/base_vectors.fvecs
+    query_vectors: profiles/label_04/query_vectors.fvecs
+    neighbor_indices: profiles/label_04/neighbor_indices.ivec
+    neighbor_distances: profiles/label_04/neighbor_distances.fvec
+  label_11:
+    maxk: 100
+    base_count: 90
+    base_vectors: profiles/label_11/base_vectors.fvecs
+    query_vectors: profiles/label_11/query_vectors.fvecs
+    neighbor_indices: profiles/label_11/neighbor_indices.ivec
+    neighbor_distances: profiles/label_11/neighbor_distances.fvec
+  label_06:
+    maxk: 100
+    base_count: 92
+    base_vectors: profiles/label_06/base_vectors.fvecs
+    query_vectors: profiles/label_06/query_vectors.fvecs
+    neighbor_indices: profiles/label_06/neighbor_indices.ivec
+    neighbor_distances: profiles/label_06/neighbor_distances.fvec
+  label_03:
+    maxk: 100
+    base_count: 94
+    base_vectors: profiles/label_03/base_vectors.fvecs
+    query_vectors: profiles/label_03/query_vectors.fvecs
+    neighbor_indices: profiles/label_03/neighbor_indices.ivec
+    neighbor_distances: profiles/label_03/neighbor_distances.fvec
+
+variables:
+  clean_count: '1000'
+  dataset_name: 'synthetic-1k'
+  distance_function: 'L2'
+  duplicate_count: '0'
+  knn_queries_with_ties: '0'
+  knn_tied_neighbors: '0'
+  source_zero_count: '0'
+  verified_count:base_vectors.fvec: '1000'
+  verified_count:duplicates.ivec: '0'
+  verified_count:postfiltered_neighbor_distances.fvec: '100'
+  verified_count:postfiltered_neighbor_indices.ivec: '100'
+  verified_count:prefiltered_neighbor_distances.fvec: '100'
+  verified_count:prefiltered_neighbor_indices.ivec: '100'
+  verified_count:metadata_content.u8: '1000'
+  verified_count:metadata_indices.ivvec: '100'
+  verified_count:neighbor_distances.fvec: '7'
+  verified_count:neighbor_indices.ivec: '7'
+  verified_count:predicates.u8: '100'
+  verified_count:query_vectors.fvec: '100'
+  verified_count:sorted.ivec: '1000'
+  zero_count: '0'
+  partition_count: '12'
+  partition_profiles: 'label_00,label_01,label_02,label_03,label_04,label_05,label_06,label_07,label_08,label_09,label_10,label_11'

@@ -14,6 +14,7 @@
 #   nmbrs run workload=vector_suite_blueprint \
 #            impl=cql/vector_suite/vector_suite_cql_impl scenario=search_perf
 
+#@ requires dataset {dataset} (the vector dataset the suite reads)
 description: |
   CQL implementation of the vector_suite blueprint: binds literal
   CQL statements into vector_suite_blueprint's abstract op slots

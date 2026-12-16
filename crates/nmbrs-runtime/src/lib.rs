@@ -74,6 +74,7 @@ pub(crate) mod adapters;
 pub(crate) mod admission;
 pub mod bindings;
 pub mod bound_op;
+pub mod check_floor;
 pub mod checkpoint;
 /// SRD-92 / ExecUnification Step 5a — the unified child-stream contract
 /// (`ChildSource` + `Realizability`). Additive; callers land in 5b+.

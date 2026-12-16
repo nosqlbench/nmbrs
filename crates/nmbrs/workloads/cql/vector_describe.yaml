@@ -22,6 +22,7 @@
 #   nmbrs run workload=workloads/vector_describe.yaml dataset=example prefix=label_
 #   nmbrs run workload=workloads/vector_describe.yaml dataset=example qi=42
 
+#@ requires dataset {dataset} (the vector dataset it describes)
 description: |
   Describe everything knowable about a vector dataset and each of
   its profiles: walks the vectordata catalog for {dataset} and

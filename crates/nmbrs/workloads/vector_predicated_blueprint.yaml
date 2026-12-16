@@ -110,8 +110,9 @@ description: |
 status_metrics: [recall*, latency*]
 
 params:
-  # ── Dataset + profile selection.
-  dataset: example
+  # ── Dataset + profile selection. The default is a placeholder for
+  # a dataset whose metadata is records with named fields.
+  dataset: example_records
   # Identifier-safe forms of the dataset and profile names for the
   # table name. Pin one when its name carries characters the
   # protocol's identifiers cannot (hyphens, dots).
@@ -494,4 +495,4 @@ phases:
               - recall
               - recall_attainable
 
-#@ requires dataset (a vectordata record dataset; covered by crates/nmbrs/tests/vector_predicated_workload.rs)
+#@ requires dataset {dataset} (a vectordata record dataset; covered by crates/nmbrs/tests/vector_predicated_workload.rs)

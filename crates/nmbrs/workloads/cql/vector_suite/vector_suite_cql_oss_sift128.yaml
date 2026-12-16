@@ -32,6 +32,7 @@
 # expiry here means what it always means — Interrupted+Failed
 # with reason_class `timeout`: disqualified at this tier.
 
+#@ requires dataset {dataset} (the public catalog dataset this variant reads)
 description: |
   Turnkey OSS-dialect vector suite: the full suite against a
   plain Cassandra 5.0.x target from a single invocation, pinned

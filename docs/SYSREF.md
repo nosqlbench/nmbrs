@@ -145,6 +145,7 @@ specifies how the kernel runs.
 - [SRD 123: The CQL Adapter Connects Through a Secure Connect Bundle](SRD/123_cql_secure_connect_bundle.md) *(IMPLEMENTED 2026-12-09)* — `secure_connect_bundle=` on the cassandra-cpp engine; depends on SRD-122.
 - [SRD 124: Op Result Verification](SRD/124_op_result_verification.md) *(IMPLEMENTED 2026-12-16)* — a `verify:` check with no response fails, unless the op declares it can succeed without one, which counts as not evaluated; a malformed block or bound is refused before the first cycle.
 - [SRD 125: No Response Is Not Zero Rows](SRD/125_no_response_is_not_zero_rows.md) *(IMPLEMENTED 2026-12-16)* — a zero-row read is a body of zero rows; with no response, captures are not written, a poll is not done, the admission check fails and no relevancy score is recorded; an undecodable row is an error; a settled optimizer objective with no data has no score, never 0.0. Extends SRD-124, amends SRD-115 §4.8.
+- [SRD 126: The Dry-Run Floor of `nmbrs check`](SRD/126_check_dry_run_floor.md) *(IMPLEMENTED 2026-12-16)* — every scenario no declared case runs is dry-run (`dryrun:<scenario>`), for every workload, an implementation through its blueprint's scenarios; blueprints, op-template libraries and driver manifests say why they are not; `requires dataset {param}` probes the dataset and skips only what fails for its absence.
 
 ## Design-discussion docs
 

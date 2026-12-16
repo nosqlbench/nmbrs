@@ -32,6 +32,7 @@
 # per variant = ~2 min. See `local/brute_force.md` for the cost-model
 # analysis driving the strategy choices.
 
+#@ requires dataset {dataset} (a vector dataset with oracle profiles)
 description: |
   Parameter-space sweep sibling of full_cql_vector (via
   `extends:`): adds scenarios that sweep query/index parameters

@@ -12,6 +12,7 @@
 #   nmbrs run workload=cql/vector_suite/full_cql_vector scenario=unfiltered
 #   nmbrs run workload=cql/vector_suite/full_cql_vector scenario=filtered_knn limit=100
 
+#@ requires dataset {dataset} (a vector dataset with oracle profiles)
 description: |
   CQL vector-search suite, multi-profile: schema, rampup from a
   vector dataset, index finalization, and ANN query phases with

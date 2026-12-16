@@ -157,4 +157,25 @@ phases:
         result:
           keys: "[*].key"
 
-#@ requires backend (a CQL target and a vectordata record dataset; the blueprint's own scenarios are covered by crates/nmbrs/tests/vector_predicated_workload.rs)
+# Every scenario is dry-run against the record dataset, where one
+# resolves. `suite_k` is pinned to a depth a small dataset's ground truth
+# holds, and the coverage floor is off: both are properties of the
+# dataset, not of this binding. What a CQL target returns is checked
+# where one exists; the blueprint's own scenarios are covered by
+# crates/nmbrs/tests/vector_predicated_workload.rs.
+#@ requires dataset {dataset} (a vectordata record dataset)
+#@ case default
+#@   run scenario=default dryrun=phase suite_k=5 min_attainable=0
+#@   expect completed, 0 failed
+#@ case inventory
+#@   run scenario=inventory dryrun=phase suite_k=5 min_attainable=0
+#@   expect completed, 0 failed
+#@ case stratified
+#@   run scenario=stratified dryrun=phase suite_k=5 min_attainable=0
+#@   expect completed, 0 failed
+#@ case postfiltered
+#@   run scenario=postfiltered dryrun=phase suite_k=5 min_attainable=0
+#@   expect completed, 0 failed
+#@ case unfiltered
+#@   run scenario=unfiltered dryrun=phase suite_k=5 min_attainable=0
+#@   expect completed, 0 failed

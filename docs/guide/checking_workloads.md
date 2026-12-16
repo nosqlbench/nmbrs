@@ -71,7 +71,8 @@ one.
 | `session cwd` | Do not give the run a session path: its sessions land under the sandbox's own `sessions/`, for behaviour keyed to `sessions/latest`. In YAML, `session: cwd`. |
 | `expect <regex>` | A regex that **must** match the run's combined stdout+stderr. Repeatable; in YAML, a string or a list. |
 | `expect-fail <regex>` | The run must exit **non-zero** *and* match `<regex>` (for workloads that demonstrate an error). |
-| `requires <reason>` | Skip this file (e.g. it needs external infrastructure); the reason is reported. |
+| `requires <reason>` | Skip this file's declared cases (e.g. they need external infrastructure); the reason is reported. The dry-run floor still runs. Repeatable: each line is one requirement. |
+| `requires dataset {param}` | The cases need the dataset named by the workload param `param`. The check asks whether it resolves: if it does, every case runs; if not, the declared cases are skipped, and a floor case that fails because that dataset does not resolve is skipped too, naming it. |
 | `check <path>` | The case runs `nmbrs check` on the file at `<path>`, from this workload's directory, and does not run this workload. Its `expect` / `expect-fail` read what that check printed. Takes no `run`, `again` or `session`. |
 | `metric <query>` | A query against the session the case's run made, with what its result must be on the lines after it (see [Checking what a run measured](#checking-what-a-run-measured)). Repeatable. Not in a `check` case. |
 | `timeout <secs>` | Per-case run timeout (default 90s). |
@@ -81,6 +82,29 @@ Each `nmbrs run` is launched in a sandbox working directory with a fresh
 `--session-path`, so checks don't depend on prior-run state or pollute your
 project. Exit code is `0` when every case passes (skips are fine), non-zero
 otherwise.
+
+## The dry-run floor
+
+Every scenario that no declared case runs is dry-run: `nmbrs check` adds
+a case named `dryrun:<scenario>` that runs `dryrun=phase
+scenario=<scenario>` and passes when the run exits 0
+([SRD-126](../SRD/126_check_dry_run_floor.md)). A case runs the scenario
+its `run` args name (`scenario=…`), or `default`. This holds for every
+workload, with or without rules, so `nmbrs check` never passes a workload
+it did not load.
+
+The scenarios are the workload's as a run loads it: an implementation
+(`implements:`) is dry-run through each scenario of its blueprint. Some
+files are not dry-run, and the check says which:
+
+- a blueprint with unbound abstract slots: a skip naming them; its
+  implementations are dry-run instead;
+- a file of `op_templates:` alone: a skip, since the workloads that extend
+  it are checked;
+- a driver manifest (`drivers/<name>/driver.yaml`): checked by parsing it.
+
+A scenario meant to be refused is declared as a case that expects the
+refusal (`run scenario=<s> dryrun=phase` with `expect-fail …`).
 
 ## Checking what a run measured
 

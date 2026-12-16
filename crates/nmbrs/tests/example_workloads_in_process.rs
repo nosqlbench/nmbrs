@@ -50,8 +50,9 @@ use nmbrs_runtime::output_channel::{CaptureChannel, OutputChannel};
 use nmbrs_runtime::readouts::builtins::session_summary::labeled_phase_rollup;
 use nmbrs_runtime::runner::{ExecutionSpec, run_executions};
 use nmbrs_tui::state::{EntryKind, PhaseStatus, PhaseSummary, RunState};
+use nmbrs_workload::verify::floor::{DatasetProbe, is_floor_case, judge_floor_failure, plan_floor};
 use nmbrs_workload::verify::{
-    VerifyCase, VerifyPlan, VerifySummary, check_case_metrics, check_case_output,
+    Outcome, VerifyCase, VerifyPlan, VerifySummary, check_case_metrics, check_case_output,
     collect_workload_files,
 };
 
@@ -170,6 +171,9 @@ struct Pending {
     case: VerifyCase,
     cap: Arc<CaptureChannel>,
     obs: Arc<RunStateFeedObserver>,
+    /// The file's declared datasets that do not resolve, for judging a
+    /// floor case's failure (SRD-126).
+    absent: Vec<DatasetProbe>,
 }
 
 /// THE walker's run-mechanics partition: a case whose directives change HOW
@@ -239,18 +243,23 @@ async fn verify_examples_in_process(
                 continue;
             }
         };
-        if let Some(reason) = plan.requires {
-            summary.skipped.push(format!("{file_label}: {reason}"));
-            continue;
-        }
-        if plan.cases.is_empty() {
+        if plan.is_empty() {
             summary
                 .failures
                 .push(format!("{file_label}: no verification rules"));
-            continue;
         }
         let abs = f.canonicalize().unwrap_or(f).to_string_lossy().into_owned();
-        for case in plan.cases {
+        // The same plan `nmbrs check` makes: declared cases and the
+        // dry-run floor (SRD-126), from the runtime's facts.
+        let planned = plan_floor(&file_label, &abs, plan, &nmbrs_runtime::check_floor::facts);
+        for (label, outcome) in planned.decided {
+            match outcome {
+                Outcome::Pass => summary.passed += 1,
+                Outcome::Skip(r) => summary.skipped.push(format!("{label}: {r}")),
+                Outcome::Fail(m) => summary.failures.push(m),
+            }
+        }
+        for case in planned.cases {
             let label = format!("{file_label}::{}", case.name);
             // A `check` case runs no workload: it checks the fixture it
             // names. Here that is the fixture's rules read in process;
@@ -274,6 +283,7 @@ async fn verify_examples_in_process(
                 case,
                 cap: Arc::new(CaptureChannel::new()),
                 obs,
+                absent: planned.absent.clone(),
             };
             if is_sequenced(&p.case) {
                 sequenced.push(p);
@@ -368,6 +378,13 @@ async fn verify_examples_in_process(
 
             match check_case_output(&p.case, &combined, result.is_ok(), false) {
                 Ok(()) => summary.passed += 1,
+                Err(e) if is_floor_case(&p.case) => {
+                    match judge_floor_failure(&p.label, &combined, &p.absent) {
+                        Outcome::Skip(r) => summary.skipped.push(format!("{}: {r}", p.label)),
+                        Outcome::Pass => summary.passed += 1,
+                        Outcome::Fail(_) => summary.failures.push(format!("{}: {e}", p.label)),
+                    }
+                }
                 Err(e) => summary.failures.push(format!("{}: {e}", p.label)),
             }
         }
@@ -610,7 +627,7 @@ ops: { t: { stmt: \"X\" } }\n\
 #@   expect-fail GAMMA\n\
 ";
     let plan = VerifyPlan::parse(src).expect("directive snippet parses");
-    assert!(plan.requires.is_none());
+    assert!(plan.requires.is_empty());
     assert_eq!(plan.cases.len(), 3, "default + two named cases");
 
     // 1 — exhaustiveness: every grammar field, named. A new VerifyCase
@@ -668,11 +685,12 @@ ops: { t: { stmt: \"X\" } }\n\
     assert_eq!(checking.cases[0].check.as_deref(), Some("fixtures/f.txt"));
     assert!(checking.cases[0].run_args.is_empty());
 
-    // `#@ requires` is plan-level: the whole file is skipped, no case runs.
+    // `#@ requires` is plan-level: the file's declared cases are skipped
+    // (the dry-run floor still plans, SRD-126).
     let skipped = VerifyPlan::parse("ops: { t: { stmt: \"X\" } }\n#@ requires backend\n")
         .expect("requires parses");
     assert!(
-        skipped.requires.is_some(),
+        !skipped.requires.is_empty(),
         "`#@ requires` must surface as a plan-level skip"
     );
 }

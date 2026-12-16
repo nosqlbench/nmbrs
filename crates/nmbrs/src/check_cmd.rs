@@ -110,8 +110,15 @@ fn check_command(args: &[String]) -> Result<(), String> {
     // and finishes. Worker threads in `verify_path` drive it concurrently, so
     // the view is atomic + write-serialized.
     let view = ProgressView::new();
-    let sum =
-        nmbrs_workload::verify::verify_target(&binary, &target, &sandbox, &|ev| view.handle(ev));
+    // The dry-run floor (SRD-126) plans from what the runtime knows of
+    // each workload.
+    let sum = nmbrs_workload::verify::verify_target(
+        &binary,
+        &target,
+        &sandbox,
+        &|ev| view.handle(ev),
+        &nmbrs_runtime::check_floor::facts,
+    );
     view.clear();
 
     for s in &sum.skipped {

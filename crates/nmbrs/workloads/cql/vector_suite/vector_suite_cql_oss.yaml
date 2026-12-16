@@ -14,6 +14,7 @@
 # For a turnkey single-invocation form pinned to a complete
 # reference dataset, see vector_suite_cql_oss_sift128.
 
+#@ requires dataset {dataset} (the vector dataset the suite reads)
 description: |
   OSS-dialect variant of the vector suite CQL implementation:
   SAI vector index options reduced to similarity_function for

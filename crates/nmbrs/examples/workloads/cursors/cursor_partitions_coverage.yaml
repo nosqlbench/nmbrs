@@ -1748,3 +1748,40 @@ phases:
 # ─── example-walker test directives (crates/nmbrs/tests/example_workloads_in_process.rs) ───
 #@ run scenario=windowed_chunking
 #@ expect 4 completed, 0 failed
+#
+# Each rejection scenario is refused when it loads, with polydat's own
+# diagnostic as the error (SRD-71 "Rejection diagnostics"). Every other
+# scenario is dry-run by `nmbrs check` (SRD-126).
+#@ case reject_delta_overshoot_pct
+#@   run scenario=reject_delta_overshoot_pct dryrun=phase
+#@   expect-fail delta list sums to 120 ordinals, exceeding the cursor's extent 100
+#@ case reject_delta_overshoot_literal
+#@   run scenario=reject_delta_overshoot_literal dryrun=phase
+#@   expect-fail delta list sums to 15000 ordinals, exceeding the cursor's extent 10000
+#@ case reject_unknown_recipe
+#@   run scenario=reject_unknown_recipe dryrun=phase
+#@   expect-fail unknown recipe `frobnicate`
+#@ case reject_unknown_order
+#@   run scenario=reject_unknown_order dryrun=phase
+#@   expect-fail unknown order `sideways`
+#@ case reject_bad_window
+#@   run scenario=reject_bad_window dryrun=phase
+#@   expect-fail the window after `in` must be a `start\.\.end` range
+#@ case reject_tail_pct_divisor
+#@   run scenario=reject_tail_pct_divisor dryrun=phase
+#@   expect-fail `\*/1%`: the divisor after `\*/` is a
+#@ case reject_tail_linear_split
+#@   run scenario=reject_tail_linear_split dryrun=phase
+#@   expect-fail `\*/linear:4`: spell an equal-co
+#@ case reject_double_star
+#@   run scenario=reject_double_star dryrun=phase
+#@   expect-fail at most one remainder token .* got 2 in `\*,\*`
+#@ case reject_double_tail
+#@   run scenario=reject_double_tail dryrun=phase
+#@   expect-fail at most one remainder token .* got 2 in `90%,\.\.\.,\*`
+#@ case reject_x0
+#@   run scenario=reject_x0 dryrun=phase
+#@   expect-fail the repetition count must be >= 1
+#@ case reject_repeated_tail
+#@   run scenario=reject_repeated_tail dryrun=phase
+#@   expect-fail `\*/4` consumes the rest of the extent

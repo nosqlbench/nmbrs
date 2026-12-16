@@ -60,8 +60,10 @@
 
 #[cfg(test)]
 mod block_tests;
+pub mod floor;
 pub mod metric_rule;
 
+use floor::{FactsFn, Requirement};
 use metric_rule::{MetricRule, MetricRuleDraft};
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -176,8 +178,9 @@ impl VerifyCase {
 
 /// The parsed verification plan for one workload file.
 pub struct VerifyPlan {
-    /// `Some(reason)` ⇒ skip this file (e.g. needs external infra).
-    pub requires: Option<String>,
+    /// What the file's declared cases need, one per `requires` line
+    /// (SRD-126): infrastructure skips them; a dataset is probed.
+    pub requires: Vec<Requirement>,
     pub cases: Vec<VerifyCase>,
 }
 
@@ -194,7 +197,7 @@ impl VerifyPlan {
 
     /// True when the file declares no verification rules at all.
     pub fn is_empty(&self) -> bool {
-        self.requires.is_none() && self.cases.is_empty()
+        self.requires.is_empty() && self.cases.is_empty()
     }
 }
 
@@ -205,7 +208,7 @@ fn compile(v: &str) -> Result<Regex, String> {
 // ── `#@` comment directives ───────────────────────────────────────────────
 
 fn parse_directives(src: &str) -> Result<VerifyPlan, String> {
-    let mut requires: Option<String> = None;
+    let mut requires: Vec<Requirement> = Vec::new();
     let mut cases: Vec<VerifyCase> = Vec::new();
     let mut cur: Option<VerifyCase> = None;
     // The `metric` rule whose option lines are being read.
@@ -242,7 +245,7 @@ fn parse_directives(src: &str) -> Result<VerifyPlan, String> {
             close_metric(case!(), draft)?;
         }
         match kw {
-            "requires" => requires = Some(val.to_string()),
+            "requires" => requires.push(Requirement::parse(val)?),
             "metric" => {
                 case!();
                 open = Some(MetricRuleDraft::new(val));
@@ -356,10 +359,23 @@ fn merge_verify_block(src: &str, plan: &mut VerifyPlan) -> Result<(), String> {
                 // A single directive map: a file-level `requires`, one
                 // unnamed case, or both.
                 if let Some(req) = m.get("requires") {
-                    let req = req
-                        .as_str()
-                        .ok_or("verify: `requires` takes one condition")?;
-                    plan.requires = Some(req.to_string());
+                    let conditions: Vec<&str> = match req {
+                        serde_yaml::Value::String(s) => vec![s.as_str()],
+                        serde_yaml::Value::Sequence(items) => items
+                            .iter()
+                            .map(|i| {
+                                i.as_str()
+                                    .ok_or("verify: each `requires` condition is a string")
+                            })
+                            .collect::<Result<_, _>>()?,
+                        _ => {
+                            return Err("verify: `requires` takes a condition or a list of them"
+                                .to_string());
+                        }
+                    };
+                    for c in conditions {
+                        plan.requires.push(Requirement::parse(c)?);
+                    }
                 }
                 if m.keys().any(|k| k.as_str() != Some("requires")) {
                     plan.cases.push(case_from_map(block, None, 0, true)?);
@@ -812,9 +828,10 @@ pub fn requires_verification_rules(run_ref: &str) -> bool {
         .any(|c| c.as_os_str() == "examples")
 }
 
-/// Verify a workload from its rule text + run reference: parse the rules, run
-/// every case, return one `(label, Outcome)` per case (or a single Skip / Fail
-/// for the whole workload). `run_ref` is what to pass as `workload=` — an
+/// Verify a workload from its rule text + run reference: parse the rules,
+/// plan its declared cases and its dry-run floor (SRD-126) from the
+/// runtime's `facts`, run every case, and return one `(label, Outcome)` per
+/// case and per decision. `run_ref` is what to pass as `workload=`: an
 /// absolute file path or a catalog name.
 pub fn verify_source(
     binary: &Path,
@@ -822,50 +839,47 @@ pub fn verify_source(
     run_ref: &str,
     rule_text: &str,
     sandbox: &Path,
+    facts: &FactsFn,
 ) -> Vec<(String, Outcome)> {
     let plan = match VerifyPlan::parse(rule_text) {
         Ok(p) => p,
         Err(e) => return vec![(label_root.to_string(), Outcome::Fail(e))],
     };
-    if let Some(reason) = plan.requires {
-        return vec![(label_root.to_string(), Outcome::Skip(reason))];
-    }
-    if plan.cases.is_empty() {
-        // A workload with no rules is not a failure in general — it is a
-        // workload nobody asked to be checked. `nmbrs check <dir>` walks every
-        // YAML it finds, and most of those (adapter workloads, operational
-        // ones like an incremental compaction sweep) exist to be RUN against real
-        // infrastructure, not to self-verify; failing them made the walk's
-        // result meaningless and trained people to ignore it.
-        //
-        // Under `examples/` the opposite holds: those files are the
-        // documentation CI gates, and one landing without rules is exactly
-        // the regression this check exists to catch. So there, silence is a
-        // failure.
-        return vec![(
+    // Under `examples/` the files are the documentation CI gates, and one
+    // landing without rules is the regression this check exists to catch,
+    // floor or no floor.
+    let unruled_example = plan.is_empty() && requires_verification_rules(run_ref);
+    let planned = floor::plan_floor(label_root, run_ref, plan, facts);
+    let mut out = planned.decided;
+    if unruled_example {
+        out.push((
             label_root.to_string(),
-            if requires_verification_rules(run_ref) {
-                Outcome::Fail(
-                    "no verification rules — every workload under `examples/` must \
-                     declare them (add `#@ expect …` comments or a `verify:` block)"
-                        .into(),
-                )
-            } else {
-                Outcome::Skip("no verification rules — nothing to check".into())
-            },
-        )];
+            Outcome::Fail(
+                "no verification rules — every workload under `examples/` must declare \
+                 them (add `#@ expect …` comments or a `verify:` block)"
+                    .into(),
+            ),
+        ));
     }
-    plan.cases
-        .iter()
-        .map(|c| {
-            let label = format!("{label_root}::{}", c.name);
-            let outcome = match run_case(binary, run_ref, sandbox, &label, c) {
-                Ok(()) => Outcome::Pass,
-                Err(e) => Outcome::Fail(format!("{label}: {e}")),
-            };
-            (label, outcome)
-        })
-        .collect()
+    for c in &planned.cases {
+        let label = format!("{label_root}::{}", c.name);
+        let outcome = match run_case(binary, run_ref, sandbox, &label, c) {
+            Ok(()) => Outcome::Pass,
+            Err(e) if floor::is_floor_case(c) => {
+                floor::judge_floor_failure(&label, &e, &planned.absent)
+            }
+            Err(e) => Outcome::Fail(format!("{label}: {e}")),
+        };
+        out.push((label, outcome));
+    }
+    if out.is_empty() {
+        // No case to run and nothing to dry-run: said, not passed.
+        out.push((
+            label_root.to_string(),
+            Outcome::Skip("no case to run and no scenario to dry-run".into()),
+        ));
+    }
+    out
 }
 
 /// Verify one workload file: read it, then run it by its absolute path. The
@@ -876,6 +890,7 @@ pub fn verify_file(
     label_root: &str,
     workload: &Path,
     sandbox: &Path,
+    facts: &FactsFn,
 ) -> Vec<(String, Outcome)> {
     let src = match std::fs::read_to_string(workload) {
         Ok(s) => s,
@@ -889,7 +904,14 @@ pub fn verify_file(
     let abs = workload
         .canonicalize()
         .unwrap_or_else(|_| workload.to_path_buf());
-    verify_source(binary, label_root, &abs.to_string_lossy(), &src, sandbox)
+    verify_source(
+        binary,
+        label_root,
+        &abs.to_string_lossy(),
+        &src,
+        sandbox,
+        facts,
+    )
 }
 
 /// Where a verification target's rule text and run reference come from. Mirrors
@@ -1043,6 +1065,7 @@ pub fn verify_path(
     path: &Path,
     sandbox: &Path,
     progress: &ProgressFn,
+    facts: &FactsFn,
 ) -> VerifySummary {
     let _ = std::fs::create_dir_all(sandbox);
     let mut files: Vec<PathBuf> = Vec::new();
@@ -1087,7 +1110,7 @@ pub fn verify_path(
                         label: label.clone(),
                     });
                     let start = Instant::now();
-                    let outcomes = verify_file(binary, &label, f, sandbox);
+                    let outcomes = verify_file(binary, &label, f, sandbox, facts);
                     let elapsed = start.elapsed();
                     let status = aggregate_status(&outcomes);
                     let mut g = acc.lock().unwrap();
@@ -1128,10 +1151,11 @@ pub fn verify_target(
     target: &str,
     sandbox: &Path,
     progress: &ProgressFn,
+    facts: &FactsFn,
 ) -> VerifySummary {
     let p = Path::new(target);
     if p.is_dir() {
-        return verify_path(binary, p, sandbox, progress);
+        return verify_path(binary, p, sandbox, progress, facts);
     }
     let _ = std::fs::create_dir_all(sandbox);
     // A single named target is one workload; emit the same Begin/Started/
@@ -1151,9 +1175,9 @@ pub fn verify_target(
     });
     let start = Instant::now();
     let cases: Vec<(String, Outcome)> = match resolve_ref(target) {
-        Some(WorkloadSource::File(path)) => verify_file(binary, &label, &path, sandbox),
+        Some(WorkloadSource::File(path)) => verify_file(binary, &label, &path, sandbox, facts),
         Some(WorkloadSource::Catalog { name, source }) => {
-            verify_source(binary, &name, &name, &source, sandbox)
+            verify_source(binary, &name, &name, &source, sandbox, facts)
         }
         None => vec![(
             target.to_string(),
@@ -1366,7 +1390,10 @@ mod tests {
     #[test]
     fn requires_block_skips_the_file() {
         let p = VerifyPlan::parse("verify: { requires: needs a backend }\n").unwrap();
-        assert_eq!(p.requires.as_deref(), Some("needs a backend"));
+        assert_eq!(
+            p.requires,
+            vec![super::Requirement::Infrastructure("needs a backend".into())]
+        );
         assert!(p.cases.is_empty());
     }
 

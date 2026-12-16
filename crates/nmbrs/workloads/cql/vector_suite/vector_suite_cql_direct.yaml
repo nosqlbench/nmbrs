@@ -89,6 +89,7 @@
 # Churn recall carries the same caveat for deleted GT members — it is
 # a trend signal under churn, not an absolute.
 
+#@ requires dataset {dataset} (the vector dataset the suite reads)
 description: |
   Vector benchmarking suite: capacity, load/build governance,
   search performance with recall-under-load, filtered selectivity

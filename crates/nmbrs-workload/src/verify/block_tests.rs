@@ -5,6 +5,7 @@
 //! nothing that is not one.
 
 use crate::verify::VerifyPlan;
+use crate::verify::floor::Requirement;
 
 #[test]
 fn a_block_case_takes_again_and_session() {
@@ -100,11 +101,12 @@ fn a_value_of_the_wrong_kind_is_refused() {
 #[test]
 fn requires_beside_a_case_keeps_the_case() {
     let plan = VerifyPlan::parse("verify: { requires: a database, run: cycles=1 }\n").unwrap();
-    assert_eq!(plan.requires.as_deref(), Some("a database"));
+    let a_database = vec![Requirement::Infrastructure("a database".into())];
+    assert_eq!(plan.requires, a_database);
     assert_eq!(plan.cases.len(), 1);
     assert_eq!(plan.cases[0].run_args, vec!["cycles=1"]);
     let alone = VerifyPlan::parse("verify: { requires: a database }\n").unwrap();
-    assert_eq!(alone.requires.as_deref(), Some("a database"));
+    assert_eq!(alone.requires, a_database);
     assert!(alone.cases.is_empty());
 }
 
