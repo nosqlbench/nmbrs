@@ -164,10 +164,40 @@ fn wrap(
     target: Vec<i64>,
     op: &nmbrs_workload::model::ParsedOp,
 ) -> Result<(Arc<dyn OpDispenser>, Arc<ValidationMetrics>), String> {
+    wrap_target(Arc::new(Returns(target)), op)
+}
+
+/// A target that replies with this JSON body every cycle, or with no
+/// response at all.
+struct Replies(Option<serde_json::Value>);
+
+impl OpDispenser for Replies {
+    fn execute<'a>(
+        &'a self,
+        _cycle: u64,
+        _ctx: &'a ExecCtx<'a>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<OpResult, ExecutionError>> + Send + 'a>,
+    > {
+        let body = self.0.clone();
+        Box::pin(async move {
+            Ok(OpResult {
+                body: body
+                    .map(|b| Box::new(nmbrs_runtime::adapter::JsonBody(b)) as Box<dyn ResultBody>),
+                skipped: false,
+            })
+        })
+    }
+}
+
+fn wrap_target(
+    target: Arc<dyn OpDispenser>,
+    op: &nmbrs_workload::model::ParsedOp,
+) -> Result<(Arc<dyn OpDispenser>, Arc<ValidationMetrics>), String> {
     let binding = bind_op_under(PROBE_WIRES);
     let mut fx = ScopeFixture::new(binding.program().clone());
     let (wrapped, metrics) = ValidatingDispenser::wrap(
-        Arc::new(Returns(target)),
+        target,
         op,
         &Labels::of("session", "test"),
         &binding,
@@ -418,6 +448,50 @@ async fn a_leaked_row_fails_the_op_under_strict() {
     assert!(message.contains("returned row 99"), "{message}");
     assert!(message.contains("does not admit"), "{message}");
     assert_eq!(metrics.failed(), 1);
+}
+
+fn admission_only() -> nmbrs_workload::model::ParsedOp {
+    probe(serde_json::json!({
+        "admission": { "actual": "key", "admitted": "admitted" },
+        "strict": true,
+    }))
+}
+
+/// No response returned no row that could be checked: the check
+/// fails, it does not pass for want of a row to reject (SRD-125 §5).
+#[tokio::test]
+async fn no_response_fails_admission() {
+    let (wrapped, metrics) = wrap_target(Arc::new(Replies(None)), &admission_only()).unwrap();
+    let query = CycleValues::query(&[3], &[3]);
+    let (name, message) = op_error(run(&wrapped, &query).await);
+    assert_eq!(name, "validation_failed");
+    assert!(message.contains("returned no response"), "{message}");
+    assert_eq!(metrics.failed(), 1);
+}
+
+/// A row whose key cannot be read is a row the check cannot clear: a
+/// misspelt `actual:` field fails, where it used to read no keys and
+/// pass.
+#[tokio::test]
+async fn a_row_without_its_key_fails_admission() {
+    let rows = serde_json::json!([{ "key": "3" }, { "kee": "99" }]);
+    let (wrapped, _) = wrap_target(Arc::new(Replies(Some(rows))), &admission_only()).unwrap();
+    let query = CycleValues::query(&[3], &[3]);
+    let (_, message) = op_error(run(&wrapped, &query).await);
+    assert!(message.contains("row 1 has no `key` field"), "{message}");
+}
+
+/// Zero rows returned no row the predicate excludes.
+#[tokio::test]
+async fn zero_rows_pass_admission() {
+    let (wrapped, metrics) = wrap_target(
+        Arc::new(Replies(Some(serde_json::json!([])))),
+        &admission_only(),
+    )
+    .unwrap();
+    let query = CycleValues::query(&[3], &[3]);
+    run(&wrapped, &query).await.expect("nothing was returned");
+    assert_eq!((metrics.passed(), metrics.failed()), (1, 0));
 }
 
 /// An `admitted:` wire that is not declared `admitted_rows` is a

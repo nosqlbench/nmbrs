@@ -111,14 +111,17 @@ impl OpDispenser for ScyllaPreparedDispenser {
                 }
             };
 
-            let body = ScyllaResultBody::from_query_result(result);
-            let body_box: Option<Box<dyn ResultBody>> = if body.element_count() > 0 {
-                Some(Box::new(body))
-            } else {
-                None
-            };
+            // Every executed statement has a response, a zero-row read
+            // included (SRD-125 N1).
+            let body = ScyllaResultBody::from_query_result(result).map_err(|why| {
+                op_error(
+                    "cql_decode_error",
+                    format!("{why}\n  statement: {}", self.stmt_text),
+                    false,
+                )
+            })?;
             Ok(OpResult {
-                body: body_box,
+                body: Some(Box::new(body) as Box<dyn ResultBody>),
                 skipped: false,
             })
         })

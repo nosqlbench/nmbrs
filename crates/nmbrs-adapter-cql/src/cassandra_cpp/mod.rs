@@ -1454,17 +1454,12 @@ impl OpDispenser for CqlRawDispenser {
 
             // Build the result body, classifying read vs write inside
             // `from_cass_result`: a SELECT reports its returned rows, a
-            // write reports one row written. An empty SELECT (a read
-            // that matched nothing) has element_count 0 → no body,
-            // preserving the prior no-body-for-empty-read behavior.
+            // write reports one row written. A SELECT that matched
+            // nothing is a body of zero rows, not the absence of a
+            // response (SRD-125 N1).
             let body_obj = CqlResultBody::from_cass_result(&result);
-            let body = if body_obj.element_count() > 0 {
-                Some(Box::new(body_obj) as Box<dyn ResultBody>)
-            } else {
-                None
-            };
             Ok(OpResult {
-                body,
+                body: Some(Box::new(body_obj) as Box<dyn ResultBody>),
                 skipped: false,
             })
         })
@@ -1708,17 +1703,12 @@ impl OpDispenser for CqlPreparedDispenser {
 
             // Build the result body, classifying read vs write inside
             // `from_cass_result`: a SELECT reports its returned rows, a
-            // write reports one row written. An empty SELECT (a read
-            // that matched nothing) has element_count 0 → no body,
-            // preserving the prior no-body-for-empty-read behavior.
+            // write reports one row written. A SELECT that matched
+            // nothing is a body of zero rows, not the absence of a
+            // response (SRD-125 N1).
             let body_obj = CqlResultBody::from_cass_result(&result);
-            let body = if body_obj.element_count() > 0 {
-                Some(Box::new(body_obj) as Box<dyn ResultBody>)
-            } else {
-                None
-            };
             Ok(OpResult {
-                body,
+                body: Some(Box::new(body_obj) as Box<dyn ResultBody>),
                 skipped: false,
             })
         })

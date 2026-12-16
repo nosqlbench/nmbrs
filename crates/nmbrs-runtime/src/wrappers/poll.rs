@@ -217,6 +217,19 @@ impl PollingMetrics {
 }
 
 impl PollingDispenser {
+    /// The error of a poll that reached its timeout, saying what its last
+    /// iteration saw.
+    fn timed_out(&self, start: std::time::Instant, polls: u64, last: &str) -> ExecutionError {
+        ExecutionError::Op(AdapterError {
+            error_name: "poll_timeout".into(),
+            message: format!(
+                "polling timed out after {:.1}s ({polls} polls); {last}",
+                start.elapsed().as_secs_f64(),
+            ),
+            retryable: false,
+        })
+    }
+
     /// Wrap an inner dispenser with polling behavior.
     /// Returns the wrapped dispenser and a handle to the metrics.
     ///
@@ -426,6 +439,8 @@ impl OpDispenser for PollingDispenser {
             let start = std::time::Instant::now();
             let mut polls = 0u64;
             let mut retryable_errors_consumed: u32 = 0;
+            // What the last iteration saw, for the timeout's message.
+            let mut last_observation: String;
             // Memo text as of poll start — the memo wrapper is OUTER,
             // so its `before:` template is already published; the
             // default per-iteration publish appends the measurement
@@ -505,8 +520,29 @@ impl OpDispenser for PollingDispenser {
                 };
                 polls += 1;
 
+                // No response observed nothing (SRD-125 §4): neither the
+                // empty test nor an `until:` is evaluated on it, and the
+                // poll keeps polling, to its timeout if none ever comes.
+                let Some(body) = result.body.as_ref() else {
+                    let indent = crate::scene_tree::running_phase_indent();
+                    crate::diag!(
+                        crate::observer::LogLevel::Debug,
+                        "{indent}awaiting: poll {polls} got no response ({:.0}s elapsed)",
+                        start.elapsed().as_secs_f64()
+                    );
+                    if start.elapsed() > self.timeout {
+                        return Err(self.timed_out(start, polls, "the last poll got no response"));
+                    }
+                    tokio::time::sleep(self.poll_interval).await;
+                    continue;
+                };
+                last_observation = if self.until {
+                    "`until:` did not hold on the last poll".to_string()
+                } else {
+                    format!("the last poll had {} row(s)", body.element_count())
+                };
                 // `mode: await_empty` — an empty result is done.
-                let row_count = result.body.as_ref().map_or(0, |body| body.element_count());
+                let row_count = body.element_count();
                 // A declared `until:` REPLACES the empty-result check: the
                 // workload stated the completion condition, so counting rows
                 // would be second-guessing it. An unresolved predicate is a
@@ -693,15 +729,7 @@ impl OpDispenser for PollingDispenser {
 
                 // Check timeout
                 if start.elapsed() > self.timeout {
-                    return Err(ExecutionError::Op(AdapterError {
-                        error_name: "poll_timeout".into(),
-                        message: format!(
-                            "polling timed out after {:.1}s ({} polls). Last result had rows.",
-                            start.elapsed().as_secs_f64(),
-                            polls
-                        ),
-                        retryable: false,
-                    }));
+                    return Err(self.timed_out(start, polls, &last_observation));
                 }
 
                 // Wait before next poll
@@ -861,9 +889,10 @@ mod status_publish_tests {
             ) -> std::pin::Pin<
                 Box<dyn std::future::Future<Output = Result<OpResult, ExecutionError>> + Send + 'a>,
             > {
+                // A zero-row response: the empty result a poll waits for.
                 Box::pin(async move {
                     Ok(OpResult {
-                        body: None,
+                        body: Some(Box::new(crate::adapter::JsonBody(serde_json::json!([])))),
                         skipped: false,
                     })
                 })
@@ -931,6 +960,79 @@ mod status_publish_tests {
             .build()
             .expect("test runtime");
         rt.block_on(d.execute(0, &ctx)).expect("poll completes");
+    }
+
+    /// An op that replies with no response for its first `silent` calls,
+    /// then with zero rows.
+    struct SilentThenEmpty {
+        silent: u32,
+        calls: std::sync::atomic::AtomicU32,
+    }
+    impl OpDispenser for SilentThenEmpty {
+        fn execute<'a>(
+            &'a self,
+            _cycle: u64,
+            _ctx: &'a crate::fixture::ExecCtx<'a>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<OpResult, ExecutionError>> + Send + 'a>,
+        > {
+            let n = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let silent = n < self.silent;
+            Box::pin(async move {
+                Ok(OpResult {
+                    body: (!silent).then(|| {
+                        Box::new(crate::adapter::JsonBody(serde_json::json!([])))
+                            as Box<dyn crate::adapter::ResultBody>
+                    }),
+                    skipped: false,
+                })
+            })
+        }
+    }
+
+    fn poll_silent(silent: u32) -> (Result<OpResult, ExecutionError>, u32) {
+        let _guard = crate::session_signals::STOP_GLOBAL_TEST_LOCK.blocking_lock();
+        crate::session_signals::clear_session_stop_for_test();
+        let inner = Arc::new(SilentThenEmpty {
+            silent,
+            calls: std::sync::atomic::AtomicU32::new(0),
+        });
+        let (d, _) = PollingDispenser::wrap(inner.clone(), 1, 40, 0, None);
+        let fields = crate::adapter::ResolvedFields::new(Vec::new(), Vec::new());
+        let pulls = crate::fixture::ResolvedPulls::empty();
+        let wires = crate::wires::NullWireSource;
+        let ctx = crate::fixture::ExecCtx::with_wires(&fields, &pulls, &wires);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test runtime");
+        let result = rt.block_on(d.execute(0, &ctx));
+        (
+            result,
+            inner.calls.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// No response is not an empty result (SRD-125 §4): the poll keeps
+    /// polling, and finishes on the first response with zero rows.
+    #[test]
+    fn no_response_is_not_done() {
+        let (result, calls) = poll_silent(3);
+        assert!(result.is_ok(), "the zero-row reply finishes the poll");
+        assert_eq!(calls, 4, "three silent polls, then the empty one");
+    }
+
+    #[test]
+    fn a_poll_that_never_gets_a_response_times_out_saying_so() {
+        match poll_silent(u32::MAX).0 {
+            Err(ExecutionError::Op(e)) => {
+                assert_eq!(e.error_name, "poll_timeout");
+                assert!(e.message.contains("got no response"), "{}", e.message);
+            }
+            other => panic!("expected a timeout, got {:?}", other.map(|_| ())),
+        }
     }
 
     /// The measurement that DETECTS completion must reach metrics like every

@@ -203,7 +203,16 @@ impl ScyllaBatchDispenser {
             )
         })?;
 
-        let body = ScyllaResultBody::from_query_result(result);
+        let body = ScyllaResultBody::from_query_result(result).map_err(|why| {
+            op_error(
+                "cql_decode_error",
+                format!(
+                    "batch ({row_count} rows): {why}\n  statement: {}",
+                    self.stmt_text
+                ),
+                false,
+            )
+        })?;
         // Surface a sub-batch body only when the server returned rows
         // (an LWT `[applied]` set). A plain write's `from_query_result`
         // reports `written_rows = 1` per sub-batch, but the op's real

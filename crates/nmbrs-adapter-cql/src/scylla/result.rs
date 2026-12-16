@@ -34,41 +34,49 @@ pub(super) struct ScyllaResultBody {
 }
 
 impl ScyllaResultBody {
-    pub fn from_query_result(result: QueryResult) -> Self {
-        // Classify by whether the server sent a result-set schema:
-        // `into_rows_result()` is Ok for a rows result (a SELECT/LWT,
-        // possibly zero rows) and Err for a write/DDL acknowledgment
-        // (no row-set). A read carries its returned rows and writes 0;
-        // a single write/DDL statement acknowledges one written row.
-        match result.into_rows_result() {
-            Ok(rows_result) => {
-                let cols: Vec<String> = rows_result
-                    .column_specs()
-                    .iter()
-                    .map(|spec| spec.name().to_string())
-                    .collect();
-                let mut row_maps: Vec<HashMap<String, serde_json::Value>> = Vec::new();
-                if let Ok(iter) = rows_result.rows::<Row>() {
-                    for row_result in iter {
-                        let Ok(row) = row_result else { continue };
-                        let mut row_map = HashMap::new();
-                        for (idx, cell) in row.columns.iter().enumerate() {
-                            let name = cols.get(idx).cloned().unwrap_or_default();
-                            row_map.insert(name, cql_to_json(cell.as_ref()));
-                        }
-                        row_maps.push(row_map);
-                    }
-                }
-                Self {
-                    rows: row_maps,
-                    written_rows: 0,
-                }
+    /// The body of an executed statement, or why its rows could not be
+    /// read (SRD-125 N4).
+    ///
+    /// Classified by whether the server sent a result-set schema: a
+    /// rows result (a SELECT or LWT, zero rows or more) carries its
+    /// returned rows and writes 0, and a write or DDL acknowledgment
+    /// (no row-set) acknowledges one written row. A rows result whose
+    /// metadata, or any of whose rows, does not decode is refused,
+    /// never read as fewer rows.
+    pub fn from_query_result(result: QueryResult) -> Result<Self, String> {
+        use scylla::response::query_result::IntoRowsResultError;
+        let rows_result = match result.into_rows_result() {
+            Ok(rows_result) => rows_result,
+            Err(IntoRowsResultError::ResultNotRows(_)) => {
+                return Ok(Self {
+                    rows: Vec::new(),
+                    written_rows: 1,
+                });
             }
-            Err(_) => Self {
-                rows: Vec::new(),
-                written_rows: 1,
-            },
+            Err(e) => return Err(format!("the result's row metadata did not decode: {e}")),
+        };
+        let cols: Vec<String> = rows_result
+            .column_specs()
+            .iter()
+            .map(|spec| spec.name().to_string())
+            .collect();
+        let iter = rows_result
+            .rows::<Row>()
+            .map_err(|e| format!("the result's rows did not decode: {e}"))?;
+        let mut row_maps: Vec<HashMap<String, serde_json::Value>> = Vec::new();
+        for (index, row_result) in iter.enumerate() {
+            let row = row_result.map_err(|e| format!("row {index} did not decode: {e}"))?;
+            let mut row_map = HashMap::new();
+            for (idx, cell) in row.columns.iter().enumerate() {
+                let name = cols.get(idx).cloned().unwrap_or_default();
+                row_map.insert(name, cql_to_json(cell.as_ref()));
+            }
+            row_maps.push(row_map);
         }
+        Ok(Self {
+            rows: row_maps,
+            written_rows: 0,
+        })
     }
 
     /// A write result carrying an explicit rows-written count. Used

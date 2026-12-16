@@ -86,6 +86,76 @@ impl TraversingDispenser {
             spec: template.traverse.clone(),
         })
     }
+
+    /// Publish the op's captures for one result (SRD-125 §3).
+    ///
+    /// With a response, every declared capture is written: its value, or,
+    /// when it resolved to nothing, the reset to its declared initial
+    /// value, so no capture keeps a previous cycle's reading. With no
+    /// response nothing was observed, so no capture is written. Either
+    /// way, `on_missing:` applies to each capture that read nothing: a
+    /// renamed column or a missing response reads exactly like a
+    /// measured absence otherwise.
+    fn publish_captures(
+        &self,
+        ctx: &crate::fixture::ExecCtx<'_>,
+        result: &OpResult,
+    ) -> Result<(), ExecutionError> {
+        let base = self.spec.as_ref().and_then(|s| s.path.as_deref());
+        let policy = self.spec.as_ref().map(|s| s.on_missing).unwrap_or_default();
+        // A wildcard capture (`[*]`) names no wire of its own.
+        let named = || self.captures.iter().filter(|cp| cp.source_name != "*");
+        let Some(body) = &result.body else {
+            for cp in named() {
+                on_missing(policy, &cp.as_name, "the op returned no response")?;
+            }
+            return Ok(());
+        };
+        let extracted = extract_captures_rooted(body.as_ref(), &self.captures, base);
+        let why = match base {
+            Some(b) => format!("it resolved to nothing (traverse path '{b}')"),
+            None => "it resolved to nothing".to_string(),
+        };
+        for cp in named() {
+            if matches!(
+                extracted.get(&cp.as_name),
+                None | Some(polydat::ast::Value::None)
+            ) {
+                on_missing(policy, &cp.as_name, &why)?;
+            }
+        }
+        for cp in named() {
+            if !extracted.contains_key(&cp.as_name) {
+                publish_capture(ctx, &cp.as_name, polydat::ast::Value::None);
+            }
+        }
+        for (name, value) in extracted {
+            publish_capture(ctx, &name, value);
+        }
+        Ok(())
+    }
+}
+
+/// Apply an op's `on_missing:` policy to a capture that read nothing.
+fn on_missing(
+    policy: nmbrs_workload::model::OnMissing,
+    capture: &str,
+    why: &str,
+) -> Result<(), ExecutionError> {
+    use nmbrs_workload::model::OnMissing;
+    let detail = format!("op capture '{capture}' has no value: {why}");
+    match policy {
+        OnMissing::Ignore => Ok(()),
+        OnMissing::Warn => {
+            crate::diag!(crate::observer::LogLevel::Warn, "{detail}");
+            Ok(())
+        }
+        OnMissing::Error => Err(ExecutionError::Op(crate::adapter::AdapterError {
+            error_name: "capture_missing".into(),
+            message: detail,
+            retryable: false,
+        })),
+    }
 }
 
 /// Extract captures from a result body's JSON.
@@ -222,62 +292,6 @@ fn count_of_subtree(v: Option<&serde_json::Value>) -> u64 {
     }
 }
 
-/// Project a JSON sub-tree into a Polydat [`Value`]. Scalars go
-/// through [`json_to_value`]'s typed coercion; structural
-/// shapes (array / object) are kept as `Value::Json` so the
-/// kernel can carry the original shape without lossy
-/// stringification.
-/// Folds one numeric field across the rows of an addressed array
-/// (`:min(f)` / `:max(f)` / `:sum(f)` capture aggregation). Rows
-/// missing the field, and non-numeric values, are skipped; an
-/// empty fold yields `Value::None` (renders like a missing
-/// capture). Sum stays integral (`U64`) while every contributing
-/// value is a non-negative integer, else widens to `F64`; min/max
-/// return the winning row's value with its original JSON type.
-/// The capture values an op should publish when it SUCCEEDED but returned no
-/// body at all — an empty CQL result set, an HTTP 204, an accepted timeout.
-///
-/// Skipping the write (the original behaviour) leaves every capture holding
-/// its PREVIOUS value, so a wire that is being watched for "went to zero" can
-/// never read zero once it has been nonzero. That pinned a compaction drain's
-/// task count above zero permanently and hung the poll: cqlsh showed an empty
-/// table while the workload's wire still read the last nonzero count.
-///
-/// An empty measurement is a measurement, and every fold is a commutative
-/// monoid — the empty fold publishes the monoid's identity, TOTALLY:
-///
-/// - `count` / `sum` — the identity is mathematically forced: **0**.
-/// - `min` / `max` — over an unbounded domain the identity is an extreme
-///   (⊤ / ⊥) that would poison displays and metric series; the AUTHOR's
-///   identity is the wire's own declared initial value. These return
-///   `Value::None` here as a *reset marker*, and [`publish_capture`]
-///   translates it into `wires.reset(name)` — the wire returns to its
-///   declared unit instead of holding a raw `None` that every downstream
-///   consumer would have to be None-aware of.
-///
-/// Folding any later real observation into a reset wire behaves as folding
-/// into the unit — the monoid law the drain polls and the SRD-93 pressure
-/// servo both lean on.
-fn captures_for_empty_result(
-    specs: &[bindpoints::CapturePoint],
-) -> std::collections::HashMap<String, polydat::ast::Value> {
-    use bindpoints::CaptureAgg;
-    let mut out = std::collections::HashMap::new();
-    for spec in specs {
-        let value = if spec.count {
-            polydat::ast::Value::U64(0)
-        } else {
-            match &spec.agg {
-                Some(CaptureAgg::Sum(_)) => polydat::ast::Value::U64(0),
-                Some(CaptureAgg::Min(_)) | Some(CaptureAgg::Max(_)) => polydat::ast::Value::None,
-                None => polydat::ast::Value::None,
-            }
-        };
-        out.insert(spec.as_name.clone(), value);
-    }
-    out
-}
-
 /// The single capture-publish chokepoint: a real value writes; the
 /// `Value::None` reset marker (an empty min/max fold, or a plain capture
 /// that resolved to nothing) RESTORES the wire to its declared initial
@@ -290,6 +304,15 @@ fn publish_capture(ctx: &crate::adapter::ExecCtx<'_>, name: &str, value: polydat
     }
 }
 
+/// Folds one numeric field across the rows of an addressed array
+/// (`:min(f)` / `:max(f)` / `:sum(f)` capture aggregation). Rows
+/// missing the field, and non-numeric values, are skipped. An
+/// empty fold yields its identity: `sum` is 0, and `min` / `max`
+/// are the `Value::None` reset marker, which [`publish_capture`]
+/// turns into a reset to the wire's declared initial value. An
+/// address that is not an array yields the reset marker. Sum stays integral (`U64`) while every contributing
+/// value is a non-negative integer, else widens to `F64`; min/max
+/// return the winning row's value with its original JSON type.
 fn aggregate_rows(
     sub: Option<&serde_json::Value>,
     agg: &bindpoints::CaptureAgg,
@@ -364,6 +387,11 @@ fn aggregate_rows(
     }
 }
 
+/// Project a JSON sub-tree into a Polydat [`Value`]. Scalars go
+/// through [`json_to_value`]'s typed coercion; structural
+/// shapes (array / object) are kept as `Value::Json` so the
+/// kernel can carry the original shape without lossy
+/// stringification.
 fn json_subtree_to_value(v: &serde_json::Value) -> polydat::ast::Value {
     match v {
         serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
@@ -452,61 +480,8 @@ impl OpDispenser for TraversingDispenser {
             // on the per-fiber kernel's input slot via ctx.wires.write;
             // wrappers above this layer (e.g. MetricsDispenser) see
             // them through wires.get on the same cycle.
-            // A SUCCEEDING op that returned no body still measured something:
-            // zero rows. Publish the identity values rather than skipping the
-            // write, or every capture silently keeps its previous reading and a
-            // "wait for it to reach zero" poll can never succeed.
-            if !self.captures.is_empty() && result.body.is_none() {
-                for (name, value) in captures_for_empty_result(&self.captures) {
-                    publish_capture(ctx, &name, value);
-                }
-            }
-            if !self.captures.is_empty()
-                && let Some(body) = &result.body
-            {
-                let base = self.spec.as_ref().and_then(|s| s.path.as_deref());
-                let extracted = extract_captures_rooted(body.as_ref(), &self.captures, base);
-                // `on_missing:` — a capture that resolved to nothing reads
-                // exactly like one that measured an absence, which is how a
-                // renamed column or a changed schema hides. Default stays
-                // `ignore` so existing workloads are unaffected.
-                let policy = self.spec.as_ref().map(|s| s.on_missing).unwrap_or_default();
-                if !matches!(policy, nmbrs_workload::model::OnMissing::Ignore) {
-                    for cp in &self.captures {
-                        let missing = match extracted.get(&cp.as_name) {
-                            None => true,
-                            Some(polydat::ast::Value::None) => true,
-                            Some(_) => false,
-                        };
-                        if !missing {
-                            continue;
-                        }
-                        let detail = format!(
-                            "op capture '{}' resolved to nothing{}",
-                            cp.as_name,
-                            match base {
-                                Some(b) => format!(" (traverse path '{b}')"),
-                                None => String::new(),
-                            }
-                        );
-                        match policy {
-                            nmbrs_workload::model::OnMissing::Warn => {
-                                crate::diag!(crate::observer::LogLevel::Warn, "{detail}")
-                            }
-                            nmbrs_workload::model::OnMissing::Error => {
-                                return Err(ExecutionError::Op(crate::adapter::AdapterError {
-                                    error_name: "capture_missing".into(),
-                                    message: detail,
-                                    retryable: false,
-                                }));
-                            }
-                            nmbrs_workload::model::OnMissing::Ignore => {}
-                        }
-                    }
-                }
-                for (name, value) in extracted {
-                    publish_capture(ctx, &name, value);
-                }
+            if !self.captures.is_empty() {
+                self.publish_captures(ctx, &result)?;
             }
 
             Ok(result)
@@ -539,60 +514,37 @@ mod tests {
         }
     }
 
-    /// An op that SUCCEEDS with no body measured zero rows, and must publish
-    /// that. Skipping the write leaves every capture holding its previous
-    /// reading, so a wire watched for "went to zero" can never reach zero once
-    /// it has been nonzero — which pinned a compaction drain's task count above
-    /// zero permanently and hung its poll for 275s+ against a 48h timeout,
-    /// while cqlsh showed the table empty.
+    /// A zero-row response is a measurement of zero rows (SRD-125 N1), so
+    /// folding over it publishes each fold's identity: a count and a sum of
+    /// nothing are 0, and min and max of nothing are the reset marker. The
+    /// staleness this prevents pinned a compaction drain's task count above
+    /// zero and hung its poll while cqlsh showed the table empty.
     #[test]
-    fn empty_result_publishes_identity_for_count_and_sum() {
+    fn a_zero_row_response_folds_to_each_identity() {
         let specs = vec![
             agg_cap("n", None, true),
             agg_cap("s", Some(bindpoints::CaptureAgg::Sum("x".into())), false),
-        ];
-        let out = super::captures_for_empty_result(&specs);
-        assert!(
-            matches!(out.get("n"), Some(polydat::ast::Value::U64(0))),
-            "counting nothing is 0, not 'leave the old count': {:?}",
-            out.get("n")
-        );
-        assert!(
-            matches!(out.get("s"), Some(polydat::ast::Value::U64(0))),
-            "summing nothing is 0: {:?}",
-            out.get("s")
-        );
-    }
-
-    /// min/max of nothing has NO honest value, so they publish None — which
-    /// clears the wire rather than leaving a stale reading that is
-    /// indistinguishable from a real observation. Writing 0 would be a lie:
-    /// zero is a plausible minimum.
-    #[test]
-    fn empty_result_clears_min_and_max_rather_than_inventing_a_value() {
-        let specs = vec![
             agg_cap("lo", Some(bindpoints::CaptureAgg::Min("x".into())), false),
             agg_cap("hi", Some(bindpoints::CaptureAgg::Max("x".into())), false),
         ];
-        let out = super::captures_for_empty_result(&specs);
+        let body = crate::adapter::JsonBody(serde_json::json!([]));
+        let out = extract_captures_rooted(&body, &specs, None);
+        assert!(
+            matches!(out.get("n"), Some(polydat::ast::Value::U64(0))),
+            "{out:?}"
+        );
+        assert!(
+            matches!(out.get("s"), Some(polydat::ast::Value::U64(0))),
+            "{out:?}"
+        );
         assert!(
             matches!(out.get("lo"), Some(polydat::ast::Value::None)),
-            "min of nothing must not invent 0: {:?}",
-            out.get("lo")
+            "{out:?}"
         );
         assert!(
             matches!(out.get("hi"), Some(polydat::ast::Value::None)),
-            "max of nothing must not invent 0: {:?}",
-            out.get("hi")
+            "{out:?}"
         );
-    }
-
-    /// A plain (non-aggregate) capture over an empty result is simply absent.
-    #[test]
-    fn empty_result_leaves_plain_captures_absent() {
-        let specs = vec![agg_cap("v", None, false)];
-        let out = super::captures_for_empty_result(&specs);
-        assert!(matches!(out.get("v"), Some(polydat::ast::Value::None)));
     }
 
     /// Rows that EXIST but match nothing stay `None`, deliberately — a
@@ -1001,5 +953,131 @@ mod tests {
         // Silence dead-code warnings if helpers are unused in some subset
         let _ = count_of_subtree;
         let _ = json_subtree_to_value;
+    }
+
+    /// The writes and resets a dispenser made through its wires.
+    #[derive(Default)]
+    struct Recorded(std::sync::Mutex<Vec<String>>);
+
+    impl crate::wires::WireSource for Recorded {
+        fn get(&self, _name: &str) -> Option<polydat::ast::Value> {
+            None
+        }
+        fn names(&self) -> Box<dyn Iterator<Item = String> + '_> {
+            Box::new(std::iter::empty())
+        }
+        fn write(&self, name: &str, value: polydat::ast::Value) -> crate::wires::WriteOutcome {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("write {name}={value:?}"));
+            crate::wires::WriteOutcome::Stored
+        }
+        fn reset(&self, name: &str) -> crate::wires::WriteOutcome {
+            self.0.lock().unwrap().push(format!("reset {name}"));
+            crate::wires::WriteOutcome::Stored
+        }
+    }
+
+    /// An op returning `body` every cycle.
+    struct Replies(Option<serde_json::Value>);
+
+    impl OpDispenser for Replies {
+        fn execute<'a>(
+            &'a self,
+            _cycle: u64,
+            _ctx: &'a crate::fixture::ExecCtx<'a>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<OpResult, ExecutionError>> + Send + 'a>,
+        > {
+            let body = self.0.clone();
+            Box::pin(async move {
+                Ok(OpResult {
+                    body: body
+                        .map(|b| Box::new(crate::adapter::JsonBody(b)) as Box<dyn ResultBody>),
+                    skipped: false,
+                })
+            })
+        }
+    }
+
+    async fn traverse(
+        reply: Option<serde_json::Value>,
+        on_missing: nmbrs_workload::model::OnMissing,
+    ) -> (Result<OpResult, ExecutionError>, Vec<String>) {
+        let dispenser = TraversingDispenser {
+            inner: Arc::new(Replies(reply)),
+            stats: Arc::new(TraversalStats {
+                metrics: Arc::new(crate::activity::ActivityMetrics::new(
+                    &nmbrs_metrics::labels::Labels::empty(),
+                )),
+            }),
+            captures: vec![cap("k", "k", false), agg_cap("n", None, true)],
+            spec: Some(nmbrs_workload::model::TraverseSpec {
+                path: None,
+                on_missing,
+            }),
+        };
+        let wires = Recorded::default();
+        let fields = crate::adapter::ResolvedFields::new(vec![], vec![]);
+        let pulls = crate::fixture::ResolvedPulls::empty();
+        let ctx = crate::fixture::ExecCtx::with_wires(&fields, &pulls, &wires);
+        let result = dispenser.execute(0, &ctx).await;
+        let mut log = wires.0.lock().unwrap().clone();
+        log.sort();
+        (result, log)
+    }
+
+    /// With no response nothing was observed, so no capture is written
+    /// (SRD-125 §3): a count does not become 0.
+    #[tokio::test]
+    async fn no_response_writes_no_capture() {
+        let (result, log) = traverse(None, nmbrs_workload::model::OnMissing::Ignore).await;
+        assert!(result.is_ok());
+        assert!(log.is_empty(), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn no_response_is_missing_to_on_missing_error() {
+        let (result, log) = traverse(None, nmbrs_workload::model::OnMissing::Error).await;
+        match result {
+            Err(ExecutionError::Op(e)) => {
+                assert_eq!(e.error_name, "capture_missing");
+                assert!(e.message.contains("no response"), "{}", e.message);
+            }
+            other => panic!("expected capture_missing, got {:?}", other.map(|_| ())),
+        }
+        assert!(log.is_empty(), "{log:?}");
+    }
+
+    /// A zero-row response is a measurement: the count is 0, and a plain
+    /// capture that read nothing is reset rather than left holding the
+    /// previous cycle's value.
+    #[tokio::test]
+    async fn a_zero_row_response_resets_what_it_could_not_read() {
+        let (result, log) = traverse(
+            Some(serde_json::json!([])),
+            nmbrs_workload::model::OnMissing::Ignore,
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(
+            log,
+            vec!["reset k".to_string(), "write n=U64(0)".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_row_publishes_its_values() {
+        let (result, log) = traverse(
+            Some(serde_json::json!([{"k": 7}, {"k": 8}])),
+            nmbrs_workload::model::OnMissing::Error,
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(
+            log,
+            vec!["write k=U64(7)".to_string(), "write n=U64(2)".to_string()]
+        );
     }
 }

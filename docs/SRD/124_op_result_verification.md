@@ -146,6 +146,8 @@ counted as a skip by the activity, as before.
 
 ## 6. Not in this record
 
-- `admission:` with no extractable row keys, captures and op-level
-  `poll:` with no response, and `checkpoint.verify` have the same
-  missing-is-a-pass shape. They are separate changes.
+- `admission:` with no extractable row keys, and captures and
+  op-level `poll:` with no response, are
+  [SRD-125](125_no_response_is_not_zero_rows.md).
+- `checkpoint.verify` has the same missing-is-a-pass shape and is a
+  separate change.

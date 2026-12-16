@@ -136,9 +136,146 @@ pub(crate) fn require_admitted_rows(
     }
 }
 
+/// Where a cycle's returned keys are read from (SRD-115 §4.8, resolved
+/// as relevancy's `actual:` is).
+pub(crate) enum KeySource<'a> {
+    /// A result-binding projection of the response; `None` when it read
+    /// nothing.
+    Projected(Option<Value>),
+    /// A wire holding the keys (a capture or a per-cycle binding).
+    Wire(Value),
+    /// The response's rows, each carrying the `actual:` field.
+    Rows(&'a serde_json::Value),
+}
+
+/// The keys a response returned, or why they cannot all be read
+/// (SRD-125 §5). A key that is missing or is not an integer is never
+/// dropped: a row whose key cannot be read is a row the check cannot
+/// clear.
+pub(crate) fn returned_keys(field: &str, source: KeySource<'_>) -> Result<Vec<i64>, String> {
+    match source {
+        KeySource::Projected(None) => {
+            Err(format!("`actual: {field}` read nothing from the response"))
+        }
+        KeySource::Projected(Some(value)) | KeySource::Wire(value) => keys_of_value(field, &value),
+        KeySource::Rows(json) => keys_of_rows(field, json),
+    }
+}
+
+/// Every row's integer `field`: from an array of rows, a `{rows: [...]}`
+/// envelope, or a single-row object.
+fn keys_of_rows(field: &str, json: &serde_json::Value) -> Result<Vec<i64>, String> {
+    let rows: Vec<&serde_json::Value> = match json {
+        serde_json::Value::Array(rows) => rows.iter().collect(),
+        serde_json::Value::Object(obj) => match obj.get("rows") {
+            Some(inner) => return keys_of_rows(field, inner),
+            None => vec![json],
+        },
+        other => {
+            return Err(format!(
+                "the response is not rows of `{field}` keys: {}",
+                short(other)
+            ));
+        }
+    };
+    rows.iter()
+        .enumerate()
+        .map(|(i, row)| match row.get(field) {
+            Some(v) => json_key(v)
+                .ok_or_else(|| format!("row {i}'s `{field}` is not an integer: {}", short(v))),
+            None => Err(format!("row {i} has no `{field}` field")),
+        })
+        .collect()
+}
+
+/// The integer keys a typed value holds; any element that is not an
+/// integer is refused.
+fn keys_of_value(field: &str, value: &Value) -> Result<Vec<i64>, String> {
+    let not_integer =
+        |what: &str| format!("`actual: {field}` holds {what}, which is not an integer key");
+    match value {
+        Value::VecI32(s) => Ok(s.as_slice().iter().map(|&k| k as i64).collect()),
+        Value::VecI64(s) => Ok(s.as_slice().to_vec()),
+        Value::U64(k) => i64::try_from(*k)
+            .map(|k| vec![k])
+            .map_err(|_| not_integer("a u64 past i64")),
+        Value::Json(j) => match &**j {
+            serde_json::Value::Array(items) => items
+                .iter()
+                .map(|v| json_key(v).ok_or_else(|| not_integer(&short(v))))
+                .collect(),
+            other => json_key(other)
+                .map(|k| vec![k])
+                .ok_or_else(|| not_integer(&short(other))),
+        },
+        Value::Str(s) => s
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|t| !t.is_empty())
+            .map(|t| {
+                t.parse::<i64>()
+                    .map_err(|_| not_integer(&format!("\"{t}\"")))
+            })
+            .collect(),
+        Value::None => Err(format!("`actual: {field}` has no value")),
+        other => Err(not_integer(&format!("a {}", other.type_name()))),
+    }
+}
+
+/// A JSON integer, or a string holding one.
+fn json_key(v: &serde_json::Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_str()?.trim().parse().ok())
+}
+
+fn short(v: &serde_json::Value) -> String {
+    let text = v.to_string();
+    if text.chars().count() > 60 {
+        format!("{}…", text.chars().take(59).collect::<String>())
+    } else {
+        text
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_row_must_yield_its_key() {
+        let rows = serde_json::json!([{"key": 3}, {"key": "7"}]);
+        assert_eq!(returned_keys("key", KeySource::Rows(&rows)), Ok(vec![3, 7]));
+        let envelope = serde_json::json!({"rows": [{"key": 1}]});
+        assert_eq!(
+            returned_keys("key", KeySource::Rows(&envelope)),
+            Ok(vec![1])
+        );
+        // Zero rows returned no row, so none to reject.
+        assert_eq!(
+            returned_keys("key", KeySource::Rows(&serde_json::json!([]))),
+            Ok(vec![])
+        );
+
+        let misspelt = serde_json::json!([{"key": 3}, {"kee": 4}]);
+        let err = returned_keys("key", KeySource::Rows(&misspelt)).unwrap_err();
+        assert!(err.contains("row 1 has no `key`"), "{err}");
+        let text = serde_json::json!([{"key": "a3"}]);
+        let err = returned_keys("key", KeySource::Rows(&text)).unwrap_err();
+        assert!(err.contains("not an integer"), "{err}");
+    }
+
+    #[test]
+    fn a_projection_or_wire_must_hold_integer_keys() {
+        let err = returned_keys("keys", KeySource::Projected(None)).unwrap_err();
+        assert!(err.contains("read nothing"), "{err}");
+        let list = Value::VecI64(polydat::ast::SliceArc::from_vec(vec![4, 9]));
+        assert_eq!(returned_keys("keys", KeySource::Wire(list)), Ok(vec![4, 9]));
+        let json = Value::Json(std::sync::Arc::new(serde_json::json!([1, "x"])));
+        assert!(returned_keys("keys", KeySource::Wire(json)).is_err());
+        assert!(returned_keys("keys", KeySource::Wire(Value::Str("1, two".into()))).is_err());
+        assert!(returned_keys("keys", KeySource::Wire(Value::F64(1.5))).is_err());
+    }
 
     fn op_with(block: serde_json::Value) -> nmbrs_workload::model::ParsedOp {
         let mut op = nmbrs_workload::model::ParsedOp::simple("probe", "SELECT key FROM t");

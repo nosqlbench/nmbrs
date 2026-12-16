@@ -599,6 +599,29 @@ impl ValidatingDispenser {
     /// this layer); then a live wire (captures and per-cycle bindings
     /// are fresh here); then the legacy result-column walk for
     /// workloads that predate the interface.
+    /// The keys a response returned, for the admission check, read
+    /// strictly (SRD-125 §5): from this op's result-binding projection,
+    /// else a live wire, else the response's rows.
+    fn admission_keys(
+        &self,
+        body: &dyn crate::adapter::ResultBody,
+        ctx: &crate::fixture::ExecCtx<'_>,
+        config: &crate::admission::AdmissionConfig,
+    ) -> Result<Vec<i64>, String> {
+        use crate::admission::{KeySource, returned_keys};
+        let field = &config.actual_field;
+        let json = body.to_json();
+        let source =
+            match (&self.admission_projection, ctx.wires.get(field)) {
+                (Some(proj), _) => KeySource::Projected(
+                    crate::wrappers::result::evaluate_path_value(&json, &proj.segs, proj.target),
+                ),
+                (None, Some(v)) if !matches!(v, polydat::ast::Value::None) => KeySource::Wire(v),
+                (None, _) => KeySource::Rows(&json),
+            };
+        returned_keys(field, source)
+    }
+
     fn actual_values(
         result: &OpResult,
         ctx: &crate::fixture::ExecCtx<'_>,
@@ -938,13 +961,33 @@ impl OpDispenser for ValidatingDispenser {
             // cycle's predicate admits (SRD-115 §4.8). A violation is
             // a failed validation like a failed assertion: counted,
             // and an op error under `strict`.
-            if let Some(config) = &self.admission {
-                let returned = Self::actual_values(
-                    &result,
-                    ctx,
-                    &config.actual_field,
-                    self.admission_projection.as_ref(),
-                );
+            // With no response there is no returned row to check
+            // (SRD-125 §5): a failure, or not evaluated on an op that
+            // declares an empty success, as for `verify:`.
+            let admission = match (&self.admission, &result.body) {
+                (Some(_), None) if self.succeeds_without_response => {
+                    not_evaluated = true;
+                    None
+                }
+                (Some(_), None) => {
+                    failed_assertions.push(format!(
+                        "admission: cycle {cycle}: the op returned no response, so no \
+                         returned row could be checked"
+                    ));
+                    None
+                }
+                (Some(config), Some(body)) => {
+                    match self.admission_keys(body.as_ref(), ctx, config) {
+                        Ok(keys) => Some((config, keys)),
+                        Err(why) => {
+                            failed_assertions.push(format!("admission: cycle {cycle}: {why}"));
+                            None
+                        }
+                    }
+                }
+                (None, _) => None,
+            };
+            if let Some((config, returned)) = admission {
                 let wire = &config.admitted_wire;
                 let admitted = ctx.wires.get(wire).ok_or_else(|| {
                     ExecutionError::Op(crate::adapter::AdapterError {

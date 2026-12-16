@@ -17,6 +17,11 @@ pub(crate) fn holds(clause: &VerifyClause, body: &dyn ResultBody) -> bool {
         return body.element_count() >= n;
     }
     let json = body.to_json();
+    // A field check reads a row. A body of zero rows has none, so no
+    // field check holds on it, `is: null` included (SRD-125 §2).
+    if matches!(&json, serde_json::Value::Array(rows) if rows.is_empty()) {
+        return false;
+    }
     let value = clause
         .field
         .as_deref()
@@ -92,6 +97,9 @@ fn observed_field_repr(field: &str, body: &dyn ResultBody) -> String {
             } else {
                 format!("<field absent; body keys: {keys:?}>")
             }
+        }
+        serde_json::Value::Array(arr) if arr.is_empty() => {
+            "<no row to read; the response has 0 rows>".to_string()
         }
         serde_json::Value::Array(arr) => format!(
             "<field absent; body is a JSON array of {} element{}>",
@@ -209,6 +217,24 @@ mod tests {
         assert!(holds(&clause(None, Check::MinRows(2)), &two));
         assert!(!holds(&clause(None, Check::MinRows(3)), &two));
         assert!(!holds(&clause(None, Check::MinRows(1)), &none));
+    }
+
+    /// A zero-row response has no row to read a field from, so no field
+    /// check holds on it, `is: null` included (SRD-125 §2).
+    #[test]
+    fn no_field_check_holds_on_zero_rows() {
+        let none = JsonBody(json!([]));
+        for check in [
+            Check::IsNull,
+            Check::NotNull,
+            Check::Eq("1".into()),
+            Check::Gte(0.0),
+        ] {
+            let c = clause(Some("k"), check);
+            assert!(!holds(&c, &none), "{}", render(&c));
+        }
+        let msg = describe_failure(&clause(Some("k"), Check::IsNull), &none);
+        assert!(msg.contains("no row to read"), "{msg}");
     }
 
     #[test]
