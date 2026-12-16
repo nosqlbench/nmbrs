@@ -4,15 +4,17 @@
 //! Where a batched op's rows come from.
 //!
 //! A batch dispenser reads one stanza of rows by moving its own
-//! kernel's coordinate from row to row and pulling the op's bind
-//! points at each (SRD-68: a batch is an iteration container). That
-//! reads a different row each time only for values the kernel
-//! computes itself from its coordinate.
+//! kernel from row to row and pulling the op's bind points at each
+//! (SRD-68: a batch is an iteration container). Moving to a row sets
+//! the kernel's coordinate, when it has one, and writes the row's
+//! cursor ordinals into the kernel's own ordinal inputs (SRD 22, C5).
+//! That reads a different row each time only for values the kernel
+//! computes itself from its coordinate or from such an ordinal.
 //!
 //! An op with a scope of its own (one that declares `bindings:`,
 //! `result:` or `evaluations:`) sits below its phase's scope, and a
 //! per-cycle value the phase computes reaches it through a cell that
-//! holds whatever the phase last computed. Moving the op's coordinate
+//! holds whatever the phase last computed. Moving the op's kernel
 //! does not recompute it, so every row of the stanza would bind the
 //! stanza's first value. [`require_rows_follow_the_cursor`] refuses
 //! that at dispenser construction instead of loading repeated rows.
@@ -20,10 +22,11 @@
 use super::statement_text::structural_value;
 
 /// Refuse a batched op that binds a per-cycle value its own kernel
-/// does not compute from its coordinate.
+/// does not compute from its own row position.
 ///
-/// Checked directly: a kernel with no coordinate of its own, and a
-/// bind point that is an input an enclosing scope fills per cycle.
+/// Checked directly: a kernel with neither a coordinate nor a cursor
+/// ordinal of its own, and a bind point that is an input an enclosing
+/// scope fills per cycle.
 // TODO(SRD-68): a bind point this kernel computes FROM such an input
 // is not traced here; the kernel reports an output's sources only for
 // dataset values. Extend this when polydat reports the inputs any
@@ -53,7 +56,8 @@ pub fn require_rows_follow_the_cursor(
             ));
         }
     }
-    if coordinates == 0 && !bind_names.is_empty() {
+    let follows_a_cursor = nmbrs_runtime::cursor_sources::has_ordinal_input(kernel);
+    if coordinates == 0 && !follows_a_cursor && !bind_names.is_empty() {
         return Err(format!(
             "op '{op}': this batched op's scope has no cursor of its own to move from row \
              to row. {advice}"
@@ -65,6 +69,7 @@ pub fn require_rows_follow_the_cursor(
 #[cfg(test)]
 mod tests {
     use super::require_rows_follow_the_cursor;
+    use nmbrs_runtime::scope_kernel::{ScopeKernel, SourceMatter};
 
     /// The interpreter kernel of `source` under default compile options.
     fn interpreter_kernel(
@@ -92,6 +97,68 @@ mod tests {
         let kernel = polydat::KernelProgram::create_kernel(program);
         require_rows_follow_the_cursor("insert", &*kernel, &names(&["id", "row"]))
             .expect("rows follow the cursor");
+    }
+
+    /// A phase scope that walks its rows through a `cursor` has no
+    /// coordinate: its row position is the cursor's ordinal, which a
+    /// batch writes per row. Its bind points follow the cursor.
+    #[test]
+    fn a_phase_that_reads_its_rows_through_a_cursor_is_accepted() {
+        let phase = cursor_phase();
+        assert_eq!(phase.kernel().coord_count(), 0, "a cursor is no coordinate");
+        require_rows_follow_the_cursor("insert", phase.kernel(), &names(&["id"]))
+            .expect("rows follow the cursor");
+    }
+
+    /// An op scope that reads the phase's cursor holds the ordinal
+    /// input itself, so what it computes from it follows the row.
+    #[test]
+    fn an_op_scope_that_reads_the_phase_cursor_is_accepted() {
+        let phase = cursor_phase();
+        let op = ScopeKernel::synthesize_under(
+            &phase,
+            SourceMatter::source("op", "doubled := row.ordinal * 2\n", Default::default()),
+        )
+        .expect("the op builds");
+        require_rows_follow_the_cursor("insert", op.kernel(), &names(&["doubled"]))
+            .expect("rows follow the cursor");
+    }
+
+    /// An op scope under a cursor phase that binds a value the phase
+    /// computes is refused, as it is under a coordinate phase: by the
+    /// value's name when it is an input of the op's scope, and for
+    /// having no row position when the op's scope has no input at all.
+    #[test]
+    fn a_phase_value_under_a_cursor_phase_is_refused() {
+        let phase = cursor_phase();
+        let reads_it = ScopeKernel::synthesize_under(
+            &phase,
+            SourceMatter::source("op", "doubled := id * 2\n", Default::default()),
+        )
+        .expect("the op builds");
+        let err = require_rows_follow_the_cursor("insert", reads_it.kernel(), &names(&["id"]))
+            .unwrap_err();
+        assert!(
+            err.contains("`id` reaches this batched op from its phase"),
+            "{err}"
+        );
+        let err = require_rows_follow_the_cursor("insert", reads_it.kernel(), &names(&["doubled"]))
+            .unwrap_err();
+        assert!(err.contains("no cursor of its own"), "{err}");
+    }
+
+    /// A phase scope over `cursor row`, with `id` computed from it.
+    fn cursor_phase() -> ScopeKernel {
+        let root = ScopeKernel::compile("extern table: str = \"t\"\n").expect("the root compiles");
+        ScopeKernel::synthesize_under(
+            &root,
+            SourceMatter::source(
+                "phase",
+                "cursor row = range(0, 10)\nid := row.ordinal + 1\n",
+                Default::default(),
+            ),
+        )
+        .expect("the phase builds")
     }
 
     /// An op scope bound under its phase receives the phase's

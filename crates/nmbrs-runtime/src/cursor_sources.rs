@@ -31,6 +31,21 @@ pub(crate) fn ordinal_input(cursor: &str) -> String {
     format!("{cursor}{ORDINAL}")
 }
 
+/// Whether `kernel` has a cursor ordinal the fiber writes per row: an
+/// input named as a cursor's ordinal projection that no enclosing scope
+/// fills through a cell.
+///
+/// The cursor is the kernel's own (`cursor row = …`) or an enclosing
+/// scope's whose `row.ordinal` its body reads; either way the kernel
+/// holds the input itself, and a batch advancing to a row writes it
+/// (SRD 22, C5). Values the kernel computes from it follow the row.
+pub fn has_ordinal_input(kernel: &dyn polydat::Kernel) -> bool {
+    kernel
+        .input_names()
+        .iter()
+        .any(|name| name.ends_with(ORDINAL) && kernel.input_is_cell_bound(name) == Some(false))
+}
+
 /// What the phase resolved for its cursors at run time, by cursor name:
 /// the values each cursor's source is built from.
 pub(crate) struct CursorRuntime<'a> {

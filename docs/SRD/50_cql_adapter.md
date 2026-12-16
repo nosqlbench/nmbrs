@@ -108,16 +108,22 @@ the kernel holds for it when the statement is built.
 A `prepared:` op with `batch:` (a row count) or `max_batch_size:` (a
 byte budget) binds one prepared statement once per row into CQL
 batches. One invocation reads a stanza of rows by moving its own
-kernel's cursor from row to row and pulling the op's bind points at
-each (SRD-68).
+kernel from row to row and pulling the op's bind points at each
+(SRD-68). Moving to a row sets the kernel's coordinate, when it has
+one, and writes the row's cursor ordinals into the kernel's own
+ordinal inputs (SRD 22, C5).
 
 That reads a different row each time only for values the op's kernel
-computes from its cursor. An op with a scope of its own (`bindings:`,
-`result:` or `evaluations:` on the op) receives its phase's per-cycle
-values through cells, which moving the op's cursor does not recompute.
-A batched op that binds such a value is refused when it is built
-(`common::batch_rows`), naming the value: its per-cycle bindings
-belong at the phase, and the op takes none of its own.
+computes from its own row position. A kernel has one when it has a
+coordinate or holds a cursor's ordinal input itself: a phase scope
+that declares `cursor row = …`, or a scope below it whose body reads
+`row.ordinal`. An op with a scope of its own (`bindings:`, `result:`
+or `evaluations:` on the op) receives its phase's per-cycle values
+through cells, which moving the op's kernel does not recompute. A
+batched op that binds such a value, or whose kernel has no row
+position, is refused when it is built (`common::batch_rows`): its
+per-cycle bindings belong at the phase, and the op takes none of its
+own.
 
 ### Retries
 
