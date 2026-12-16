@@ -74,28 +74,19 @@ const fn packaging(name: &'static str, args: &'static [&'static str]) -> Check {
 
 /// The release gate, in the order a failure is cheapest to find.
 ///
-/// The workspace has two feature sets worth checking: the default one,
-/// which is what crates.io builds (the pure-Rust CQL engine), and
-/// `--all-features`, which is what the released binaries and image are
-/// built from (both CQL engines; it needs the C++ driver sysroot from
-/// `bash crates/nmbrs-adapter-cql/build.sh driver`). There is no
-/// `--no-default-features` set: `nmbrs-adapter-cql` refuses to compile
-/// without an engine.
+/// Clippy, rustdoc and the tests run once, with `--all-features`: what
+/// the released binaries and image are built from (both CQL engines; it
+/// needs the C++ driver sysroot from
+/// `bash crates/nmbrs-adapter-cql/build.sh driver`), and a superset of the
+/// default set. The default set, which is what crates.io builds (the
+/// pure-Rust CQL engine), is compiled by the packaging check alone, and
+/// only where that check builds the packed crates ([`Depth::Full`]).
+/// There is no `--no-default-features` set: `nmbrs-adapter-cql` refuses
+/// to compile without an engine.
 const GATE: &[Check] = &[
     check("rustfmt", &["fmt", "--all", "--check"]),
     check(
-        "clippy (default features)",
-        &[
-            "clippy",
-            "--workspace",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ],
-    ),
-    check(
-        "clippy (all features)",
+        "clippy",
         &[
             "clippy",
             "--workspace",
@@ -107,22 +98,14 @@ const GATE: &[Check] = &[
         ],
     ),
     rustdoc(
-        "rustdoc (default features)",
-        &["doc", "--workspace", "--no-deps"],
-    ),
-    rustdoc(
-        "rustdoc (all features)",
+        "rustdoc",
         &["doc", "--workspace", "--no-deps", "--all-features"],
     ),
     // Advisories, licenses, sources and wildcard requirements, under the
     // policy in deny.toml.
     check("dependency policy", &["deny", "check"]),
     check(
-        "tests (default features)",
-        &["nextest", "run", "--workspace"],
-    ),
-    check(
-        "tests (all features)",
+        "tests",
         &["nextest", "run", "--workspace", "--all-features"],
     ),
     // The rustdoc examples, which nextest does not run.

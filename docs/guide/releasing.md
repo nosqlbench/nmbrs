@@ -32,18 +32,20 @@ A check whose tool is missing fails by name; nothing is skipped.
 `cargo ws-check` and `cargo ws-release` run the same checks, in this order,
 and stop at the first that fails.
 
-The workspace has two feature sets worth checking. The default set is what
-crates.io builds: the pure-Rust CQL engine. `--all-features` is what the
-released binaries and image are built from: both CQL engines. There is no
-`--no-default-features` set, because `nmbrs-adapter-cql` refuses to compile
-without an engine.
+The workspace has two feature sets. `--all-features` is what the released
+binaries and image are built from: both CQL engines. Clippy, rustdoc and
+the tests run once, with it, since it is a superset of the default set.
+The default set is what crates.io builds: the pure-Rust CQL engine. It is
+compiled by the packaging check alone, so only the full gate compiles it;
+`--quick` does not. There is no `--no-default-features` set, because
+`nmbrs-adapter-cql` refuses to compile without an engine.
 
 1. **rustfmt** — `cargo fmt --all --check`.
-2. **clippy**, default features and all features —
-   `cargo clippy --workspace --all-targets -- -D warnings`.
-3. **rustdoc**, default features and all features —
-   `cargo doc --workspace --no-deps` with `RUSTDOCFLAGS=-D warnings`, so a
-   broken intra-doc link fails the release.
+2. **clippy** —
+   `cargo clippy --workspace --all-features --all-targets -- -D warnings`.
+3. **rustdoc** — `cargo doc --workspace --no-deps --all-features` with
+   `RUSTDOCFLAGS=-D warnings`, so a broken intra-doc link fails the
+   release.
 4. **dependency policy** — `cargo deny check`, under `deny.toml`: every
    vulnerability advisory is an error, a yanked crate is an error, every
    license must be on the allow-list, every crate must come from crates.io,
@@ -52,8 +54,8 @@ without an engine.
    it. When this check fails on a new advisory, update the crate
    (`cargo update -p <crate>`); add it to the accepted list only when no
    fixed version can be reached.
-5. **tests**, default features and all features —
-   `cargo nextest run --workspace`, which includes the bundled example
+5. **tests** — `cargo nextest run --workspace --all-features`, which
+   includes the bundled example
    workloads, the dependency-rule gate (`architecture_rules`) and the PTY
    display suites. No test needs a database server.
 6. **doc examples** — `cargo test --doc --workspace --all-features`, which

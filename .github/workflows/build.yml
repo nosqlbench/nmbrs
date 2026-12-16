@@ -72,7 +72,8 @@ jobs:
   # rustdoc, the dependency policy, the whole test suite — which
   # includes the crate/module dependency rules of
   # docs/SRD/05_dependency_rules.md — the doc examples, a release
-  # check and packaging, for default features and all features. Runs
+  # check and packaging. Clippy, rustdoc and the tests run once, with
+  # all features; packaging builds each crate with its defaults. Runs
   # on every push and PR; the GitHub Release waits on it.
   #
   # A release tag gets the full gate. Everything else gets
