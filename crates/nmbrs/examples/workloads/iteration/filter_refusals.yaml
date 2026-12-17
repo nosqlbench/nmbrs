@@ -1,0 +1,61 @@
+#!/usr/bin/env nmbrs
+# filter_refusals.yaml — what a `where:` filter refuses (SRD-18c).
+#
+# A filter reads an iteration variable or a param through a
+# placeholder, `{size}`. Three mistakes are refused before any phase
+# runs, each naming the filter:
+#
+#   - a bare word where a placeholder was meant (`size` for `{size}`);
+#   - a placeholder that names nothing (`{sise}`);
+#   - a filter that keeps none of the tuples its source produced.
+#
+# The `kept` scenario is the working form, and the one a bare run
+# takes.
+#
+#   nmbrs run workload=filter_refusals.yaml
+#   nmbrs run workload=filter_refusals.yaml scenario=keeps_nothing
+
+params:
+  sizes: "1m, 10m"
+
+scenarios:
+  default:
+    - scenario: kept
+  kept:
+    - for: "size in sizes"
+      where: '{size} == "1m"'
+      phases: [emit]
+  bare_word:
+    - for: "size in sizes"
+      where: 'str_eq(size, "1m")'
+      phases: [emit]
+  unbound_name:
+    - for: "size in sizes"
+      where: '{sise} == "1m"'
+      phases: [emit]
+  keeps_nothing:
+    - for: "size in sizes"
+      where: 'regex_match({size}, "^(6m)$")'
+      phases: [emit]
+
+phases:
+  emit:
+    adapter: stdout
+    cycles: 1
+    ops:
+      out:
+        stmt: "row size={size}"
+
+#@ case a_filter_keeps_the_matching_tuple
+#@   run scenario=kept
+#@   expect row size=1m
+#@   expect 1 completed, 0 failed
+#@ case a_bare_word_is_refused
+#@   run scenario=bare_word
+#@   expect-fail reads the bare word 'size'
+#@ case an_unbound_placeholder_is_refused
+#@   run scenario=unbound_name
+#@   expect-fail reads '\{sise\}'
+#@ case a_filter_that_keeps_nothing_is_refused
+#@   run scenario=keeps_nothing
+#@   expect-fail kept none of the tuples

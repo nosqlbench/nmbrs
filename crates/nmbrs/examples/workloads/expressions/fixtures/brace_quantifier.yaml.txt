@@ -1,0 +1,15 @@
+# A fixture for op_text_braces.yaml: a regex quantifier written with
+# unescaped braces. `{8}` is neither a name nor an expression, so the
+# workload is refused. The escaped form is `\d\{8\}`.
+
+scenarios:
+  default:
+    - a
+
+phases:
+  a:
+    cycles: 1
+    ops:
+      one:
+        adapter: stdout
+        stmt: 'q=\d{8}'

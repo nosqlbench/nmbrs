@@ -1,0 +1,70 @@
+#!/usr/bin/env nmbrs
+# value_types.yaml — a `set:` value takes the type of the param it
+# overrides (SRD-18 "Sugar form: set:", SRD-21).
+#
+# `set:` overrides workload params for the phases under it. The value
+# is coerced by the rule a command-line override follows:
+#
+#   - over a numeric param, a number, a quoted number and a magnitude
+#     are each that number: `5000`, `"5000"` and `5k` are all 5000;
+#   - over a string param, a number or a bool is its text: `5` is "5".
+#
+# Each scenario prints the overridden values, and `limit + 1` shows
+# that the numeric one is a number where it is read.
+#
+#   nmbrs run workload=value_types.yaml
+#   nmbrs run workload=value_types.yaml scenario=magnitude
+
+params:
+  limit: 100
+  mode: "plain"
+
+scenarios:
+  default:
+    - scenario: unset
+  unset:
+    - show
+  number:
+    - set: { limit: 5000 }
+      phases: [show]
+  quoted_number:
+    - set: { limit: "5000" }
+      phases: [show]
+  magnitude:
+    - set: { limit: 5k }
+      phases: [show]
+  text_from_number:
+    - set: { mode: 5 }
+      phases: [show]
+  text_from_bool:
+    - set: { mode: true }
+      phases: [show]
+
+phases:
+  show:
+    adapter: stdout
+    cycles: 1
+    bindings: |
+      next := limit + 1
+    ops:
+      out:
+        stmt: "row limit={limit} next={next} mode={mode}"
+
+#@ case the_declared_defaults
+#@   run scenario=unset
+#@   expect row limit=100 next=101 mode=plain
+#@ case a_number_over_a_numeric_param
+#@   run scenario=number
+#@   expect row limit=5000 next=5001 mode=plain
+#@ case a_quoted_number_over_a_numeric_param
+#@   run scenario=quoted_number
+#@   expect row limit=5000 next=5001 mode=plain
+#@ case a_magnitude_over_a_numeric_param
+#@   run scenario=magnitude
+#@   expect row limit=5000 next=5001 mode=plain
+#@ case a_number_over_a_string_param
+#@   run scenario=text_from_number
+#@   expect row limit=100 next=101 mode=5
+#@ case a_bool_over_a_string_param
+#@   run scenario=text_from_bool
+#@   expect row limit=100 next=101 mode=true

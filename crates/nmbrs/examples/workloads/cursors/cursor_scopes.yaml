@@ -1,0 +1,40 @@
+#!/usr/bin/env nmbrs
+# cursor_scopes.yaml — who reads a phase's cursor (SRD 22, SRD-13d).
+#
+# A phase that declares `cursor row = range(...)` walks its rows
+# through that cursor. The row's position is `row.ordinal`:
+#
+#   - the phase's own bindings read it (`id` below);
+#   - an op with bindings of its own reads it too, by the same dotted
+#     name, although the cursor is declared one scope up (`doubled`).
+#
+# Each cycle is one row, so both values move together from row to row.
+#
+#   nmbrs run workload=cursor_scopes.yaml
+
+scenarios:
+  default:
+    - walk
+
+phases:
+  walk:
+    adapter: stdout
+    concurrency: 1
+    bindings: |
+      cursor row = range(0, 4)
+      id := row.ordinal + 100
+    ops:
+      phase_values:
+        stmt: "phase row={row.ordinal} id={id}"
+      op_values:
+        bindings: |
+          doubled := row.ordinal * 2
+        stmt: "op row={row.ordinal} doubled={doubled}"
+
+#@ case the_phase_and_an_op_scope_follow_the_cursor
+#@   run
+#@   expect phase row=0 id=100
+#@   expect phase row=2 id=102
+#@   expect op row=1 doubled=2
+#@   expect op row=3 doubled=6
+#@   expect 1 completed, 0 failed

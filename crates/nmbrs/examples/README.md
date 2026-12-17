@@ -32,16 +32,21 @@ runnable, but the per-theme demos above them are the better starting point.
 - `control_flow` — `do_while` / `do_until` at scenario level
 - `sweep_identity` — each activation of a swept phase has its own identity: skipped or re-run one by one in a later run of the session
 - `conditional_ops` — `if:` field for per-cycle op skipping
+- `ordered_param_sources` — `order: extrema` over a product whose sources are workload params, by bare name and by placeholder
+- `typed_param_sources` — a string param that reads like a number stays a string in a comprehension, through every way of reading it
+- `filter_refusals` — what a `where:` filter refuses: a bare word, an unbound placeholder, a filter that keeps nothing
+- `dryrun_iteration_phases` — `dryrun=phase` walks each activation of a `for_each` and an `optimize:` search
 - `comprehension_coverage` — comprehension-surface matrix *(fixture)*
 
 ### cursors/ — cursor enumeration & partitioning
 - `all_cursor/` — `enumerate` / `every_tenth` / `first_five`: the `all(<cursor>)` generator
 - `timeboxed_partition_sweep` — partition-bound open-extent sweep
+- `cursor_scopes` — a phase's cursor read by the phase's bindings and by an op with bindings of its own
 - `cursor_partitions_coverage` — SRD-71 partition-shape matrix *(fixture)*
 
 ### scope/ — scenario tree, scope, params, shared state
 - `scenario_includes` — `scenario: <name>` phase reuse
-- `scenario_param_overrides/` — the `set:` / `bindings:` shadowing forms (7 demos)
+- `scenario_param_overrides/` — the `set:` / `bindings:` shadowing forms, and `value_types`: a `set:` value takes the type of the param it overrides (8 demos)
 - `scenario_set_iter_var/` — `set:` shadows reading an outer `for_each` iter-var (6 demos)
 - `shared_cells` — `shared X := <literal>` round-trip
 - `shared_pick_through_for_each` — scope-chain detect-then-pick
@@ -69,11 +74,13 @@ runnable, but the per-theme demos above them are the better starting point.
 ### expressions/ — polydat operators & stdlib
 - `math_and_bitwise` — all infix operators, auto-widening
 - `json_param` — JSON / map-literal workload params
+- `op_text_braces` — escaped braces in op text beside bind points, and the brace groups that are refused
 - `stdlib_coverage` — stdlib node-catalog matrix *(fixture)*
 
 ### controls/ — runtime control & lifecycle
 - `dynamic_controls` — SRD-23 dynamic control demo
 - `phase_poll_smoke` — SRD-75 phase-poll (needs a backend)
+- `op_result_verification` — an op's `verify:` checks pass on a response and fail on none; a block that is not a list is refused
 - `stop_conditions_coverage` — SRD-83 stop-condition matrix *(fixture)*
 
 ### logfile/ — following a log (SRD-117)

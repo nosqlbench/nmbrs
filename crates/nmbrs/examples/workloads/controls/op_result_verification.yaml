@@ -1,0 +1,75 @@
+#!/usr/bin/env nmbrs
+# op_result_verification.yaml — an op's `verify:` checks hold only on a
+# response (SRD-124).
+#
+# An op's `verify:` block is a list of checks against what the op
+# returned. A check passes when the response satisfies it. With no
+# response at all, a check has nothing to hold on, so it fails. It
+# never passes on nothing. The run counts each cycle's outcome in
+# `validations_passed` and `validations_failed`.
+#
+#   - `answered` returns a body, and its checks hold.
+#   - `silent` returns no body, and its check fails.
+#
+# A block written as a map is not a list of checks, and the workload
+# is refused when it is read. The fixture beside this file shows that.
+#
+#   nmbrs run workload=op_result_verification.yaml
+#   nmbrs run workload=op_result_verification.yaml scenario=silent
+
+scenarios:
+  default:
+    - scenario: answered
+  answered:
+    - answered
+  silent:
+    - silent
+
+phases:
+  answered:
+    cycles: 3
+    ops:
+      probe:
+        adapter: testkit
+        stmt: "STATUS"
+        result-body: {"status": 200, "balance": 12}
+        verify:
+          - field: status
+            eq: 200
+          - field: balance
+            gte: 0
+  silent:
+    cycles: 3
+    ops:
+      probe:
+        adapter: testkit
+        stmt: "STATUS"
+        verify:
+          - field: status
+            eq: 200
+
+#@ case checks_hold_on_a_response
+#@   run scenario=answered
+#@   expect 1 completed, 0 failed
+#@   metric validations_passed
+#@     is 3
+#@     within 0
+#@     series one
+#@   metric validations_failed
+#@     is 0
+#@     within 0
+#@     series one
+#@ case a_check_fails_on_no_response
+#@   run scenario=silent
+#@   expect validation: 0 passed, 3 FAILED
+#@   metric validations_passed
+#@     is 0
+#@     within 0
+#@     series one
+#@   metric validations_failed
+#@     is 3
+#@     within 0
+#@     series one
+#@ case a_block_that_is_not_a_list_is_refused
+#@   check fixtures/verify_as_a_map.yaml.txt
+#@   expect-fail op 'probe': `verify:` must be a list of checks

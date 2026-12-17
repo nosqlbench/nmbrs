@@ -1,0 +1,19 @@
+# A fixture for op_result_verification.yaml: an op's `verify:` written
+# as a map. The block is a list of checks, so this is refused when the
+# workload is read.
+
+scenarios:
+  default:
+    - probe
+
+phases:
+  probe:
+    cycles: 1
+    ops:
+      probe:
+        adapter: testkit
+        stmt: "STATUS"
+        result-body: {"status": 200}
+        verify:
+          field: status
+          eq: 200

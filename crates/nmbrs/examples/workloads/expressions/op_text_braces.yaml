@@ -1,0 +1,39 @@
+#!/usr/bin/env nmbrs
+# op_text_braces.yaml — braces in op text (SRD-21 "Braces in op text").
+#
+# In op text a brace group is a bind point: `{who}` is a name and
+# `{{cycle + 1}}` is an expression. Braces meant as text are written
+# escaped, `\{` and `\}`, and reach the adapter as plain braces. A
+# JSON-style map is taken as text with the bind points inside it
+# resolved.
+#
+# A brace group that is neither a name nor an expression, such as a
+# regex quantifier written `{8}`, is refused, naming the op and the
+# field. The fixtures beside this file show two of those refusals.
+#
+#   nmbrs run workload=op_text_braces.yaml
+
+params:
+  who: world
+
+scenarios:
+  default:
+    - a
+
+phases:
+  a:
+    cycles: 1
+    ops:
+      one:
+        adapter: stdout
+        stmt: 'q=\d\{8\} set=\{0, 1\} lit=\{who\} ref={who} c={cycle} x={{cycle + 1}} map={"k": "{who}"}'
+
+#@ case escaped_braces_are_text_beside_resolved_bind_points
+#@   run
+#@   expect q=\\d\{8\} set=\{0, 1\} lit=\{who\} ref=world c=0 x=1 map=\{"k": "world"\}
+#@ case a_quantifier_in_braces_is_refused
+#@   check fixtures/brace_quantifier.yaml.txt
+#@   expect-fail op 'one' field 'stmt': `\{8\}` is not a bind point
+#@ case a_hyphenated_name_in_braces_is_refused
+#@   check fixtures/brace_hyphen.yaml.txt
+#@   expect-fail op 'one' field 'stmt': `\{my-name\}` is not a bind point

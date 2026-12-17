@@ -1,0 +1,60 @@
+#!/usr/bin/env nmbrs
+# ordered_param_sources.yaml — `order:` over a cartesian product whose
+# sources are workload params (SRD-18c).
+#
+# An order such as `extrema` indexes the product, so it needs to know
+# how many values each source has. A source that reads a param has a
+# count: the param's value is known when the scope is built. Both ways
+# of reading the param are sources of that kind:
+#
+#   a in a_values       the bare name
+#   a in {a_values}     the placeholder
+#
+# `extrema` visits the grid from the outside in, corners first.
+# `extrema/1` keeps the first stratum alone: the four corners of the
+# 3 by 3 grid.
+#
+#   nmbrs run workload=ordered_param_sources.yaml
+#   nmbrs run workload=ordered_param_sources.yaml scenario=placeholder
+
+params:
+  a_values: "1, 2, 3"
+  b_values: "x, y, z"
+
+scenarios:
+  default:
+    - scenario: bare
+  bare:
+    - for: "a in a_values, b in b_values"
+      order: "extrema/1"
+      phases: [emit]
+  placeholder:
+    - for: "a in {a_values}, b in {b_values}"
+      order: "extrema/1"
+      phases: [emit]
+  lex:
+    - for: "a in a_values, b in b_values"
+      order: "lex/4"
+      phases: [emit]
+
+phases:
+  emit:
+    adapter: stdout
+    cycles: 1
+    ops:
+      out:
+        stmt: "row a={a} b={b}"
+
+#@ case extrema_over_bare_param_sources
+#@   run scenario=bare
+#@   expect row a=1 b=x
+#@   expect row a=3 b=z
+#@   expect 4 completed, 0 failed
+#@ case extrema_over_placeholder_param_sources
+#@   run scenario=placeholder
+#@   expect row a=1 b=x
+#@   expect row a=3 b=z
+#@   expect 4 completed, 0 failed
+#@ case lex_over_param_sources
+#@   run scenario=lex
+#@   expect 4 completed, 0 failed

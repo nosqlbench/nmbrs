@@ -1,0 +1,15 @@
+# A fixture for op_text_braces.yaml: a brace group holding a
+# hyphenated word. `{my-name}` is not a name a bind point can read, so
+# the workload is refused.
+
+scenarios:
+  default:
+    - a
+
+phases:
+  a:
+    cycles: 1
+    ops:
+      one:
+        adapter: stdout
+        stmt: '{my-name}'

@@ -1,0 +1,91 @@
+#!/usr/bin/env nmbrs
+# typed_param_sources.yaml — a param keeps its declared type when a
+# comprehension reads it (SRD-18c, SRD-21).
+#
+# A string param whose text looks like a number or a magnitude is
+# still a string. `1m` is the name `1m`, not 0.001 and not 1,000,000,
+# whether the source reads the param by its bare name, through a
+# placeholder, as a list element, or through a name composed from
+# another iteration variable (`{load_timeout_{size}}`).
+#
+#   nmbrs run workload=typed_param_sources.yaml
+#   nmbrs run workload=typed_param_sources.yaml scenario=composed
+
+params:
+  profile_name: "1m"
+  tag: "x"
+  sizes: "1m, 10m"
+  select_sizes: "^(1m)$"
+  load_timeout_1m: "30m"
+  load_timeout_10m: "2.5h"
+
+scenarios:
+  default:
+    - scenario: bare
+  # The param by its bare name, and a table name composed from it.
+  bare:
+    - for: "profile in profile_name, table in t_{tag}_{profile}"
+      phases: [emit_profile]
+  # The same param through a placeholder.
+  placeholder:
+    - for: "profile in {profile_name}, table in t_{tag}_{profile}"
+      phases: [emit_profile]
+  # A param looked up by a name composed from an iteration variable.
+  composed:
+    - for: "size in sizes, lt in {load_timeout_{size}}"
+      phases: [emit_size]
+  # The same reference as a list element.
+  listed:
+    - for: "size in sizes, lt in [{load_timeout_{size}}]"
+      phases: [emit_size]
+  # A placeholder that is a whole argument of a predicate call is the
+  # string it names.
+  selected:
+    - for: "size in sizes, lt in {load_timeout_{size}}"
+      where: 'regex_match({size}, {select_sizes})'
+      phases: [emit_size]
+  # The quoted form says the same thing.
+  selected_quoted:
+    - for: "size in sizes, lt in {load_timeout_{size}}"
+      where: 'regex_match("{size}", "{select_sizes}")'
+      phases: [emit_size]
+
+phases:
+  emit_profile:
+    adapter: stdout
+    cycles: 1
+    ops:
+      out:
+        stmt: "row profile={profile} table={table}"
+  emit_size:
+    adapter: stdout
+    cycles: 1
+    ops:
+      out:
+        stmt: "row size={size} lt={lt}"
+
+#@ case a_bare_param_source_keeps_the_string
+#@   run scenario=bare
+#@   expect row profile=1m table=t_x_1m
+#@ case a_placeholder_param_source_keeps_the_string
+#@   run scenario=placeholder
+#@   expect row profile=1m table=t_x_1m
+#@ case an_override_that_reads_as_a_number_stays_a_string
+#@   run scenario=placeholder profile_name=100m
+#@   expect row profile=100m table=t_x_100m
+#@ case a_composed_name_reads_each_param_as_declared
+#@   run scenario=composed
+#@   expect row size=1m lt=30m
+#@   expect row size=10m lt=2\.5h
+#@ case a_composed_name_as_a_list_element
+#@   run scenario=listed
+#@   expect row size=1m lt=30m
+#@   expect row size=10m lt=2\.5h
+#@ case a_predicate_argument_reads_the_string
+#@   run scenario=selected
+#@   expect row size=1m lt=30m
+#@   expect 1 completed, 0 failed
+#@ case a_quoted_predicate_argument_reads_the_string
+#@   run scenario=selected_quoted
+#@   expect row size=1m lt=30m
+#@   expect 1 completed, 0 failed

@@ -1,0 +1,51 @@
+#!/usr/bin/env nmbrs
+# dryrun_iteration_phases.yaml — a phase-depth dry run walks the
+# phases an iteration makes (SRD-18, SRD-126).
+#
+# `dryrun=phase` walks every phase a scenario reaches without running
+# its ops. A phase-level `for_each` makes one activation per value,
+# and an `optimize:` search makes its evaluations as it goes. Both are
+# walked and counted as completed; none is left "not run".
+#
+#   nmbrs run workload=dryrun_iteration_phases.yaml dryrun=phase
+#   nmbrs run workload=dryrun_iteration_phases.yaml scenario=search dryrun=phase
+
+scenarios:
+  default:
+    - scenario: each
+  each:
+    - each
+  search:
+    - search
+
+phases:
+  each:
+    cycles: 1
+    for_each: "n in 1, 2, 3"
+    ops:
+      probe:
+        adapter: stdout
+        stmt: "n={n}"
+  search:
+    cycles: 1
+    for_each: "ef in 1.0, 2.0, 3.0"
+    optimize:
+      method: sweep
+      objective: score
+      max_evals: 3
+    bindings: |
+      score := 0 - (ef - 2) * (ef - 2)
+    ops:
+      probe:
+        adapter: stdout
+        stmt: "ef={ef}"
+
+#@ case a_dry_run_walks_each_activation_of_a_for_each
+#@   run scenario=each dryrun=phase
+#@   expect 3 completed, 0 failed, 0 not run
+#@ case a_dry_run_walks_an_optimize_search
+#@   run scenario=search dryrun=phase
+#@   expect 1 completed, 0 failed, 0 not run
+#@ case the_for_each_runs
+#@   run scenario=each
+#@   expect 3 completed, 0 failed, 0 not run
