@@ -12,14 +12,14 @@ readme = "README.md"
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.6", features = ["fs", "cors", "compression-gzip"] }
+tower-http = { version = "0.7", features = ["fs", "cors", "compression-gzip"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-askama = "0.15"
+askama = "0.16"
 nmbrs-metrics = { workspace = true }
 polydat = "0.19.0"
 nmbrs-runtime = { workspace = true }
-socket2 = "0.5"
+socket2 = "0.6"
 
 [dev-dependencies]
 # Tower `ServiceExt::oneshot` lets integration tests drive the

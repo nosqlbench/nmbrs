@@ -26,7 +26,7 @@ inventory = "0.3.24"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
-sha2 = "0.10"
+sha2 = "0.11"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Insertion-ordered map. Used for iter-var bindings whose
 # user-visible iteration / display order must follow scenario-
@@ -48,7 +48,7 @@ libc = "0.2"
 # distinct values from the active session's metrics.db.
 # `bundled` feature pulls in the C source so we don't depend
 # on a system libsqlite3.
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 # Phase-name filter (`phases=<pattern>`) compiles bareword /
 # glob / full-regex inputs to a `Regex` matcher.
 regex = "1"
@@ -57,7 +57,7 @@ regex = "1"
 # symlinks are unavailable (no Developer Mode / admin). See
 # `session::symlink_any`.
 [target.'cfg(windows)'.dependencies]
-junction = "1"
+junction = "2"
 
 [dev-dependencies]
 nmbrs-adapter-stdout = { path = "../nmbrs-adapter-stdout" }

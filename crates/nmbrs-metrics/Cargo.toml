@@ -32,18 +32,18 @@ polydat = "0.19.0"
 # (`polydat::register_nodes!`) to emit its `inventory::submit!`
 # block from this crate.
 inventory = "0.3.24"
-rusqlite = { version = "0.43", features = ["bundled", "functions"], optional = true }
+rusqlite = { version = "0.44", features = ["bundled", "functions"], optional = true }
 # Used by the query API's label matchers (anchored regex). Core to the
 # `queryapi` module, so non-optional.
 regex = "1"
-reqwest = { version = "0.12", features = ["blocking"], optional = true }
+reqwest = { version = "0.13", features = ["blocking"], optional = true }
 # SRD-102 physical thread pools: sched_setscheduler / setpriority /
 # sched_setaffinity for the `timing` pool's realtime + affinity policy
 # (Linux; a logged no-op elsewhere).
 libc = "0.2"
 
 [dev-dependencies]
-criterion = { version = "0.5", features = ["html_reports"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
 
 [features]

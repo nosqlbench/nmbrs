@@ -33,12 +33,12 @@ arc-swap = "1"
 # ownership, mpsc receiver claim) — never used to share state
 # with the core machine, which goes through the actor handle
 # instead. See SRD-02.
-parking_lot = "0.12"
+parking_lot = "0.13"
 # rustyline: just `LineBuffer` + `DefaultHistory` for the
 # nb-shell prompt at the bottom of the inline status surface.
 # `with-file-history` is disabled — we don't persist history
 # to a file by default. `derive` is unused.
-rustyline = { version = "14", default-features = false, features = ["custom-bindings"] }
+rustyline = { version = "17", default-features = false, features = ["custom-bindings"] }
 
 # Windows supports AF_UNIX sockets (Windows 10 1803+) but std
 # doesn't expose them there; uds_windows fills in the

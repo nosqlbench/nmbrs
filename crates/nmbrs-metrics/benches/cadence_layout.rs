@@ -27,8 +27,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use hdrhistogram::Histogram as HdrHistogram;
+use std::hint::black_box;
 
 use nmbrs_metrics::cadence::{CadenceTree, Cadences, DEFAULT_MAX_FAN_IN};
 use nmbrs_metrics::cadence_reporter::{CadenceReporter, SubscriptionOpts};

@@ -21,7 +21,7 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use fs4::fs_std::FileExt;
+use fs4::{FileExt, TryLockError};
 
 /// Cooperative-lock deadline. SRD-64 §6.5 specifies 5
 /// seconds; held here as a constant so the timeout is
@@ -56,20 +56,6 @@ impl Drop for WorkloadLock {
     }
 }
 
-/// Acquire an exclusive lock on `path`. Polls every 50ms
-/// until either the lock is held or [`LOCK_DEADLINE`]
-/// elapses; on timeout, returns an [`io::Error`] of kind
-/// `WouldBlock` with a message naming the workload file.
-///
-/// The OS-level mechanism is `fcntl(F_SETLK)` on Unix and
-/// `LockFileEx` on Windows via [`fs4`]. Both are advisory.
-///
-/// PID surfacing: Linux exposes the lock-holder's pid via
-/// `fcntl(F_GETLK)`, which `fs4` does not surface.
-/// Implementing pid surfacing would require dropping into
-/// `libc::fcntl` directly. SRD-64 §6.5 mentions surfacing
-/// "where known" — for now we surface a generic message;
-/// adding pid-via-libc is a follow-up.
 /// The file the OS lock is actually taken on: the workload file
 /// itself on Unix, its `.lock` sidecar on Windows (see the
 /// mandatory-lock rationale in [`acquire`]).
@@ -80,6 +66,18 @@ fn lock_target(path: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(os)
 }
 
+/// Acquire an exclusive lock on `path`. Polls every 50ms
+/// until either the lock is held or [`LOCK_DEADLINE`]
+/// elapses; on timeout, returns an [`io::Error`] of kind
+/// `WouldBlock` with a message naming the workload file.
+///
+/// The OS-level mechanism is `flock` on Unix, which is
+/// advisory, and `LockFileEx` on Windows, which is mandatory,
+/// both via [`fs4`].
+///
+/// The holder's pid is not surfaced: `flock` has no query for
+/// it. SRD-64 §6.5 asks for it "where known", and the timeout
+/// message is generic.
 pub fn acquire(path: &Path) -> io::Result<WorkloadLock> {
     // Unix: lock the workload file itself — advisory locks never
     // block this process's own re-opens (the splicer re-reads and
@@ -134,9 +132,9 @@ pub fn acquire(path: &Path) -> io::Result<WorkloadLock> {
 
     let deadline = Instant::now() + LOCK_DEADLINE;
     loop {
-        match FileExt::try_lock_exclusive(&file) {
-            Ok(true) => return Ok(WorkloadLock { file }),
-            Ok(false) => {
+        match FileExt::try_lock(&file) {
+            Ok(()) => return Ok(WorkloadLock { file }),
+            Err(TryLockError::WouldBlock) => {
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
@@ -151,7 +149,7 @@ pub fn acquire(path: &Path) -> io::Result<WorkloadLock> {
                 }
                 std::thread::sleep(POLL_INTERVAL);
             }
-            Err(e) => {
+            Err(TryLockError::Error(e)) => {
                 return Err(io::Error::new(
                     e.kind(),
                     format!("workload lock on '{}': {e}", path.display()),
@@ -224,7 +222,7 @@ mod tests {
         let _l1 = acquire(&path).expect("first lock");
         // Inside this test, the deadline is the global
         // 5-second one. To keep the test fast we use a
-        // separate `try_lock_exclusive` wrapper that
+        // separate `try_lock` probe that
         // mirrors the public flow but with a shorter
         // deadline. (The full deadline path is exercised
         // implicitly any time `acquire` returns Ok after
@@ -237,9 +235,9 @@ mod tests {
         #[cfg(not(windows))]
         let probe = path.clone();
         let f = std::fs::File::open(&probe).unwrap();
-        match FileExt::try_lock_exclusive(&f) {
-            Ok(false) => {} // expected — first lock still held
-            other => panic!("expected try_lock_exclusive=Ok(false), got {other:?}"),
+        match FileExt::try_lock(&f) {
+            Err(TryLockError::WouldBlock) => {} // expected — first lock still held
+            other => panic!("expected try_lock to report WouldBlock, got {other:?}"),
         }
     }
 

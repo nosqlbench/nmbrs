@@ -55,7 +55,7 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # `rand::random::<f64>()` per call — thread-local PRNG, no
 # contention across fibers, fine for "sample at this rate"
 # semantics. Not cryptographic.
-rand = "0.9"
+rand = "0.10"
 
 # Engine-specific deps. Optional + feature-gated so the default
 # build (scylla only) needs no C++ toolchain.
