@@ -73,6 +73,7 @@ one.
 | `expect-fail <regex>` | The run must exit **non-zero** *and* match `<regex>` (for workloads that demonstrate an error). |
 | `requires <reason>` | Skip this file's declared cases (e.g. they need external infrastructure); the reason is reported. The dry-run floor still runs. Repeatable: each line is one requirement. |
 | `requires dataset {param}` | The cases need the dataset named by the workload param `param`. The check asks whether it resolves: if it does, every case runs; if not, the declared cases are skipped, and a floor case that fails because that dataset does not resolve is skipped too, naming it. |
+| `requires os <name>` | The cases need the operating system `name`: `linux`, `macos` or `windows`. On that system every case runs; on another the declared cases are skipped, saying which was needed and which this is. Any other name is refused. |
 | `check <path>` | The case runs `nmbrs check` on the file at `<path>`, from this workload's directory, and does not run this workload. Its `expect` / `expect-fail` read what that check printed. Takes no `run`, `again` or `session`. |
 | `metric <query>` | A query against the session the case's run made, with what its result must be on the lines after it (see [Checking what a run measured](#checking-what-a-run-measured)). Repeatable. Not in a `check` case. |
 | `timeout <secs>` | Per-case run timeout (default 90s). |

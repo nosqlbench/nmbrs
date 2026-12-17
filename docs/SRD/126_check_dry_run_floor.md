@@ -3,7 +3,8 @@
 **Status:** IMPLEMENTED 2026-12-16.
 **Owner:** `nmbrs check` (`nmbrs_workload::verify`, `nmbrs_runtime::check_floor`)
 **Amends:** [checking_workloads.md](../guide/checking_workloads.md) (a
-workload with no rules is no longer skipped; `requires` gains a dataset form)
+workload with no rules is no longer skipped; `requires` gains a dataset form
+and, by the amendment of 2026-12-17, an operating-system form)
 
 ---
 
@@ -90,11 +91,37 @@ declares the dataset, only once the probe has found the dataset absent,
 and only for an error that names that dataset as failing to resolve.
 
 `requires dataset` without a `{param}` is refused, and the refusal says
-what to write. Every other `requires <reason>` skips the file's declared
-cases as before (it says they need infrastructure a check does not
-have). The floor still runs for such a file, since a dry run touches no
-target. A file may say `requires` more than once (a backend and a
-dataset); each line is one requirement, and none replaces another.
+what to write.
+
+## Operating systems: `requires os <name>`
+
+Amendment 2026-12-17. A case that reads something only one operating
+system has (`/proc`, a control group) says which it needs:
+
+```yaml
+#@ requires os linux (the read: op reads /proc)
+```
+
+The checker compares the name with the operating system it is running
+on (`std::env::consts::OS`):
+
+- **It is that system:** this form adds nothing, and every case runs.
+- **It is another:** a declared case is skipped, saying which system
+  was needed, the reason, and which this host is. The floor still runs.
+
+The name is one of `linux`, `macos` and `windows`. Any other, a missing
+one, and one written in another case (`Linux`) are refused, and the
+refusal lists the names. A free-text `requires a Linux host` was the
+form before this one; it skipped the case on every host, Linux included,
+because the checker had nothing to test.
+
+## Every other `requires`
+
+Every other `requires <reason>` skips the file's declared cases (it
+says they need infrastructure a check does not have). The floor still
+runs for such a file, since a dry run touches no target. A file may say
+`requires` more than once (a backend and a dataset); each line is one
+requirement, and none replaces another.
 
 ## Invariants
 

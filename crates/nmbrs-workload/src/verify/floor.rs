@@ -13,7 +13,9 @@
 //! `requires dataset {param}` is probed for that dataset. Where the dataset
 //! does not resolve, the file's declared cases are skipped. A floor case
 //! still runs, and is a skip only when it fails because that dataset does
-//! not resolve.
+//! not resolve. A file that declares `requires os <name>` has its declared
+//! cases run where the check's host is that operating system, and skipped
+//! elsewhere.
 //!
 //! What a workload *is* (its scenarios as a run loads it, whether its
 //! dataset resolves) is known only to the runtime. The runtime supplies it
@@ -37,20 +39,39 @@ pub enum Requirement {
         /// The rest of the line, said with the skip.
         reason: String,
     },
+    /// The operating system the cases need. Tested: the declared cases
+    /// are skipped only where the check's host is another one.
+    Os {
+        /// The operating system, as [`std::env::consts::OS`] names it.
+        os: String,
+        /// The rest of the line, said with the skip.
+        reason: String,
+    },
+}
+
+/// The operating systems `requires os` takes, as
+/// [`std::env::consts::OS`] names them.
+const KNOWN_OS: &[&str] = &["linux", "macos", "windows"];
+
+/// `text` with `word` taken from its front, when `word` is a whole word
+/// there: the rest, trimmed.
+fn after_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(word)?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim_start())
 }
 
 impl Requirement {
     /// Read one `requires` condition. `dataset` must name its param as a
-    /// `{placeholder}`, since that is what is probed.
+    /// `{placeholder}`, since that is what is probed, and `os` must name
+    /// an operating system the check can compare its host with.
     pub fn parse(text: &str) -> Result<Requirement, String> {
         let text = text.trim();
-        let Some(rest) = text.strip_prefix("dataset") else {
+        if let Some(rest) = after_word(text, "os") {
+            return Self::parse_os(text, rest);
+        }
+        let Some(rest) = after_word(text, "dataset") else {
             return Ok(Requirement::Infrastructure(text.to_string()));
         };
-        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-            return Ok(Requirement::Infrastructure(text.to_string()));
-        }
-        let rest = rest.trim_start();
         let param = rest
             .strip_prefix('{')
             .and_then(|r| r.split_once('}'))
@@ -65,6 +86,47 @@ impl Requirement {
                  dataset, as `requires dataset {{dataset}} (why)`, so the check can ask \
                  whether it resolves"
             )),
+        }
+    }
+
+    /// Read what follows `requires os`: an operating system's name, then
+    /// the reason.
+    fn parse_os(text: &str, rest: &str) -> Result<Requirement, String> {
+        let (os, reason) = match rest.split_once(char::is_whitespace) {
+            Some((os, reason)) => (os, reason.trim()),
+            None => (rest, ""),
+        };
+        if !KNOWN_OS.contains(&os) {
+            return Err(format!(
+                "`requires {text}`: `requires os` names the operating system the cases \
+                 need, one of {}, as `requires os linux (why)`, so the check can compare \
+                 it with its host",
+                KNOWN_OS.join(", ")
+            ));
+        }
+        Ok(Requirement::Os {
+            os: os.to_string(),
+            reason: reason.to_string(),
+        })
+    }
+
+    /// Why the file's declared cases are skipped on a host whose
+    /// operating system is `host_os`, when this requirement decides that
+    /// without a probe: always for infrastructure, and for an operating
+    /// system the host is not.
+    fn skips_on(&self, host_os: &str) -> Option<String> {
+        match self {
+            Requirement::Infrastructure(reason) => Some(reason.clone()),
+            Requirement::Os { os, .. } if os == host_os => None,
+            Requirement::Os { os, reason } => {
+                let why = if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {reason}")
+                };
+                Some(format!("needs a {os} host{why}; this host is {host_os}"))
+            }
+            Requirement::Dataset { .. } => None,
         }
     }
 }
@@ -154,14 +216,26 @@ pub struct FloorPlan {
     pub absent: Vec<DatasetProbe>,
 }
 
-/// Plan the check of one workload from its rules and the runtime's facts.
+/// Plan the check of one workload from its rules and the runtime's facts,
+/// on this host.
 pub fn plan_floor(label_root: &str, run_ref: &str, plan: VerifyPlan, facts: &FactsFn) -> FloorPlan {
+    plan_floor_on(std::env::consts::OS, label_root, run_ref, plan, facts)
+}
+
+/// [`plan_floor`] for a host whose operating system is `host_os`.
+fn plan_floor_on(
+    host_os: &str,
+    label_root: &str,
+    run_ref: &str,
+    plan: VerifyPlan,
+    facts: &FactsFn,
+) -> FloorPlan {
     let declared_datasets: Vec<(String, String)> = plan
         .requires
         .iter()
         .filter_map(|r| match r {
             Requirement::Dataset { param, reason } => Some((param.clone(), reason.clone())),
-            Requirement::Infrastructure(_) => None,
+            Requirement::Infrastructure(_) | Requirement::Os { .. } => None,
         })
         .collect();
     let facts = facts(run_ref, &declared_datasets);
@@ -176,10 +250,7 @@ pub fn plan_floor(label_root: &str, run_ref: &str, plan: VerifyPlan, facts: &Fac
     let skip_declared = plan
         .requires
         .iter()
-        .find_map(|r| match r {
-            Requirement::Infrastructure(reason) => Some(reason.clone()),
-            Requirement::Dataset { .. } => None,
-        })
+        .find_map(|r| r.skips_on(host_os))
         .or_else(|| absent.first().map(dataset_skip));
     // A scenario is covered by a declared case that runs. One whose cases
     // are skipped falls to the floor: a dry run needs no target.

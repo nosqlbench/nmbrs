@@ -40,10 +40,10 @@
 #   query: node_written: host_cgroup_io_write_bytes_total{phase="host_after",cgroup="node"}
 #                        - ignoring(phase) host_cgroup_io_write_bytes_total{phase="host_before",cgroup="node"}
 #
-# `read:` reads /proc, so this example runs on Linux. The examples'
-# own check skips it for that reason; `tests/host_reports.rs` runs it.
+# `read:` reads /proc, so this example runs on Linux. Its check runs
+# the case below on a Linux host and skips it on any other.
 #
-#@ requires a Linux host: the read: op reads /proc
+#@ requires os linux (the read: op reads /proc)
 #@ case a_phases_totals_are_reported
 #@   session cwd
 #@   run

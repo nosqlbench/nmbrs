@@ -125,6 +125,70 @@ fn requires_dataset_names_its_param() {
 }
 
 #[test]
+fn requires_os_names_an_operating_system() {
+    assert_eq!(
+        Requirement::parse("os linux (the read: op reads /proc)").unwrap(),
+        Requirement::Os {
+            os: "linux".into(),
+            reason: "(the read: op reads /proc)".into()
+        }
+    );
+    assert_eq!(
+        Requirement::parse("os macos").unwrap(),
+        Requirement::Os {
+            os: "macos".into(),
+            reason: String::new()
+        }
+    );
+    for unreadable in ["os", "os Linux", "os unix (any of them)"] {
+        let refusal = Requirement::parse(unreadable).unwrap_err();
+        assert!(
+            refusal.contains("one of linux, macos, windows"),
+            "{refusal}"
+        );
+    }
+    assert_eq!(
+        Requirement::parse("osquery on the host").unwrap(),
+        Requirement::Infrastructure("osquery on the host".into())
+    );
+}
+
+/// On the operating system a file requires, its declared cases run and
+/// cover their scenarios as they would with no requirement.
+#[test]
+fn the_required_os_runs_the_declared_cases() {
+    let plan = VerifyPlan::parse("#@ requires os linux (reads /proc)\n#@ expect ok\n").unwrap();
+    let p = plan_floor_on(
+        "linux",
+        "w",
+        "w.yaml",
+        plan,
+        &facts_of(runnable(&["default", "other"])),
+    );
+    assert_eq!(names(&p), ["default", "dryrun:other"]);
+    assert!(skips(&p).is_empty(), "{:?}", skips(&p));
+}
+
+/// On another operating system the declared cases are skipped, saying
+/// which was needed and which this is, and the floor still runs.
+#[test]
+fn another_os_skips_declared_cases_and_keeps_the_floor() {
+    let plan = VerifyPlan::parse("#@ requires os linux (reads /proc)\n#@ expect ok\n").unwrap();
+    let p = plan_floor_on(
+        "macos",
+        "w",
+        "w.yaml",
+        plan,
+        &facts_of(runnable(&["default"])),
+    );
+    assert_eq!(names(&p), ["dryrun:default"]);
+    assert_eq!(
+        skips(&p),
+        ["needs a linux host (reads /proc); this host is macos"]
+    );
+}
+
+#[test]
 fn requires_lines_accumulate() {
     let plan = VerifyPlan::parse("#@ requires backend\n#@ requires dataset {dataset}\n").unwrap();
     assert_eq!(plan.requires.len(), 2);
