@@ -3713,9 +3713,9 @@ dependencies = [
 
 [[package]]
 name = "polydat"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5a3b02802304f23f3e4ed3bd8675aebec1237118668c70b3e1ef5cc341684ab"
+checksum = "010000522d443847a78de9707c4052e45d9a0780e82e65dc7e2ae7b54f3e7927"
 dependencies = [
  "clap",
  "libc",
@@ -3729,9 +3729,9 @@ dependencies = [
 
 [[package]]
 name = "polydat-core"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea2086547aeb1ad82ec983ac035ecba2c5b7607b66b010083b65240a0653f15e"
+checksum = "da07facb60e7436f0f879ac27cfe105487b6a1dd5cf8cb7181d61cd765a3ddc6"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -3758,9 +3758,9 @@ dependencies = [
 
 [[package]]
 name = "polydat-derive"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45fb3aa546c18c2d8751fa8ef037b6d92de636e0d7d5275f514d1943713cbbed"
+checksum = "fa1403500ee9d149a5693b7515b53799c8ed0d28c24da6736803b850644c14fe"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3769,9 +3769,9 @@ dependencies = [
 
 [[package]]
 name = "polydat-grammar"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "578fbe8c74d9d79efdf7dfe77a245a0ab6f0e9ee0127406a10c3ad29b173c9f7"
+checksum = "d0e0c054f2513e5652e883cf4e76d3bb71f56202aa98115ebd053e7d9d86460a"
 dependencies = [
  "layout-rs",
  "serde",
@@ -3781,9 +3781,9 @@ dependencies = [
 
 [[package]]
 name = "polydat-nodes"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01a09b45880727ab6d0c0fddd701b70e9d27787d8e05a20912a185d9106b3603"
+checksum = "e6b8c3b105c6f055b4f59935f51a51e64377aab4647ef0f5827134dee42db32e"
 dependencies = [
  "base64 0.22.1",
  "data-encoding",
