@@ -3762,9 +3762,9 @@ dependencies = [
 
 [[package]]
 name = "polydat"
-version = "0.18.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbd3acfd3f053f6ec0033f865a22c36b0cacd5e78a5bc38f0d7fac187afbbed9"
+checksum = "a5a3b02802304f23f3e4ed3bd8675aebec1237118668c70b3e1ef5cc341684ab"
 dependencies = [
  "clap",
  "libc",
@@ -3778,9 +3778,9 @@ dependencies = [
 
 [[package]]
 name = "polydat-core"
-version = "0.18.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e8685d13c3bd4975ce27482294b1c322881c722bff5e743e31d5315f0293f86"
+checksum = "ea2086547aeb1ad82ec983ac035ecba2c5b7607b66b010083b65240a0653f15e"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -3807,9 +3807,9 @@ dependencies = [
 
 [[package]]
 name = "polydat-derive"
-version = "0.18.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "363963bfa551f27727842eb3c59ba6e17abaadfe22b5b7c0a583314dbde1ad94"
+checksum = "45fb3aa546c18c2d8751fa8ef037b6d92de636e0d7d5275f514d1943713cbbed"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3818,9 +3818,9 @@ dependencies = [
 
 [[package]]
 name = "polydat-grammar"
-version = "0.18.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae7f7da292d7e80706ebbec874b87ee9ad3cc982cf7c3bc8ecd678a633bc35b4"
+checksum = "578fbe8c74d9d79efdf7dfe77a245a0ab6f0e9ee0127406a10c3ad29b173c9f7"
 dependencies = [
  "layout-rs",
  "serde",
@@ -3830,9 +3830,9 @@ dependencies = [
 
 [[package]]
 name = "polydat-nodes"
-version = "0.18.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e6849bfc23961652721792efb429cbad473d0e0e1600393baf264bb27062526"
+checksum = "01a09b45880727ab6d0c0fddd701b70e9d27787d8e05a20912a185d9106b3603"
 dependencies = [
  "base64 0.22.1",
  "data-encoding",
@@ -4026,7 +4026,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -4065,7 +4065,7 @@ dependencies = [
  "cfg_aliases 0.2.2",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "tracing",
  "windows-sys 0.61.2",
 ]
