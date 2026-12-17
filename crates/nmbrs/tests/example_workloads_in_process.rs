@@ -52,7 +52,7 @@ use nmbrs_runtime::runner::{ExecutionSpec, run_executions};
 use nmbrs_tui::state::{EntryKind, PhaseStatus, PhaseSummary, RunState};
 use nmbrs_workload::verify::floor::{DatasetProbe, is_floor_case, judge_floor_failure, plan_floor};
 use nmbrs_workload::verify::{
-    Outcome, VerifyCase, VerifyPlan, VerifySummary, check_case_metrics, check_case_output,
+    After, Outcome, VerifyCase, VerifyPlan, VerifySummary, check_case_metrics, check_case_output,
     collect_workload_files,
 };
 
@@ -184,7 +184,7 @@ struct Pending {
 fn is_sequenced(case: &VerifyCase) -> bool {
     // A `metric` rule reads the session's store, so its case has a
     // session of its own (SRD-120 §5).
-    case.session_cwd || !case.again.is_empty() || !case.metrics.is_empty()
+    case.session_cwd || !case.steps.is_empty() || !case.metrics.is_empty()
 }
 
 /// A `check <path>` case, in process: the fixture's rules are read as
@@ -427,12 +427,15 @@ async fn verify_examples_in_process(
             None
         };
 
-        let mut invocations: Vec<Vec<String>> = vec![p.case.run_args.clone()];
-        invocations.extend(p.case.again.iter().cloned());
+        let invocations = p.case.invocations();
         let total = invocations.len();
         let mut last_ok = true;
         let mut early_failure: Option<String> = None;
-        for (i, extra) in invocations.into_iter().enumerate() {
+        for (i, (extra, next)) in invocations.into_iter().enumerate() {
+            // Each invocation of a check case is a process of its own
+            // (`nmbrs run`). Here they share one, so what the testkit
+            // keeps for a process's lifetime is dropped at the boundary.
+            nmbrs_adapter_testkit::polydat_fixtures::clear_sequence_cache();
             // The SINGLE-RUN entry (`run_with_observer`), not
             // `run_executions`: the `stick_session` rung — the very
             // thing a `session cwd` case exercises — lives in the
@@ -447,7 +450,7 @@ async fn verify_examples_in_process(
             // there (or nowhere) instead of in the rule-match text.
             let mut args = vec![format!("workload={}", p.abs)];
             args.extend(session_args.iter().cloned());
-            args.extend(extra);
+            args.extend(extra.iter().cloned());
             let ctx = nmbrs_runtime::execution_context::ExecutionContext::with_observer_and_channel(
                 p.obs.clone() as Arc<dyn RunObserver>,
                 p.cap.clone() as Arc<dyn OutputChannel>,
@@ -461,17 +464,19 @@ async fn verify_examples_in_process(
             )
             .await;
             last_ok = result.is_ok();
+            // Same disposition as the subprocess harness: an invocation
+            // the step after it cannot continue from is its own
+            // diagnosis, not a rule mismatch.
+            if let Some(next) = next {
+                early_failure =
+                    nmbrs_workload::verify::step_fault(i, total, last_ok, next).map(|fault| {
+                        match &result {
+                            Err(e) => format!("{fault}: {e}"),
+                            Ok(_) => fault,
+                        }
+                    });
+            }
             if let Err(e) = &result {
-                if i + 1 < total {
-                    // Same disposition as the subprocess harness: a
-                    // failed invocation with `again` steps outstanding
-                    // is its own diagnosis, not a rule mismatch.
-                    early_failure = Some(format!(
-                        "invocation {} of {total} failed before the `again` \
-                         steps completed: {e}",
-                        i + 1
-                    ));
-                }
                 p.obs
                     .logs
                     .lock()
@@ -639,7 +644,7 @@ ops: { t: { stmt: \"X\" } }\n\
         let VerifyCase {
             name: _,
             run_args: _,
-            again: _,
+            steps: _,
             session_cwd: _,
             check: _,
             metrics: _,
@@ -661,7 +666,10 @@ ops: { t: { stmt: \"X\" } }\n\
 
     let again_case = &plan.cases[1];
     assert_eq!(again_case.name, "seq_again");
-    assert_eq!(again_case.again, vec![vec!["phases=probe", "tag=zzz"]]);
+    let again_steps: Vec<(&[String], Option<After>)> = again_case.invocations();
+    assert_eq!(again_steps.len(), 2);
+    assert_eq!(again_steps[0].1, Some(After::Success));
+    assert_eq!(again_steps[1].0, ["phases=probe", "tag=zzz"]);
     assert!(
         is_sequenced(again_case),
         "`#@ again` is a multi-invocation sequence — must route sequenced"

@@ -67,14 +67,15 @@ one.
 | Directive | Meaning |
 |---|---|
 | `run <args>` | CLI args for this case (`scenario=…`, `key=value`, …). Default: bare. |
-| `again <args>` | Run the workload once more in the same sandbox, after `run` and any earlier `again`, with these args and the session state kept. Every invocation but the last must succeed; `expect` reads the output of all of them together. Repeatable; in YAML, a string or a list. |
+| `again <args>` | Run the workload once more in the same sandbox, after `run` and any earlier step, with these args and the session state kept. The invocation before an `again` must succeed; `expect` reads the output of all of them together. Repeatable; in YAML, a string or a list. |
+| `retry <args>` | Run the workload once more, as `again` does, after an invocation that **failed**: the invocation before a `retry` must exit non-zero, as the one before an `again` must exit 0. An invocation that does the other stops the case, naming it. `again` and `retry` steps run in the order written. Repeatable; in YAML, a string or a list, read in the order the keys are written. |
 | `session cwd` | Do not give the run a session path: its sessions land under the sandbox's own `sessions/`, for behaviour keyed to `sessions/latest`. In YAML, `session: cwd`. |
 | `expect <regex>` | A regex that **must** match the run's combined stdout+stderr. Repeatable; in YAML, a string or a list. |
 | `expect-fail <regex>` | The run must exit **non-zero** *and* match `<regex>` (for workloads that demonstrate an error). |
 | `requires <reason>` | Skip this file's declared cases (e.g. they need external infrastructure); the reason is reported. The dry-run floor still runs. Repeatable: each line is one requirement. |
 | `requires dataset {param}` | The cases need the dataset named by the workload param `param`. The check asks whether it resolves: if it does, every case runs; if not, the declared cases are skipped, and a floor case that fails because that dataset does not resolve is skipped too, naming it. |
 | `requires os <name>` | The cases need the operating system `name`: `linux`, `macos` or `windows`. On that system every case runs; on another the declared cases are skipped, saying which was needed and which this is. Any other name is refused. |
-| `check <path>` | The case runs `nmbrs check` on the file at `<path>`, from this workload's directory, and does not run this workload. Its `expect` / `expect-fail` read what that check printed. Takes no `run`, `again` or `session`. |
+| `check <path>` | The case runs `nmbrs check` on the file at `<path>`, from this workload's directory, and does not run this workload. Its `expect` / `expect-fail` read what that check printed. Takes no `run`, `again`, `retry` or `session`. |
 | `metric <query>` | A query against the session the case's run made, with what its result must be on the lines after it (see [Checking what a run measured](#checking-what-a-run-measured)). Repeatable. Not in a `check` case. |
 | `timeout <secs>` | Per-case run timeout (default 90s). |
 | `case <name>` | Start a new named case — a file may declare several. |
@@ -83,6 +84,37 @@ Each `nmbrs run` is launched in a sandbox working directory with a fresh
 `--session-path`, so checks don't depend on prior-run state or pollute your
 project. Exit code is `0` when every case passes (skips are fine), non-zero
 otherwise.
+
+## Continuing from a failure
+
+A case that shows recovery starts from a run that fails. `retry` is the
+step for that: it runs the workload again in the same sandbox, and the
+invocation before it must have failed.
+
+```yaml
+#@ case the_staircase_resumes_to_completion
+#@   session cwd
+#@   run
+#@   retry resume=sessions/latest
+#@   retry resume=sessions/latest
+#@   retry resume=sessions/latest
+#@   expect value reached threshold 101
+#@   expect 3 completed, 0 failed, 0 not run
+```
+
+Each invocation is held to the step after it: a failure before a
+`retry`, a success before an `again`. The last one is held to the
+case's own rules, so a sequence that ends in a failure ends with
+`expect-fail`. A case that stops early says which invocation did what:
+
+```text
+invocation 2 of 4 succeeded, and the `retry` step after it continues
+from a failure (`again` continues from a success)
+```
+
+`session cwd` gives the case a directory of its own, so the session the
+first invocation leaves is at `sessions/latest` for the next to resume.
+`examples/workloads/diagnostics/resume_test.yaml` is the worked example.
 
 ## The dry-run floor
 

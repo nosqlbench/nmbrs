@@ -419,6 +419,22 @@ pub fn latest_session_dir() -> PathBuf {
     default_sessions_root().join("latest")
 }
 
+/// The session directory `dir` names: `dir` itself, or, when `dir` is a
+/// link to a session (`<root>/latest`), the directory the link points
+/// at, taken relative to the link's parent.
+///
+/// A resumed session is re-attached by its directory's own name, and
+/// `<root>/latest` is then pointed at that name. Re-attaching through
+/// the link without resolving it names the session `latest` and points
+/// the link at itself.
+pub fn session_dir_behind(dir: &Path) -> PathBuf {
+    match std::fs::read_link(dir) {
+        Ok(target) if target.is_absolute() => target,
+        Ok(target) => dir.parent().unwrap_or(Path::new("")).join(target),
+        Err(_) => dir.to_path_buf(),
+    }
+}
+
 /// `<root>/latest/metrics.db` — the sqlite db of the most recent
 /// session. Centralised here so every read-side command names
 /// the path one way.
@@ -2492,6 +2508,25 @@ mod tests {
             "active session pointed-at by logs/latest must survive purge"
         );
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// A link to a session names the session it points at, relative to
+    /// the link's own directory, and a session directory names itself.
+    /// A resume through `sessions/latest` re-attaches by that name; by
+    /// the link's own it pointed `latest` at itself.
+    #[test]
+    fn a_link_to_a_session_names_the_session_behind_it() {
+        let root =
+            std::env::temp_dir().join(format!("nmbrs-session-behind-{}", crate::scratch_suffix()));
+        let session = root.join("default_20261217_000000");
+        std::fs::create_dir_all(&session).unwrap();
+        assert_eq!(session_dir_behind(&session), session);
+        let latest = root.join("latest");
+        if symlink_any(Path::new("default_20261217_000000"), &latest).is_err() {
+            eprintln!("skipping: cannot create symlinks here");
+            return;
+        }
+        assert_eq!(session_dir_behind(&latest), session);
     }
 }
 

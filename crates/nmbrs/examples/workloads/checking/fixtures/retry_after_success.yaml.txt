@@ -1,0 +1,20 @@
+# A fixture for ../checker_refusals.yaml, not an example to run.
+#
+# Its case follows a run with a `retry`. A `retry` continues from an
+# invocation that failed, and this workload's run succeeds, so the
+# case stops there and says which directive continues from a success.
+
+scenarios:
+  default: [a]
+
+phases:
+  a:
+    cycles: 1
+    ops:
+      one:
+        stmt: "printed once"
+
+#@ case a_retry_after_a_run_that_succeeds
+#@   run
+#@   retry cycles=2
+#@   expect printed once

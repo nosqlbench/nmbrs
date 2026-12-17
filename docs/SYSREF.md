@@ -146,6 +146,7 @@ specifies how the kernel runs.
 - [SRD 124: Op Result Verification](SRD/124_op_result_verification.md) *(IMPLEMENTED 2026-12-16)* — a `verify:` check with no response fails, unless the op declares it can succeed without one, which counts as not evaluated; a malformed block or bound is refused before the first cycle.
 - [SRD 125: No Response Is Not Zero Rows](SRD/125_no_response_is_not_zero_rows.md) *(IMPLEMENTED 2026-12-16)* — a zero-row read is a body of zero rows; with no response, captures are not written, a poll is not done, the admission check fails and no relevancy score is recorded; an undecodable row is an error; a settled optimizer objective with no data has no score, never 0.0. Extends SRD-124, amends SRD-115 §4.8.
 - [SRD 126: The Dry-Run Floor of `nmbrs check`](SRD/126_check_dry_run_floor.md) *(IMPLEMENTED 2026-12-16)* — every scenario no declared case runs is dry-run (`dryrun:<scenario>`), for every workload, an implementation through its blueprint's scenarios; blueprints, op-template libraries and driver manifests say why they are not; `requires dataset {param}` probes the dataset and skips only what fails for its absence.
+- [SRD 127: `retry`, a Check Case That Continues From a Failure](SRD/127_check_retry_step.md) *(IMPLEMENTED 2026-12-17)* — a check case's `retry` step runs the workload again after an invocation that failed, as `again` does after one that succeeded; each invocation is held to the step after it; a resume through a link to a session resumes the session it points at
 
 ## Design-discussion docs
 

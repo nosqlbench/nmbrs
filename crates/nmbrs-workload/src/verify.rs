@@ -27,6 +27,7 @@
 //!    #@ requires backend (needs a live service)
 //!    #@ session cwd            (sessions under the sandbox cwd — stick_session)
 //!    #@ again phases=probe     (a second invocation, session state preserved)
+//!    #@ retry resume=sessions/latest   (one more, after an invocation that failed)
 //!    #@ case misspelled
 //!    #@   check fixtures/bad.yaml.txt   (check that file instead of running this one)
 //!    #@   expect-fail write `expect-fail`
@@ -78,6 +79,7 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 90;
 const DIRECTIVE_KEYS: &[&str] = &[
     "run",
     "again",
+    "retry",
     "session",
     "expect",
     "expect-fail",
@@ -91,18 +93,76 @@ const DIRECTIVE_KEYS: &[&str] = &[
 /// What is said of `expect_fail`, which is not the directive's name.
 const EXPECT_FAIL_SPELLING: &str = "`expect_fail` is not a directive; write `expect-fail`";
 
+/// What the invocation before a [`Step`] must have done for the step to
+/// run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum After {
+    /// `again`: the invocation before it exited 0.
+    Success,
+    /// `retry`: the invocation before it exited non-zero.
+    Failure,
+}
+
+impl After {
+    /// The directive that says this.
+    pub fn directive(self) -> &'static str {
+        match self {
+            After::Success => "again",
+            After::Failure => "retry",
+        }
+    }
+}
+
+/// One more invocation of a case's workload, in the same sandbox as the
+/// one before it and with the session state kept: an `again` or a `retry`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    /// The invocation's CLI args.
+    pub args: Vec<String>,
+    /// What the invocation before this one must have done.
+    pub after: After,
+}
+
+impl Step {
+    /// The step `directive` (`again` or `retry`) declares with `args`.
+    fn of(after: After, args: &str) -> Step {
+        Step {
+            args: args.split_whitespace().map(String::from).collect(),
+            after,
+        }
+    }
+}
+
+/// Why a case's sequence stops after invocation `index` (0-based) of
+/// `total`, which the step after it continues from as `next` says:
+/// `None` when the invocation did what the step needs.
+pub fn step_fault(index: usize, total: usize, succeeded: bool, next: After) -> Option<String> {
+    let nth = index + 1;
+    match (next, succeeded) {
+        (After::Success, true) | (After::Failure, false) => None,
+        (After::Success, false) => Some(format!(
+            "invocation {nth} of {total} failed, and the `again` step after it continues \
+             from a success (`retry` continues from a failure)"
+        )),
+        (After::Failure, true) => Some(format!(
+            "invocation {nth} of {total} succeeded, and the `retry` step after it \
+             continues from a failure (`again` continues from a success)"
+        )),
+    }
+}
+
 /// One verification case: an invocation plus the regexes its output must match.
 pub struct VerifyCase {
     pub name: String,
     pub run_args: Vec<String>,
-    /// SRD-108 examples round-trip — extra invocations of the SAME
-    /// workload in the same sandbox after the first run, one arg
-    /// list per `#@ again` line, session state PRESERVED between
-    /// invocations. Every non-final invocation must succeed; the
-    /// final one feeds the expect / expect-fail rules, and the
-    /// `expect` regexes match the CONCATENATED output of all
-    /// invocations.
-    pub again: Vec<Vec<String>>,
+    /// Further invocations of the same workload in the same sandbox
+    /// after the first run, one per `#@ again` or `#@ retry` line, in
+    /// the order written, with session state kept between them. An
+    /// invocation followed by an `again` must succeed and one followed
+    /// by a `retry` must fail ([`step_fault`]). The last one feeds the
+    /// `expect` / `expect-fail` rules, and the `expect` regexes match
+    /// the output of all the invocations together.
+    pub steps: Vec<Step>,
     /// `#@ session cwd` — omit the harness's `--session-path`
     /// injection so sessions land under the (throwaway) sandbox
     /// cwd's `sessions/` root. Required for behaviors keyed to
@@ -127,7 +187,7 @@ impl VerifyCase {
         VerifyCase {
             name: name.into(),
             run_args: Vec::new(),
-            again: Vec::new(),
+            steps: Vec::new(),
             session_cwd: false,
             check: None,
             metrics: Vec::new(),
@@ -139,8 +199,17 @@ impl VerifyCase {
 }
 
 impl VerifyCase {
+    /// The case's invocations in order: each one's args, and what the
+    /// step after it continues from (`None` for the last).
+    pub fn invocations(&self) -> Vec<(&[String], Option<After>)> {
+        let args = std::iter::once(self.run_args.as_slice())
+            .chain(self.steps.iter().map(|s| s.args.as_slice()));
+        let next = self.steps.iter().map(|s| Some(s.after)).chain([None]);
+        args.zip(next).collect()
+    }
+
     /// A `check` case names the file to check and nothing about a run:
-    /// `run`, `again` and `session` say how to run the workload the case
+    /// `run`, `again`, `retry` and `session` say how to run the workload the case
     /// is written in, which a `check` case does not run.
     fn check_is_alone(&self) -> Result<(), String> {
         let Some(path) = &self.check else {
@@ -161,8 +230,8 @@ impl VerifyCase {
             ));
         } else if !self.run_args.is_empty() {
             "run"
-        } else if !self.again.is_empty() {
-            "again"
+        } else if let Some(step) = self.steps.first() {
+            step.after.directive()
         } else if self.session_cwd {
             "session"
         } else {
@@ -257,9 +326,8 @@ fn parse_directives(src: &str) -> Result<VerifyPlan, String> {
                 cur = Some(VerifyCase::new(val));
             }
             "run" => case!().run_args = val.split_whitespace().map(String::from).collect(),
-            "again" => case!()
-                .again
-                .push(val.split_whitespace().map(String::from).collect()),
+            "again" => case!().steps.push(Step::of(After::Success, val)),
+            "retry" => case!().steps.push(Step::of(After::Failure, val)),
             "session" => match val {
                 "cwd" => case!().session_cwd = true,
                 other => return Err(format!("unknown `#@ session {other}` (only `cwd`)")),
@@ -453,13 +521,22 @@ fn case_from_map(
             .ok_or_else(|| said("`run` takes the run's arguments as one string".to_string()))?;
         case.run_args = run.split_whitespace().map(String::from).collect();
     }
-    for args in strings_of(get("again")).map_err(|e| {
-        said(format!(
-            "`again` takes an argument string or a list of them: {e}"
-        ))
-    })? {
-        case.again
-            .push(args.split_whitespace().map(String::from).collect());
+    // `again` and `retry` are read in the order the map writes them, each
+    // one's list in its own order.
+    for (key, value) in m {
+        let after = match key.as_str() {
+            Some("again") => After::Success,
+            Some("retry") => After::Failure,
+            _ => continue,
+        };
+        let directive = after.directive();
+        for args in strings_of(Some(value)).map_err(|e| {
+            said(format!(
+                "`{directive}` takes an argument string or a list of them: {e}"
+            ))
+        })? {
+            case.steps.push(Step::of(after, &args));
+        }
     }
     match get("session").map(|x| x.as_str()) {
         None => {}
@@ -666,20 +743,27 @@ pub fn run_case(
 
     read_case_metrics(binary, workdir, case)?;
 
-    let (mut combined, mut succeeded, mut timed_out) = invoke(&case.run_args)?;
-    for (i, extra) in case.again.iter().enumerate() {
-        if !succeeded || timed_out {
+    let invocations = case.invocations();
+    let total = invocations.len();
+    let mut combined = String::new();
+    let (mut succeeded, mut timed_out) = (true, false);
+    for (i, (args, next)) in invocations.into_iter().enumerate() {
+        let (said, ok, late) = invoke(args)?;
+        combined.push_str(&said);
+        (succeeded, timed_out) = (ok, late);
+        let Some(next) = next else { break };
+        if timed_out {
             return Err(format!(
-                "invocation {} of {} failed before the `again` steps                  completed:
-{combined}",
+                "invocation {} of {total} timed out after {}s before the `{}` step after \
+                 it:\n{combined}",
                 i + 1,
-                case.again.len() + 1
+                case.timeout,
+                next.directive()
             ));
         }
-        let (c, s, to) = invoke(extra)?;
-        combined.push_str(&c);
-        succeeded = s;
-        timed_out = to;
+        if let Some(fault) = step_fault(i, total, succeeded, next) {
+            return Err(format!("{fault}:\n{combined}"));
+        }
     }
     check_case_output(case, &combined, succeeded, timed_out)?;
 
@@ -1319,6 +1403,7 @@ mod tests {
             ("#@ check\n", "names no file"),
             ("#@ check f.txt\n#@ run cycles=1\n", "`check` and `run`"),
             ("#@ check f.txt\n#@ again cycles=1\n", "`check` and `again`"),
+            ("#@ check f.txt\n#@ retry cycles=1\n", "`check` and `retry`"),
             ("#@ check f.txt\n#@ session cwd\n", "`check` and `session`"),
             (
                 "verify: { check: f.txt, run: cycles=1 }\n",

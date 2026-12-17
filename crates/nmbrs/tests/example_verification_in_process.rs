@@ -103,7 +103,7 @@ async fn concurrent_executions_capture_their_own_output_and_pass_their_checks() 
         // the same `check_case_output` the subprocess walker uses, now fed an
         // in-process execution's captured stdout.
         let case = VerifyCase {
-            again: Vec::new(),
+            steps: Vec::new(),
             session_cwd: false,
             check: None,
             metrics: Vec::new(),

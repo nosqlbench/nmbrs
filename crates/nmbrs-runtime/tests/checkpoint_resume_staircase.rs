@@ -20,9 +20,9 @@
 //!   - the session id is preserved across all four invocations.
 //!
 //! Workload at `crates/nmbrs/examples/workloads/diagnostics/resume_test.yaml`. The
-//! workload's hardcoded `/tmp/nmbrs_resume_test.seq` path is
-//! rewritten per-test to a unique tempdir-keyed path so parallel
-//! cargo-test threads don't collide.
+//! workload's `nmbrs_resume_test.seq` path, relative to the directory it
+//! is run from, is rewritten per-test to a unique tempdir-keyed path so
+//! parallel cargo-test threads don't collide.
 
 use std::path::{Path, PathBuf};
 
@@ -53,7 +53,7 @@ fn staircase_failures_resume_correctly() {
         "crates/nmbrs/examples/workloads/diagnostics/resume_test.yaml",
     ))
     .expect("read canonical workload");
-    let body = canonical.replace("/tmp/nmbrs_resume_test.seq", &statefile_str);
+    let body = canonical.replace("nmbrs_resume_test.seq", &statefile_str);
     std::fs::write(&workload_path, body).expect("write workload");
 
     let run_with = |resume: Option<&PathBuf>| {

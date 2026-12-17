@@ -92,6 +92,17 @@ pub fn clear_sequence_cache_for(path: &str) {
     }
 }
 
+/// **Test-only**: clear the in-process advance cache for every path,
+/// as [`clear_sequence_cache_for`] does for one. For a harness that runs
+/// several invocations of workloads it did not write in one process,
+/// and so cannot name their state files.
+pub fn clear_sequence_cache() {
+    let mut guard = SEQUENCE_VALUE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
 // ---------------------------------------------------------------------------
 // testkit_throw_at(value, threshold, errorname) -> u64
 // ---------------------------------------------------------------------------

@@ -18,9 +18,9 @@
 #   #@   expect-fail <regex>   the check must fail, saying this
 #
 # A `check` case runs `nmbrs check <path>` and not this workload, so
-# it takes no `run`, `again` or `session`. A fixture's name does not
-# end in `.yaml` or `.yml`, which keeps a check of the whole directory
-# from taking it for a workload.
+# it takes no `run`, `again`, `retry` or `session`. A fixture's name
+# does not end in `.yaml` or `.yml`, which keeps a check of the whole
+# directory from taking it for a workload.
 #
 #   nmbrs check checker_refusals.yaml
 #   nmbrs check fixtures/expect_fail_misspelled.yaml.txt     # fails, by design
@@ -52,3 +52,8 @@ phases:
 #@ case a_metric_rule_states_its_series
 #@   check fixtures/metric_without_series.yaml.txt
 #@   expect-fail does not say how many series its query returns
+# A `retry` continues from an invocation that failed. After one that
+# succeeded, the case stops and names both directives.
+#@ case a_retry_after_a_success_stops_the_case
+#@   check fixtures/retry_after_success.yaml.txt
+#@   expect-fail invocation 1 of 2 succeeded, and the `retry` step after it

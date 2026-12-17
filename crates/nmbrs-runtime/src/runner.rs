@@ -1171,7 +1171,9 @@ impl SessionHost {
                 if p.is_file() {
                     p
                 } else if p.is_dir() {
-                    p.join("checkpoint.jsonl")
+                    // A link to a session (`sessions/latest`) is resumed
+                    // as the session it points at.
+                    crate::session::session_dir_behind(&p).join("checkpoint.jsonl")
                 } else {
                     crate::session::default_sessions_root()
                         .join(s)
@@ -1187,15 +1189,9 @@ impl SessionHost {
                 // *now* — once `Session::new` runs the symlink will
                 // be repointed at the new session.
                 let latest = crate::session::default_sessions_root().join("latest");
-                let resolved = std::fs::read_link(&latest)
-                    .ok()
-                    .map(|target| {
-                        if target.is_absolute() {
-                            target
-                        } else {
-                            crate::session::default_sessions_root().join(target)
-                        }
-                    })
+                let resolved = latest
+                    .is_symlink()
+                    .then(|| crate::session::session_dir_behind(&latest))
                     .map(|d| d.join("checkpoint.jsonl"));
                 explicit.or(resolved)
             } else {

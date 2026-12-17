@@ -20,6 +20,9 @@
 # After the fourth invocation the cycling state file is removed
 # and the next invocation restarts at threshold=10.
 #
+# The state file is `nmbrs_resume_test.seq` in the directory the
+# workload is run from, so each directory has a staircase of its own.
+#
 # `volatile` on the binding wires would normally mark them as
 # excluded from `hash_const` — that work is deferred (see Task 172
 # in tasks/), but identity is byte-stable via canonical_hash
@@ -40,7 +43,7 @@ bindings: |
   # workload identity. Also suppresses the strict-mode
   # non-deterministic warning that the empty-wiring detector
   # would otherwise raise on testkit_side_effect_sequence_next_cycling.
-  volatile threshold := testkit_side_effect_sequence_next_cycling("/tmp/nmbrs_resume_test.seq", "10,51,101,999")
+  volatile threshold := testkit_side_effect_sequence_next_cycling("nmbrs_resume_test.seq", "10,51,101,999")
   volatile trip := testkit_throw_at(cycle, threshold, "staircase")
 
 phases:
@@ -65,5 +68,19 @@ phases:
       step:
         stmt: "phase3 trip={trip}"
 
-# ─── example-walker test directives (crates/nmbrs/tests/example_workloads_in_process.rs) ───
-#@ requires stateful multi-invocation resume fixture — the per-session threshold staircase makes single-run output non-deterministic; covered by crates/nmbrs-runtime/tests/checkpoint_resume_e2e.rs
+# The check walks the whole staircase in a directory of its own
+# (`session cwd`), where the state file starts fresh. Each `retry`
+# continues from an invocation that failed, resuming the session it
+# left: a phase that completed is skipped, and the phase that failed
+# runs again under the next threshold. The fourth invocation completes
+# the last phase.
+#@ case the_staircase_resumes_to_completion
+#@   session cwd
+#@   run
+#@   retry resume=sessions/latest
+#@   retry resume=sessions/latest
+#@   retry resume=sessions/latest
+#@   expect value reached threshold 10
+#@   expect value reached threshold 51
+#@   expect value reached threshold 101
+#@   expect 3 completed, 0 failed, 0 not run

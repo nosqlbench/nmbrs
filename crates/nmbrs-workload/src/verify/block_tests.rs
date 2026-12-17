@@ -4,8 +4,8 @@
 //! A `verify:` block says what `#@` directives say: every directive, and
 //! nothing that is not one.
 
-use crate::verify::VerifyPlan;
 use crate::verify::floor::Requirement;
+use crate::verify::{After, Step, VerifyPlan, step_fault};
 
 #[test]
 fn a_block_case_takes_again_and_session() {
@@ -32,10 +32,13 @@ verify:
     assert_eq!(a.cases.len(), 1);
     assert_eq!(b.cases.len(), 1);
     assert!(b.cases[0].session_cwd);
-    assert_eq!(a.cases[0].again, b.cases[0].again);
+    assert_eq!(a.cases[0].steps, b.cases[0].steps);
     assert_eq!(
-        b.cases[0].again,
-        vec![vec!["cycles=3"], vec!["cycles=5", "stick_session=true"]]
+        b.cases[0].steps,
+        vec![
+            Step::of(After::Success, "cycles=3"),
+            Step::of(After::Success, "cycles=5 stick_session=true")
+        ]
     );
     assert_eq!(a.cases[0].run_args, b.cases[0].run_args);
 }
@@ -43,7 +46,78 @@ verify:
 #[test]
 fn one_again_may_be_a_string() {
     let plan = VerifyPlan::parse("verify: { run: cycles=1, again: cycles=2 }\n").unwrap();
-    assert_eq!(plan.cases[0].again, vec![vec!["cycles=2"]]);
+    assert_eq!(
+        plan.cases[0].steps,
+        vec![Step::of(After::Success, "cycles=2")]
+    );
+}
+
+/// `retry` and `again` steps keep the order they are written in, in
+/// comments and in a block, and each says what it continues from.
+#[test]
+fn retry_and_again_steps_keep_their_order() {
+    let comments = "\
+#@ case staircase
+#@   session cwd
+#@   run
+#@   retry resume=sessions/latest
+#@   retry resume=sessions/latest cycles=2
+#@   again phases=probe
+#@   expect 0 failed
+";
+    let block = "\
+verify:
+  staircase:
+    session: cwd
+    retry:
+      - resume=sessions/latest
+      - resume=sessions/latest cycles=2
+    again: phases=probe
+    expect: 0 failed
+";
+    let a = VerifyPlan::parse(comments).unwrap();
+    let b = VerifyPlan::parse(block).unwrap();
+    let steps = vec![
+        Step::of(After::Failure, "resume=sessions/latest"),
+        Step::of(After::Failure, "resume=sessions/latest cycles=2"),
+        Step::of(After::Success, "phases=probe"),
+    ];
+    assert_eq!(a.cases[0].steps, steps);
+    assert_eq!(b.cases[0].steps, steps);
+    let nexts: Vec<Option<After>> = a.cases[0]
+        .invocations()
+        .into_iter()
+        .map(|(_, next)| next)
+        .collect();
+    assert_eq!(
+        nexts,
+        [
+            Some(After::Failure),
+            Some(After::Failure),
+            Some(After::Success),
+            None
+        ]
+    );
+}
+
+/// An invocation is held to the step after it: a success before an
+/// `again`, a failure before a `retry`. Either the other way stops the
+/// case, naming the invocation and both directives.
+#[test]
+fn an_invocation_is_held_to_the_step_after_it() {
+    assert_eq!(step_fault(0, 3, true, After::Success), None);
+    assert_eq!(step_fault(0, 3, false, After::Failure), None);
+    let failed = step_fault(0, 3, false, After::Success).unwrap();
+    assert!(
+        failed.contains("invocation 1 of 3 failed") && failed.contains("`retry` continues"),
+        "{failed}"
+    );
+    let succeeded = step_fault(1, 3, true, After::Failure).unwrap();
+    assert!(
+        succeeded.contains("invocation 2 of 3 succeeded")
+            && succeeded.contains("`again` continues"),
+        "{succeeded}"
+    );
 }
 
 #[test]
@@ -84,6 +158,7 @@ fn a_value_of_the_wrong_kind_is_refused() {
         ("verify: { c: { expect: { a: b } } }\n", "`expect` takes"),
         ("verify: { c: { expect: [ok, 3] } }\n", "`expect` takes"),
         ("verify: { c: { again: 3 } }\n", "`again` takes"),
+        ("verify: { c: { retry: 3 } }\n", "`retry` takes"),
         ("verify: { c: { session: here } }\n", "only `cwd`"),
         (
             "verify: { c: { requires: a database, run: cycles=1 } }\n",
