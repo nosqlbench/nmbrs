@@ -425,6 +425,14 @@ pub trait ReadoutContext {
         crate::phase_outcome::Outcome::completed()
     }
 
+    /// SRD-129 — whether a goal phase ended by its goal. `None` for
+    /// a phase that declares no goal rule and for any context that
+    /// carries no terminal outcome. With a goal met, the outcome's
+    /// `reason` is the rule that held.
+    fn goal(&self) -> Option<crate::phase_outcome::Goal> {
+        None
+    }
+
     /// SRD-76 — the error list collected during the phase.
     /// Empty for `Completed`/`Skipped`; non-empty for
     /// `Failed`. Ordered chronologically by `at_nanos`.
@@ -473,6 +481,12 @@ pub trait ReadoutContext {
 
     /// Total phases that failed across the run.
     fn session_phases_failed(&self) -> usize {
+        0
+    }
+
+    /// SRD-129 — goal phases that ended with a usable result and
+    /// without their goal. Counted among the completed.
+    fn session_phases_goal_missed(&self) -> usize {
         0
     }
 

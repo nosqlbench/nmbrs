@@ -260,6 +260,12 @@ predicate fires — a `(Disposition, Validity)` pair (SRD-82 Part 1):
 | `fail` | `Interrupted + Failed` | `Fault` |
 | `stop` | `Interrupted + Succeeded` | `Interrupt` |
 
+> **Amended by [SRD-129](129_phase_goal.md) (2026-12-18).** A third
+> effect, `complete`, is `Completed + Succeeded`: the rule is the
+> phase's goal, its natural end. A phase outcome records whether a goal
+> phase ended by its goal, and the rule that ended the phase for every
+> effect.
+
 `fail` is the error-rate breach (the result is not trustworthy);
 `stop` is a clean early halt (budget/time met — keep the partial
 result). Enforcement is **not** new machinery: the firing sets the

@@ -388,7 +388,7 @@ pub fn parse_workload(
     // SRD-83 Part 5 — the effect verb is a closed vocabulary; an unknown
     // verb would silently resolve to the shell default at the trip site.
     for sc in &stop_when {
-        sc.validate()
+        sc.validate(crate::model::StopRuleSite::Workload)
             .map_err(|e| format!("top-level `stop_when`: {e}"))?;
     }
 
@@ -1549,8 +1549,8 @@ fn parse_phases(
         // SRD-83 Part 5 — reject unknown effect verbs at load (a typo'd
         // verb would otherwise silently become the shell default).
         for sc in &stop_when {
-            sc.validate()
-                .map_err(|e| format!("phase `stop_when`: {e}"))?;
+            sc.validate(crate::model::StopRuleSite::Phase)
+                .map_err(|e| format!("phase '{phase_name}' `stop_when`: {e}"))?;
         }
         // SRD-128 — `samples:` is a list of {into, value, every}.
         let samples: Vec<crate::model::SampleSpec> = match phase_obj.get("samples") {
@@ -5720,12 +5720,12 @@ phases:
         let err = super::parse_workload(yaml, &HashMap::new())
             .expect_err("unknown effect verb must be a load error");
         assert!(
-            err.contains("sotp") && err.contains("stop|fail|abort"),
+            err.contains("sotp") && err.contains("complete|stop|fail|abort"),
             "expected error to name the verb and the vocabulary; got: {err}"
         );
     }
 
-    /// The three declared verbs — and the `action:` alias — all load.
+    /// The declared verbs all load.
     #[test]
     fn accepts_declared_stop_condition_effects() {
         let yaml = |key: &str, verb: &str| {
@@ -5746,7 +5746,7 @@ phases:
 "#
             )
         };
-        for verb in ["stop", "fail", "abort"] {
+        for verb in ["complete", "stop", "fail", "abort"] {
             super::parse_workload(&yaml("effect", verb), &HashMap::new())
                 .unwrap_or_else(|e| panic!("effect: {verb} must load: {e}"));
         }
@@ -5755,6 +5755,52 @@ phases:
             super::parse_workload(&yaml("action", "abort"), &HashMap::new()).is_err(),
             "`action:` must be rejected"
         );
+    }
+
+    /// SRD-129 — a goal belongs to a phase. `effect: complete` loads
+    /// on a rule evaluated at a phase, wherever it is written, and is
+    /// refused on one evaluated at the workload or routed out of the
+    /// phase by `at:`.
+    #[test]
+    fn a_goal_rule_is_refused_off_a_phase() {
+        let workload = |top: &str, phase_rule: &str| {
+            format!(
+                r#"
+scenarios:
+  default:
+    - work
+{top}
+phases:
+  work:
+    cycles: 10
+{phase_rule}
+    ops:
+      op1:
+        stmt: "noop"
+"#
+            )
+        };
+        let top = |extra: &str| {
+            format!("stop_when:\n  - when: \"cycles_total > 5\"\n    effect: complete\n{extra}")
+        };
+        let in_phase = |extra: &str| {
+            format!(
+                "    stop_when:\n      - when: \"cycles_total > 5\"\n        effect: complete\n{extra}"
+            )
+        };
+        let load = |yaml: String| super::parse_workload(&yaml, &HashMap::new());
+
+        load(workload("", &in_phase(""))).expect("a phase's own goal rule loads");
+        load(workload(&top("    each: phase\n"), "")).expect("a goal fanned out to phases loads");
+
+        let err = load(workload(&top(""), "")).expect_err("a workload-level goal is refused");
+        assert!(
+            err.contains("effect: complete") && err.contains("each: phase"),
+            "got: {err}"
+        );
+        let err = load(workload("", &in_phase("        at: workload\n")))
+            .expect_err("a goal routed out of its phase is refused");
+        assert!(err.contains("`at:`"), "got: {err}");
     }
 
     /// The op sugars all load: `op:` as a workload's one op (string or

@@ -59,6 +59,9 @@ pub struct ActivityReadoutContext {
     /// [`crate::phase_outcome::PhaseOutcome`] on the scene tree,
     /// before firing the on_phase_end binder.
     pub outcome: crate::phase_outcome::Outcome,
+    /// SRD-129 — whether a goal phase ended by its goal. `None` for
+    /// a phase that declares no goal rule.
+    pub goal: Option<crate::phase_outcome::Goal>,
     /// SRD-76 — chronologically ordered error list. Empty
     /// for `Completed`/`Skipped`; non-empty for `Failed`.
     /// Drives the failure-flavoured rendering of the
@@ -156,6 +159,9 @@ impl ReadoutContext for ActivityReadoutContext {
     }
     fn outcome(&self) -> crate::phase_outcome::Outcome {
         self.outcome.clone()
+    }
+    fn goal(&self) -> Option<crate::phase_outcome::Goal> {
+        self.goal
     }
     fn outcome_errors(&self) -> &[crate::phase_outcome::PhaseErrorDetail] {
         &self.outcome_errors
@@ -943,6 +949,7 @@ mod tests {
             use_color: false,
             memo: String::new(),
             outcome: crate::phase_outcome::Outcome::failed(),
+            goal: None,
             outcome_errors: Vec::new(),
             outcome_resume_cursor: None,
             open_ended: false,

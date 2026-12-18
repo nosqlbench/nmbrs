@@ -267,6 +267,128 @@ fn phase_graceful_stop_exits_zero_and_keeps_metrics() {
     );
 }
 
+/// SRD-129 — a phase's goal. `effect: complete` makes a stop rule the
+/// phase's natural end, and the stored outcome says whether the phase
+/// ended by it and which rule ended it. Three runs of
+/// `controls/phase_goal.yaml`:
+///
+/// - the goal holds: `completed`, goal `met`, ended by the rule;
+/// - the bound runs out: `completed`, goal `not_met`, ended by no
+///   rule, and the run is not a failure;
+/// - the same rule as `effect: stop`: `interrupted`, no goal, ended by
+///   the rule.
+///
+/// In none of them is the end-of-phase line the failure layout
+/// (issue #5: a `stop` trip was drawn `✗ … phase_failed`).
+#[test]
+fn a_phase_goal_is_recorded_with_the_rule_that_ended_the_phase() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .expect("workspace root");
+    let workload = workspace_root.join("crates/nmbrs/examples/workloads/controls/phase_goal.yaml");
+
+    /// One run of the workload, and what it must store and log.
+    struct Case {
+        scenario: &'static str,
+        phase: &'static str,
+        status: &'static str,
+        goal: Option<&'static str>,
+        ended_by: Option<&'static str>,
+        line: &'static str,
+    }
+    let cases = [
+        Case {
+            scenario: "met",
+            phase: "reach",
+            status: "completed",
+            goal: Some("met"),
+            ended_by: Some("stop_condition: cycles_total >= 40"),
+            line: "[reach] goal met: cycles_total >= 40",
+        },
+        Case {
+            scenario: "missed",
+            phase: "reach",
+            status: "completed",
+            goal: Some("not_met"),
+            ended_by: None,
+            line: "[reach] 100% goal not met",
+        },
+        Case {
+            scenario: "stopped",
+            phase: "cut_short",
+            status: "interrupted",
+            goal: None,
+            ended_by: Some("stop_condition: cycles_total >= 40"),
+            line: "stopped by: cycles_total >= 40",
+        },
+    ];
+    for Case {
+        scenario,
+        phase,
+        status,
+        goal,
+        ended_by,
+        line,
+    } in cases
+    {
+        let sandbox = Sandbox::new(&format!("goal-{scenario}"));
+        let session = sandbox.dir.join("session");
+        let out = Command::new(env!("CARGO_BIN_EXE_nmbrs"))
+            .current_dir(&sandbox.dir)
+            .arg("run")
+            .arg(format!("workload={}", workload.display()))
+            .arg(format!("scenario={scenario}"))
+            .arg("tui=off")
+            .arg("--session-path")
+            .arg(&session)
+            .output()
+            .expect("run nmbrs");
+        let mut evidence = String::from_utf8_lossy(&out.stdout).to_string();
+        evidence.push('\n');
+        evidence.push_str(&String::from_utf8_lossy(&out.stderr));
+        evidence.push('\n');
+        evidence
+            .push_str(&std::fs::read_to_string(session.join("session.log")).unwrap_or_default());
+
+        assert!(
+            out.status.success(),
+            "scenario `{scenario}` must exit zero; evidence:\n{evidence}"
+        );
+        assert!(
+            evidence.contains(line),
+            "scenario `{scenario}` must log `{line}`; evidence:\n{evidence}"
+        );
+        assert!(
+            !evidence.contains("phase_failed") && !evidence.contains("unknown error"),
+            "scenario `{scenario}` must not draw the failure layout; evidence:\n{evidence}"
+        );
+        let missed_in_summary = evidence.contains("1 goal not met");
+        assert_eq!(
+            missed_in_summary,
+            goal == Some("not_met"),
+            "scenario `{scenario}`: the run summary names a missed goal, and only \
+             that; evidence:\n{evidence}"
+        );
+
+        let conn = rusqlite::Connection::open(session.join("metrics.db"))
+            .expect("open session metrics.db");
+        let row: (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT status, goal, ended_by FROM phase_outcomes WHERE phase_name = ?1",
+                [phase],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap_or_else(|e| panic!("scenario `{scenario}`: outcome row of `{phase}`: {e}"));
+        assert_eq!(
+            (row.0.as_str(), row.1.as_deref(), row.2.as_deref()),
+            (status, goal, ended_by),
+            "scenario `{scenario}`: stored (status, goal, ended_by)"
+        );
+    }
+}
+
 // ─── Phase shell ──────────────────────────────────────────────────
 
 /// `op_count > 25` over a 600-cycle phase trips at ~op 26, failing the

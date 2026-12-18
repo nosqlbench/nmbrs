@@ -74,7 +74,7 @@ phases:
         every: 50ms
     stop_when:
       - when: 'steady(rates, {window}, 0.10)'
-        effect: stop
+        effect: complete
     ops:
       q:
         stmt: "SELECT 1;"

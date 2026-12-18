@@ -340,7 +340,10 @@ fn synthesize(rng: &mut Rng, cov: &mut BTreeSet<String>) -> Synthesized {
         if !poll && rng.chance(15) {
             let _ = writeln!(y, "    stop_when:");
             let _ = writeln!(y, "      - when: \"to_f64(cycles_total) > 3\"");
-            let _ = writeln!(y, "        effect: stop");
+            // SRD-129: either graceful effect. `complete` makes the
+            // rule the phase's goal.
+            let effect = if rng.chance(50) { "complete" } else { "stop" };
+            let _ = writeln!(y, "        effect: {effect}");
             hit(cov, "phase:stop_when");
         }
         // SRD-128: a sample into a stream the phase declares below.

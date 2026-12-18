@@ -148,6 +148,8 @@ struct SessionSummaryContext {
     failed: usize,
     pending: usize,
     total: usize,
+    /// SRD-129 — goal phases that ended without their goal.
+    goal_missed: usize,
 }
 
 impl ro::ReadoutContext for SessionSummaryContext {
@@ -174,6 +176,9 @@ impl ro::ReadoutContext for SessionSummaryContext {
     }
     fn session_phases_pending(&self) -> usize {
         self.pending
+    }
+    fn session_phases_goal_missed(&self) -> usize {
+        self.goal_missed
     }
     fn session_phases_total(&self) -> usize {
         self.total
@@ -643,6 +648,9 @@ pub fn print_post_run_summary(
         failed,
         pending,
         total: phases_only.len(),
+        // The run state carries each phase's lifecycle; its outcome,
+        // and so its goal, is on the scene tree.
+        goal_missed: nmbrs_runtime::scene_tree::with_global(|t| t.goals_missed()).unwrap_or(0),
     };
     {
         let mut s_buf = String::with_capacity(96);

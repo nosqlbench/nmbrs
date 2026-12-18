@@ -263,7 +263,7 @@ pub fn root() -> &'static dyn EnumerableNode {
 
 // ─── Spec tables (single declaration points) ─────────────────────
 
-const STOP_EFFECTS: &[&str] = &["stop", "fail", "abort"];
+const STOP_EFFECTS: &[&str] = &crate::model::StopConditionSpec::EFFECT_VOCABULARY;
 
 pub static PHASE_ELEMENTS: &[ElementSpec] = &[
     el(

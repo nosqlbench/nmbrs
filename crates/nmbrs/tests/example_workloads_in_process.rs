@@ -358,7 +358,9 @@ async fn verify_examples_in_process(
             let p = &pending[i];
             let (completed, failed, total) = p.obs.tally();
             let pending_phases = total.saturating_sub(completed + failed);
-            let rollup = labeled_phase_rollup(completed, failed, pending_phases, total, false);
+            // The observer's tally carries no goals; a case holds one by
+            // the phase's own `goal met` / `goal not met` line.
+            let rollup = labeled_phase_rollup(completed, failed, pending_phases, total, 0, false);
 
             let mut parts: Vec<String> = p.cap.op_lines();
             parts.extend(p.cap.log_lines().into_iter().map(|(_lvl, m)| m));
@@ -497,7 +499,8 @@ async fn verify_examples_in_process(
         // rules match runtime lines, not cross-invocation rollups.
         let (completed, failed, total_phases) = p.obs.tally();
         let pending_phases = total_phases.saturating_sub(completed + failed);
-        let rollup = labeled_phase_rollup(completed, failed, pending_phases, total_phases, false);
+        let rollup =
+            labeled_phase_rollup(completed, failed, pending_phases, total_phases, 0, false);
         let mut parts: Vec<String> = p.cap.op_lines();
         parts.extend(p.cap.log_lines().into_iter().map(|(_lvl, m)| m));
         parts.extend(

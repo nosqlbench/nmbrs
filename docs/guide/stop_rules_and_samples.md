@@ -22,7 +22,7 @@ phases:
         every: 50ms
     stop_when:
       - when: 'steady(rates, 6, 0.10)'
-        effect: stop
+        effect: complete
 ```
 
 - `shared rates: stream(f64, keep: 20) := []` declares a stream that
@@ -31,8 +31,10 @@ phases:
 - The stop rule reads `rates` as the list of kept elements, and calls
   `steady`, a module in `steady.polydat` beside the workload.
 
-The phase stops, cleanly, when the rule holds. The full workload is
-`controls/stream_samples.yaml` in the examples.
+The phase ends when the rule holds. `effect: complete` says the rule is
+the phase's goal, so `cycles: 6000` is a bound (see "A phase's goal"
+below). The full workload is `controls/stream_samples.yaml` in the
+examples.
 
 ## `samples:`
 
@@ -104,6 +106,41 @@ A stop rule reads the phase's scope, as a binding of the phase would.
   it, then the params. Quote a string: `"{table}" == "t1"`.
 - A stream's own functions (`stream_count`, `stream_ended`) work only
   where the stream is declared. In a rule, use `vec_len(rates)`.
+
+## A phase's goal
+
+A rule's `effect:` says what its holding means for the phase.
+
+| `effect:` | The phase ends | Stored `status` |
+|---|---|---|
+| `complete` | at its natural end: the rule is the phase's goal | `completed` |
+| `stop` | cut short, with its partial result kept | `interrupted` |
+| `fail` (the default), `abort` | as a failure | `failed` |
+
+With a goal rule, the phase's `cycles:` or time limit is a bound. The
+outcome records whether the phase ended by its goal, and the line that
+ends the phase says so:
+
+```text
+✓ [settle] goal met: steady(rates, 6, 0.10)
+! [settle] 100% goal not met
+… [warm] 20% stopped by: cycles_total >= 200
+```
+
+- A goal that is not met is not a failure. The run goes on and exits
+  zero. The phase logs a warning, and the run summary counts it:
+  `phases:  3 completed, 0 failed, 0 not run (of 3 total), 1 goal not met`.
+- To make a miss fail the phase, give the bound as `timeout:`. A phase
+  that reaches its timeout fails.
+- The `phase_outcomes` table of `metrics.db` has the two facts as
+  columns: `goal` (`met`, `not_met`, or empty for a phase with no goal
+  rule) and `ended_by` (the rule that ended the phase, for any effect).
+  `nmbrs replay --json` gives both.
+- `effect: complete` belongs to a phase. It is refused on a top-level
+  `stop_when:` rule without `each: phase`, and on a rule with an `at:`
+  that names a scenario or the workload.
+
+The spec is **SRD-129**; the example is `controls/phase_goal.yaml`.
 
 ## Rules in a module file
 

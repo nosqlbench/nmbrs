@@ -6594,6 +6594,9 @@ async fn run_phase_inner(
     // shell adopts it below instead of deriving failure from the bare
     // stop flag.
     let activity_stop_outcome = activity.stop_outcome.clone();
+    // SRD-129 — the phase's stop rules, kept to tell at the end whether
+    // it is a goal phase.
+    let declared_stop_rules = activity.config.stop_when.clone();
     // SRD-76 — clone the structured-errors handle BEFORE
     // consuming the activity, mirroring the stop_reason
     // pattern above. Drained at phase end into
@@ -6827,12 +6830,17 @@ async fn run_phase_inner(
     // so the first stopper owns both the reason and the outcome. Every
     // other stop source (error router, walk stop, poll timeout,
     // Ctrl-C) leaves it None and keeps failure semantics.
-    let graceful_stop = stopped
-        && activity_stop_outcome
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .is_some_and(|o| !o.is_failure());
+    let latched_outcome = if stopped {
+        activity_stop_outcome.lock().ok().and_then(|g| g.clone())
+    } else {
+        None
+    };
+    let graceful_stop = latched_outcome.as_ref().is_some_and(|o| !o.is_failure());
+    // SRD-129 — what the outcome records beside its axes: whether a
+    // goal phase ended by its goal, and the rule that ended the phase
+    // (the latched outcome's reason is the rule that tripped).
+    let goal = crate::stop_conditions::goal_of(&declared_stop_rules, latched_outcome.as_ref());
+    let ended_by = latched_outcome.as_ref().and_then(|o| o.reason.clone());
 
     // Phase-level `metrics:` emission. Pull each `__metric_<name>`
     // from the phase scope kernel (with the executor-injected
@@ -7078,7 +7086,9 @@ async fn run_phase_inner(
             errors,
         )
         .with_phase_hash(phase_hash_hex.clone())
-        .with_params_consumed(params_consumed_json.clone());
+        .with_params_consumed(params_consumed_json.clone())
+        .with_goal(goal)
+        .with_ended_by(ended_by.clone());
         // SRD-76 Push 3 — persist before installing on the
         // scene tree so a panic during scene-tree
         // mutation still leaves a durable row on disk. The
@@ -7160,15 +7170,15 @@ async fn run_phase_inner(
         .unwrap_or_default();
     let success_outcome = crate::phase_outcome::PhaseOutcome {
         phase_id: crate::phase_outcome::PhaseIdentity::new(phase_name, phase_labels.as_str()),
-        // SRD-83 Part 5 — a graceful `stop`-effect trip records the
-        // condition's declared axes: Interrupted (the extent was cut
-        // short on purpose) + Succeeded (the partial result stands).
-        // Natural completion — and the settle/servo early-finish paths,
-        // which reached their own goal — stay Completed.
-        disposition: if graceful_stop {
-            crate::phase_outcome::Disposition::Interrupted
-        } else {
-            crate::phase_outcome::Disposition::Completed
+        // SRD-83 Part 5 — a graceful trip records the rule's declared
+        // axes. `stop` is Interrupted (the extent was cut short on
+        // purpose) + Succeeded (the partial result stands). SRD-129 —
+        // `complete` is Completed: the goal rule is the phase's
+        // natural end. Natural completion — and the settle/servo
+        // early-finish paths — stay Completed.
+        disposition: match latched_outcome.as_ref() {
+            Some(declared) if graceful_stop => declared.disposition,
+            _ => crate::phase_outcome::Disposition::Completed,
         },
         validity: crate::phase_outcome::Validity::Succeeded,
         duration_secs: phase_duration,
@@ -7176,6 +7186,8 @@ async fn run_phase_inner(
         resume_cursor: None,
         phase_hash: Some(phase_hash_hex.clone()),
         params_consumed: params_consumed_json.clone(),
+        goal,
+        ended_by: ended_by.clone(),
     };
     // SRD-76 Push 3 — persist the success outcome. Same
     // best-effort policy as the failure path above; the
@@ -7242,18 +7254,28 @@ async fn run_phase_inner(
              — after phase '{phase_name}' — halting remaining walk"
         );
     }
-    if graceful_stop {
+    match latched_outcome {
+        // SRD-129 — a goal rule ended the phase at its natural end: a
+        // clean completion, with nothing for the walk to explain.
+        Some(declared)
+            if graceful_stop
+                && declared.disposition == crate::phase_outcome::Disposition::Completed =>
+        {
+            crate::phase_outcome::Outcome::completed()
+        }
         // SRD-83 Part 5 — surface the trip's declared graceful outcome
         // (Interrupted + Succeeded) to the walk, carrying the trip
         // reason so the scenario fold and readouts can say why the
         // extent was cut short.
-        let mut oc = crate::phase_outcome::Outcome::interrupted();
-        if let Some(r) = stop_reason.lock().ok().and_then(|g| g.clone()) {
-            oc = oc.with_reason(r);
+        Some(_) if graceful_stop => {
+            let mut oc = crate::phase_outcome::Outcome::interrupted();
+            if let Some(r) = stop_reason.lock().ok().and_then(|g| g.clone()) {
+                oc = oc.with_reason(r);
+            }
+            oc
         }
-        return oc;
+        _ => crate::phase_outcome::Outcome::completed(),
     }
-    crate::phase_outcome::Outcome::completed()
 }
 
 /// Phase-level `metrics:` emission, run once at phase completion.

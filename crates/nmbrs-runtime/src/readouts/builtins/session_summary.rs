@@ -79,6 +79,7 @@ fn render_labeled(ctx: &dyn ReadoutContext, out: &mut dyn ReadoutBuf) -> usize {
         ctx.session_phases_failed(),
         ctx.session_phases_pending(),
         ctx.session_phases_total(),
+        ctx.session_phases_goal_missed(),
         ctx.use_color(),
     );
     let len = tmp.len();
@@ -96,6 +97,11 @@ fn render_labeled(ctx: &dyn ReadoutContext, out: &mut dyn ReadoutBuf) -> usize {
 /// execution, so it counts its own [`PhaseRecord`](crate::concurrent)s
 /// instead). One formatter ⇒ no drift between the two.
 ///
+/// SRD-129 — `goal_missed` is the count of goal phases that ended with
+/// a usable result and without their goal. They are counted among the
+/// completed, and the line names them when there are any:
+/// `… (of T total), G goal not met`.
+///
 /// Per `docs/guide/color_style.md`: `phases:` is HEADER (bold), counts
 /// colored per status (OK/ERROR/MUTED), total MUTED, `of N total`
 /// parenthetical dim. `color=false` yields plain text.
@@ -104,6 +110,7 @@ pub fn labeled_phase_rollup(
     failed: usize,
     pending: usize,
     total: usize,
+    goal_missed: usize,
     color: bool,
 ) -> String {
     let bold = if color { "\x1b[1m" } else { "" };
@@ -121,6 +128,10 @@ pub fn labeled_phase_rollup(
          {dim}{pending}{reset} not run \
          {dim}(of {total} total){reset}",
     );
+    if goal_missed > 0 {
+        let yellow = if color { "\x1b[33m" } else { "" };
+        let _ = write!(&mut tmp, ", {yellow}{goal_missed} goal not met{reset}");
+    }
     tmp
 }
 
@@ -255,6 +266,21 @@ mod tests {
         assert_eq!(
             render(&ctx, Lod::Labeled),
             "phases:  7 completed, 1 failed, 0 not run (of 8 total)",
+        );
+    }
+
+    /// SRD-129 — goal phases that missed are counted among the
+    /// completed and named after the totals; with none, the line is
+    /// what it was.
+    #[test]
+    fn labeled_names_missed_goals() {
+        assert_eq!(
+            labeled_phase_rollup(3, 0, 0, 3, 1, false),
+            "phases:  3 completed, 0 failed, 0 not run (of 3 total), 1 goal not met",
+        );
+        assert_eq!(
+            labeled_phase_rollup(3, 0, 0, 3, 0, false),
+            "phases:  3 completed, 0 failed, 0 not run (of 3 total)",
         );
     }
 

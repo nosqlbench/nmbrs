@@ -476,16 +476,64 @@ impl Readout for PhaseOutcomeReadout {
 ///
 /// Returns empty strings when colour is off so the same
 /// format template covers both colour and no-colour modes.
-fn status_color(outcome: &crate::phase_outcome::Outcome, color: bool) -> &'static str {
+fn status_color(
+    outcome: &crate::phase_outcome::Outcome,
+    goal: Option<crate::phase_outcome::Goal>,
+    color: bool,
+) -> &'static str {
     if !color {
         return "";
     }
-    use crate::phase_outcome::{Disposition, Validity};
+    use crate::phase_outcome::{Disposition, Goal, Validity};
     match (outcome.disposition, outcome.validity) {
         (_, Validity::Failed) => "\x1b[31m",    // red
         (Disposition::Skipped, _) => "\x1b[2m", // dim
+        // SRD-129 — a usable result of a goal phase that missed its
+        // goal: worth noticing, not a failure.
+        (Disposition::Completed, _) if goal == Some(Goal::NotMet) => "\x1b[33m", // yellow
         (Disposition::Interrupted, Validity::Succeeded) => "\x1b[33m", // yellow (re-usable partial)
-        _ => "\x1b[32m",                        // green
+        _ => "\x1b[32m",                                               // green
+    }
+}
+
+/// SRD-129 — what the end-of-phase line says in the completion
+/// meter's slot about how the phase ended, with its leading space.
+///
+/// - A goal met replaces the meter: a share of the bound says
+///   nothing about a phase that ended where it meant to.
+/// - A goal missed, and a `stop` rule's halt, follow the meter.
+/// - Anything else is the meter alone.
+///
+/// The rule is the outcome's `reason`, as the trip site latched it;
+/// the `stop_condition: ` class prefix of a declared rule is dropped,
+/// leaving its predicate.
+fn end_note(ctx: &dyn ReadoutContext, outcome: &crate::phase_outcome::Outcome) -> String {
+    use crate::phase_outcome::{Disposition, Goal, Validity};
+    let meter = completion_meter(ctx);
+    let rule = outcome
+        .reason
+        .as_deref()
+        .map(|r| r.strip_prefix("stop_condition: ").unwrap_or(r));
+    match (ctx.goal(), outcome.disposition, outcome.validity) {
+        (Some(Goal::Met), _, _) => match rule {
+            Some(rule) => format!(" goal met: {rule}"),
+            None => " goal met".to_string(),
+        },
+        (goal, Disposition::Interrupted, Validity::Succeeded) => {
+            let missed = if goal == Some(Goal::NotMet) {
+                " goal not met,"
+            } else {
+                ""
+            };
+            match rule {
+                Some(rule) => format!("{meter}{missed} stopped by: {rule}"),
+                None => format!("{meter}{missed} stopped"),
+            }
+        }
+        (Some(Goal::NotMet), Disposition::Completed, Validity::Succeeded) => {
+            format!("{meter} goal not met")
+        }
+        _ => meter,
     }
 }
 
@@ -522,8 +570,8 @@ fn render_compact_value(ctx: &dyn ReadoutContext, out: &mut dyn ReadoutBuf) -> u
     let reset = if color { "\x1b[0m" } else { "" };
 
     let outcome = ctx.outcome();
-    let glyph_color = status_color(&outcome, color);
-    let glyph = outcome.glyph();
+    let glyph_color = status_color(&outcome, ctx.goal(), color);
+    let glyph = crate::phase_outcome::end_glyph(&outcome, ctx.goal());
 
     // Fraction basis via ctx.progress_fraction(): rows for batched
     // phases (cycles basis showed "1%" for a completed stride-100
@@ -581,8 +629,22 @@ fn render_expanded_value(ctx: &dyn ReadoutContext, out: &mut dyn ReadoutBuf) -> 
     let red = if color { "\x1b[31m" } else { "" };
     let reset = if color { "\x1b[0m" } else { "" };
     let outcome = ctx.outcome();
-    let glyph_color = status_color(&outcome, color);
-    let glyph = outcome.glyph();
+    let glyph_color = status_color(&outcome, ctx.goal(), color);
+    let glyph = crate::phase_outcome::end_glyph(&outcome, ctx.goal());
+    // SRD-129 — the goal and the rule that ended the phase, each on
+    // its own row when there is one to show.
+    let goal_row = match ctx.goal() {
+        Some(goal) => format!(
+            "{}  goal:        {glyph_color}{}{reset}\n",
+            ctx.depth_indent(),
+            goal.as_str()
+        ),
+        None => String::new(),
+    };
+    let ended_by_row = match (outcome.is_failure(), outcome.reason.as_deref()) {
+        (false, Some(rule)) => format!("{}  ended by:    {rule}\n", ctx.depth_indent()),
+        _ => String::new(),
+    };
     // SRD-76 — when the phase has recorded errors, append a
     // per-error block at the bottom of the Expanded LOD. This
     // gives operators full per-error detail without leaving
@@ -673,6 +735,7 @@ fn render_expanded_value(ctx: &dyn ReadoutContext, out: &mut dyn ReadoutBuf) -> 
         &mut tmp,
         "{depth_indent}{glyph_color}{glyph}{reset} {bold}{blue}[{name}]{reset}{seq}{coords}\n\
 {depth_indent}  status:      {glyph_color}{status_label}{reset}\n\
+{goal_row}{ended_by_row}\
 {depth_indent}  progress:    {progress_cell}\n\
 {depth_indent}  throughput:  {rate_str}\n\
 {depth_indent}  ok:          {ok_pct:.0}%  ({ok} of {result_total})\n\
@@ -882,8 +945,8 @@ fn render_labeled_value(ctx: &dyn ReadoutContext, out: &mut dyn ReadoutBuf) -> u
     let yellow = if color { "\x1b[33m" } else { "" };
     let blue = if color { "\x1b[34m" } else { "" };
     let reset = if color { "\x1b[0m" } else { "" };
-    let glyph_color = status_color(&outcome, color);
-    let glyph = outcome.glyph();
+    let glyph_color = status_color(&outcome, ctx.goal(), color);
+    let glyph = crate::phase_outcome::end_glyph(&outcome, ctx.goal());
 
     let cycles = ctx.cycles_completed();
     let errors = ctx.errors();
@@ -919,8 +982,9 @@ fn render_labeled_value(ctx: &dyn ReadoutContext, out: &mut dyn ReadoutBuf) -> u
     // Fraction basis via ctx.progress_fraction(): rows for batched
     // phases (cycles basis showed "1%" for a completed stride-100
     // batch load), cycles otherwise, override first; empty for
-    // open-ended subjects.
-    let meter = completion_meter(ctx);
+    // open-ended subjects. SRD-129 — with what the line says about
+    // how the phase ended: its goal, or the rule that stopped it.
+    let meter = end_note(ctx, &outcome);
     let rate: f64 = if elapsed > 0.0 {
         consumed as f64 / elapsed
     } else {
@@ -1466,6 +1530,7 @@ mod tests {
         depth_indent: String,
         use_color: bool,
         outcome: crate::phase_outcome::Outcome,
+        goal: Option<crate::phase_outcome::Goal>,
         outcome_errors: Vec<crate::phase_outcome::PhaseErrorDetail>,
     }
 
@@ -1488,6 +1553,7 @@ mod tests {
                 depth_indent: String::new(),
                 use_color: false,
                 outcome: crate::phase_outcome::Outcome::completed(),
+                goal: None,
                 outcome_errors: Vec::new(),
             }
         }
@@ -1544,6 +1610,9 @@ mod tests {
         }
         fn outcome(&self) -> crate::phase_outcome::Outcome {
             self.outcome.clone()
+        }
+        fn goal(&self) -> Option<crate::phase_outcome::Goal> {
+            self.goal
         }
         fn outcome_errors(&self) -> &[crate::phase_outcome::PhaseErrorDetail] {
             &self.outcome_errors
@@ -2098,6 +2167,90 @@ mod tests {
                 "compact glyph for {want:?} missing: {s:?}"
             );
         }
+    }
+
+    /// SRD-129 — the end-of-phase line says how the phase ended. A
+    /// goal met is `✓` with the rule in the meter's place; a goal
+    /// missed is `!` after the meter; a `stop` rule's halt is `…` with
+    /// the rule. None of the three is the failure layout.
+    #[test]
+    fn the_line_says_how_a_phase_ended() {
+        use crate::phase_outcome::{Goal, Outcome};
+        let base = || TestCtx {
+            phase_name: "settle".into(),
+            cycles_completed: 200,
+            cycles_total: 1000,
+            ops_ok: 200,
+            elapsed_secs: 2.0,
+            consumed: 200,
+            ..Default::default()
+        };
+
+        let met = TestCtx {
+            outcome: Outcome::completed().with_reason("stop_condition: steady(rates)"),
+            goal: Some(Goal::Met),
+            ..base()
+        };
+        let out = render(&met);
+        assert!(
+            out.starts_with("✓ [settle] goal met: steady(rates)\n"),
+            "goal met: {out:?}"
+        );
+        assert!(!out.contains("20%"), "no share of the bound: {out:?}");
+
+        let missed = TestCtx {
+            cycles_completed: 1000,
+            ops_ok: 1000,
+            consumed: 1000,
+            goal: Some(Goal::NotMet),
+            ..base()
+        };
+        let out = render(&missed);
+        assert!(
+            out.starts_with("! [settle] 100% goal not met\n"),
+            "goal missed: {out:?}"
+        );
+
+        let stopped = TestCtx {
+            outcome: Outcome::interrupted().with_reason("stop_condition: cycles_total >= 200"),
+            ..base()
+        };
+        let out = render(&stopped);
+        assert!(
+            out.starts_with("… [settle] 20% stopped by: cycles_total >= 200\n"),
+            "stop rule: {out:?}"
+        );
+        assert!(
+            !out.contains("unknown error"),
+            "not the failure layout: {out:?}"
+        );
+
+        // A goal phase another rule stopped: both facts.
+        let stopped_short = TestCtx {
+            outcome: Outcome::interrupted().with_reason("timebox"),
+            goal: Some(Goal::NotMet),
+            ..base()
+        };
+        let out = render(&stopped_short);
+        assert!(
+            out.starts_with("! [settle] 20% goal not met, stopped by: timebox\n"),
+            "goal phase stopped short: {out:?}"
+        );
+
+        // Expanded: a row for each.
+        let out = render_at(&met, Lod::Expanded, ContentMode::Value);
+        assert!(out.contains("  status:      completed\n"), "{out}");
+        assert!(out.contains("  goal:        met\n"), "{out}");
+        assert!(
+            out.contains("  ended by:    stop_condition: steady(rates)\n"),
+            "{out}"
+        );
+        // No goal declared: neither row.
+        let out = render_at(&base(), Lod::Expanded, ContentMode::Value);
+        assert!(
+            !out.contains("goal:") && !out.contains("ended by:"),
+            "{out}"
+        );
     }
 
     /// Failed ≤10-op phase carries the ballot bar so the

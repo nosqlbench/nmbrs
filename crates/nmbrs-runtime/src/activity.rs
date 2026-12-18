@@ -3304,9 +3304,10 @@ impl Activity {
                             // SRD-83 Part 5 — the first stopper owns the
                             // outcome as well as the reason: latch the
                             // condition's declared effect for the phase
-                            // shell to adopt.
+                            // shell to adopt. SRD-129 — it carries the
+                            // rule, which the outcome records.
                             if let Ok(mut oc) = activity.stop_outcome.lock() {
-                                *oc = Some(outcome.clone());
+                                *oc = Some(outcome.clone().with_reason(reason.clone()));
                             }
                         }
                         if let Ok(mut errs) = activity.phase_errors.lock() {
@@ -3325,11 +3326,27 @@ impl Activity {
                             });
                         }
                     } else {
-                        let msg = format!(
-                            "stop condition tripped in {where_part} — actual: {actual}{what_part} — stopping phase"
-                        );
+                        // SRD-129 — a goal rule (`effect: complete`) is
+                        // the phase's natural end, so its holding is
+                        // news, not a warning. A `stop` rule cuts the
+                        // phase short of its end.
+                        let goal =
+                            outcome.disposition == crate::phase_outcome::Disposition::Completed;
+                        let msg = if goal {
+                            format!(
+                                "goal met in {where_part} — actual: {actual}{what_part} — completing phase"
+                            )
+                        } else {
+                            format!(
+                                "stop condition tripped in {where_part} — actual: {actual}{what_part} — stopping phase"
+                            )
+                        };
                         crate::diag!(
-                            crate::observer::LogLevel::Warn,
+                            if goal {
+                                crate::observer::LogLevel::Info
+                            } else {
+                                crate::observer::LogLevel::Warn
+                            },
                             "activity '{}': {reason} — {msg}",
                             activity.config.name
                         );
@@ -3337,13 +3354,14 @@ impl Activity {
                             && slot.is_none()
                         {
                             *slot = Some(format!("[{reason}] {msg}"));
-                            // SRD-83 Part 5 — a graceful `stop` effect:
-                            // latch Interrupted+Succeeded so the phase
-                            // shell ends this phase cleanly with its
-                            // partial result instead of deriving failure
-                            // from the bare stop flag.
+                            // SRD-83 Part 5 — a graceful effect: latch
+                            // the rule's declared outcome so the phase
+                            // shell ends this phase cleanly instead of
+                            // deriving failure from the bare stop flag.
+                            // SRD-129 — it carries the rule, which the
+                            // outcome records.
                             if let Ok(mut oc) = activity.stop_outcome.lock() {
-                                *oc = Some(outcome.clone());
+                                *oc = Some(outcome.clone().with_reason(reason.clone()));
                             }
                         }
                     }
@@ -3652,11 +3670,36 @@ impl Activity {
             // readout doesn't render ✓ on a stopped phase. The
             // executor records the canonical outcome on the scene
             // tree; this surface is the realtime display projection.
-            let outcome = if activity.stop_flag.load(Ordering::Relaxed) {
-                crate::phase_outcome::Outcome::failed()
-            } else {
-                crate::phase_outcome::Outcome::completed()
+            // SRD-129 — a stop rule's trip latched the outcome it
+            // declared, with the rule as its reason: draw that, so this
+            // line says what the executor stores. A stop with no latch
+            // (an error handler, a walk stop, Ctrl-C) is a failure here.
+            let latched = activity.stop_outcome.lock().ok().and_then(|g| g.clone());
+            let goal =
+                crate::stop_conditions::goal_of(&activity.config.stop_when, latched.as_ref());
+            let outcome = match latched {
+                Some(declared) => declared,
+                None if activity.stop_flag.load(Ordering::Relaxed) => {
+                    crate::phase_outcome::Outcome::failed()
+                }
+                None => crate::phase_outcome::Outcome::completed(),
             };
+            if goal == Some(crate::phase_outcome::Goal::NotMet) {
+                let rules: Vec<&str> = activity
+                    .config
+                    .stop_when
+                    .iter()
+                    .filter(|d| d.is_goal())
+                    .map(|d| d.when.as_str())
+                    .collect();
+                crate::diag!(
+                    crate::observer::LogLevel::Warn,
+                    "activity '{}': goal not met — the phase ended without its goal \
+                     rule holding: {}",
+                    activity.config.name,
+                    rules.join("; ")
+                );
+            }
             let outcome_errors: Vec<crate::phase_outcome::PhaseErrorDetail> = activity
                 .phase_errors
                 .lock()
@@ -3698,6 +3741,7 @@ impl Activity {
                 use_color: crate::observer::use_color(),
                 memo: activity.memo.load().as_str().to_string(),
                 outcome,
+                goal,
                 outcome_errors,
                 outcome_resume_cursor: None,
                 open_ended: activity.daemon_stop.is_some(),

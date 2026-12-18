@@ -354,6 +354,52 @@ pub struct ResumeCursor {
     pub opaque: Vec<u8>,
 }
 
+/// SRD-129 — whether a goal phase ended by its goal. A phase is a
+/// goal phase when one of its stop rules declares `effect: complete`;
+/// the rule is then the phase's natural end and its `cycles:` or time
+/// limit is a bound. A phase with no such rule has no goal, and its
+/// outcome carries `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Goal {
+    /// A goal rule held and ended the phase.
+    Met,
+    /// The phase ran and ended some other way: its bound ran out,
+    /// another rule stopped it, or it failed.
+    NotMet,
+}
+
+impl Goal {
+    /// The stable serialized token (the sqlite `goal` column value).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Goal::Met => "met",
+            Goal::NotMet => "not_met",
+        }
+    }
+
+    /// The inverse of [`Self::as_str`]. `None` for any other text.
+    pub fn from_token(token: &str) -> Option<Self> {
+        match token {
+            "met" => Some(Goal::Met),
+            "not_met" => Some(Goal::NotMet),
+            _ => None,
+        }
+    }
+}
+
+/// SRD-129 — the glyph of a phase's end: the two-axis glyph
+/// ([`Outcome::glyph`]), except that a usable result of a goal phase
+/// that missed its goal is `!`. A failed phase keeps `✗` whatever its
+/// goal.
+pub fn end_glyph(outcome: &Outcome, goal: Option<Goal>) -> char {
+    match (goal, outcome.validity, outcome.disposition) {
+        (Some(Goal::NotMet), Validity::Succeeded, Disposition::Completed)
+        | (Some(Goal::NotMet), Validity::Succeeded, Disposition::Interrupted) => '!',
+        _ => outcome.glyph(),
+    }
+}
+
 /// SRD-76 — complete description of how a single phase
 /// ended. Built once at phase end by the executor,
 /// installed on the scene tree, optionally persisted to
@@ -450,6 +496,16 @@ pub struct PhaseOutcome {
     /// formulas anyway) and on skipped phases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params_consumed: Option<String>,
+    /// SRD-129 — whether a goal phase ended by its goal. `None` for a
+    /// phase that declares no goal rule, and on records written before
+    /// the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<Goal>,
+    /// SRD-129 — the stop rule that ended the phase, for every effect:
+    /// `stop_condition: <predicate>` for a declared rule, the reason
+    /// class for a synthesized guard. `None` when no rule ended it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_by: Option<String>,
 }
 
 /// Deserialization shape for [`PhaseOutcome`]: accepts BOTH the
@@ -474,6 +530,10 @@ struct PhaseOutcomeWire {
     phase_hash: Option<String>,
     #[serde(default)]
     params_consumed: Option<String>,
+    #[serde(default)]
+    goal: Option<Goal>,
+    #[serde(default)]
+    ended_by: Option<String>,
 }
 
 /// The retired conflated status, kept ONLY as a deserialization
@@ -516,6 +576,8 @@ impl From<PhaseOutcomeWire> for PhaseOutcome {
             resume_cursor: w.resume_cursor,
             phase_hash: w.phase_hash,
             params_consumed: w.params_consumed,
+            goal: w.goal,
+            ended_by: w.ended_by,
         }
     }
 }
@@ -568,6 +630,8 @@ impl PhaseOutcome {
             resume_cursor: None,
             phase_hash: None,
             params_consumed: None,
+            goal: None,
+            ended_by: None,
         }
     }
 
@@ -593,6 +657,8 @@ impl PhaseOutcome {
             resume_cursor: None,
             phase_hash: None,
             params_consumed: None,
+            goal: None,
+            ended_by: None,
         }
     }
 
@@ -609,6 +675,8 @@ impl PhaseOutcome {
             resume_cursor: None,
             phase_hash: None,
             params_consumed: None,
+            goal: None,
+            ended_by: None,
         }
     }
 
@@ -630,6 +698,8 @@ impl PhaseOutcome {
             resume_cursor,
             phase_hash: None,
             params_consumed: None,
+            goal: None,
+            ended_by: None,
         }
     }
 
@@ -646,6 +716,19 @@ impl PhaseOutcome {
     /// Builder-style, same rationale as [`Self::with_phase_hash`].
     pub fn with_params_consumed(mut self, json: Option<String>) -> Self {
         self.params_consumed = json;
+        self
+    }
+
+    /// SRD-129 — stamp whether a goal phase ended by its goal.
+    /// Builder-style, same rationale as [`Self::with_phase_hash`].
+    pub fn with_goal(mut self, goal: Option<Goal>) -> Self {
+        self.goal = goal;
+        self
+    }
+
+    /// SRD-129 — stamp the stop rule that ended the phase.
+    pub fn with_ended_by(mut self, rule: Option<String>) -> Self {
+        self.ended_by = rule;
         self
     }
 
@@ -668,9 +751,10 @@ impl PhaseOutcome {
         self.outcome().is_failure()
     }
 
-    /// See [`Outcome::glyph`].
+    /// See [`end_glyph`]: the two-axis glyph, with `!` for a usable
+    /// result of a goal phase that missed its goal.
     pub fn glyph(&self) -> char {
-        self.outcome().glyph()
+        end_glyph(&self.outcome(), self.goal)
     }
 
     /// See [`Outcome::label`].
@@ -711,6 +795,8 @@ impl PhaseOutcome {
             reason_class: self.reason_class().map(|c| c.as_str().to_string()),
             phase_hash: self.phase_hash.clone(),
             params_consumed: self.params_consumed.clone(),
+            goal: self.goal.map(|g| g.as_str().to_string()),
+            ended_by: self.ended_by.clone(),
             errors: self
                 .errors
                 .iter()
@@ -829,6 +915,8 @@ mod tests {
             resume_cursor: None,
             phase_hash: None,
             params_consumed: None,
+            goal: None,
+            ended_by: None,
         };
         let json = serde_json::to_string(&original).expect("serialise");
         let parsed: PhaseOutcome = serde_json::from_str(&json).expect("deserialise");
@@ -860,6 +948,51 @@ mod tests {
         let oc = PhaseOutcome::completed(PhaseIdentity::new("p", ""), 1.0);
         assert_eq!(oc.outcome(), Outcome::completed());
         assert!(!oc.outcome().is_failure());
+    }
+
+    /// SRD-129 — the goal rides beside the two axes. It changes the
+    /// glyph of a usable result only, never the status label, and a
+    /// record written before the field existed reads as no goal.
+    #[test]
+    fn a_goal_is_recorded_beside_the_axes() {
+        let id = || PhaseIdentity::new("settle", "");
+        let met = PhaseOutcome::completed(id(), 2.0)
+            .with_goal(Some(Goal::Met))
+            .with_ended_by(Some("stop_condition: steady(rates)".into()));
+        assert_eq!(met.glyph(), '✓');
+        assert_eq!(met.label(), "completed");
+
+        let missed = PhaseOutcome::completed(id(), 10.0).with_goal(Some(Goal::NotMet));
+        assert_eq!(missed.glyph(), '!');
+        assert_eq!(missed.label(), "completed");
+        assert!(!missed.is_failure());
+
+        let stopped = PhaseOutcome::interrupted(id(), 1.0, None).with_goal(Some(Goal::NotMet));
+        assert_eq!(stopped.glyph(), '!');
+        assert_eq!(stopped.label(), "interrupted");
+
+        // A failure keeps its mark whatever the goal.
+        assert_eq!(end_glyph(&Outcome::failed(), Some(Goal::NotMet)), '✗');
+        // No goal: the two-axis glyph.
+        assert_eq!(end_glyph(&Outcome::interrupted(), None), '…');
+
+        let row = met.to_sqlite_row("s", 0, 0);
+        assert_eq!(row.goal.as_deref(), Some("met"));
+        assert_eq!(
+            row.ended_by.as_deref(),
+            Some("stop_condition: steady(rates)")
+        );
+        assert_eq!(Goal::from_token("not_met"), Some(Goal::NotMet));
+        assert_eq!(Goal::from_token("maybe"), None);
+
+        let json = serde_json::to_string(&met).expect("serialise");
+        let parsed: PhaseOutcome = serde_json::from_str(&json).expect("deserialise");
+        assert_eq!(parsed, met);
+
+        let legacy = r#"{"phase_id":{"name":"p","labels":""},"disposition":"completed","validity":"succeeded","duration_secs":1.0}"#;
+        let parsed: PhaseOutcome = serde_json::from_str(legacy).expect("a record with no goal");
+        assert_eq!(parsed.goal, None);
+        assert_eq!(parsed.ended_by, None);
     }
 
     /// The checkpoint JSONL store is event-sourced and never

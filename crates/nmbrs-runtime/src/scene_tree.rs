@@ -686,6 +686,18 @@ impl SceneTree {
         }
     }
 
+    /// SRD-129 — the count of goal phases that ended with a usable
+    /// result and without their goal. A failed goal phase is counted
+    /// as a failure, not here.
+    pub fn goals_missed(&self) -> usize {
+        self.nodes
+            .iter()
+            .filter(|n| matches!(n.kind, NodeKind::Phase))
+            .filter_map(|n| n.outcome.as_ref())
+            .filter(|o| o.goal == Some(crate::phase_outcome::Goal::NotMet) && !o.is_failure())
+            .count()
+    }
+
     /// SRD-76 — iterate every phase node's structured
     /// outcome in DFS order. Used by the (Push 3) sqlite
     /// persister and the (Push 5) replay rehydrator. Skips

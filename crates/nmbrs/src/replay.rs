@@ -403,7 +403,7 @@ fn run_tree(opts: &Opts) -> Result<(), String> {
 /// the live surface fed in.
 fn render_outcome(row: &nmbrs_metrics::reporters::sqlite::PhaseOutcomeRow, plain: bool) -> String {
     use nmbrs_runtime::lifecycle::EventType;
-    use nmbrs_runtime::phase_outcome::{Outcome, PhaseErrorDetail, ResumeCursor};
+    use nmbrs_runtime::phase_outcome::{Goal, Outcome, PhaseErrorDetail, ResumeCursor};
     use nmbrs_runtime::readouts::buf::StringBuf;
     use nmbrs_runtime::readouts::{ContentMode, Lod, ReadoutContext, ReadoutOptions};
 
@@ -412,6 +412,7 @@ fn render_outcome(row: &nmbrs_metrics::reporters::sqlite::PhaseOutcomeRow, plain
         labels: &'a str,
         elapsed_secs: f64,
         outcome: Outcome,
+        goal: Option<Goal>,
         errors: Vec<PhaseErrorDetail>,
         use_color: bool,
     }
@@ -435,6 +436,9 @@ fn render_outcome(row: &nmbrs_metrics::reporters::sqlite::PhaseOutcomeRow, plain
         fn outcome(&self) -> Outcome {
             self.outcome.clone()
         }
+        fn goal(&self) -> Option<Goal> {
+            self.goal
+        }
         fn outcome_errors(&self) -> &[PhaseErrorDetail] {
             &self.errors
         }
@@ -443,7 +447,12 @@ fn render_outcome(row: &nmbrs_metrics::reporters::sqlite::PhaseOutcomeRow, plain
         }
     }
 
-    let outcome = parse_status(&row.status);
+    // SRD-129 — the stored rule is the outcome's reason, as it was on
+    // the live line, so replay says what ended the phase.
+    let outcome = match &row.ended_by {
+        Some(rule) => parse_status(&row.status).with_reason(rule.clone()),
+        None => parse_status(&row.status),
+    };
     let errors: Vec<PhaseErrorDetail> = row
         .errors
         .iter()
@@ -464,6 +473,7 @@ fn render_outcome(row: &nmbrs_metrics::reporters::sqlite::PhaseOutcomeRow, plain
         labels: &row.phase_labels,
         elapsed_secs: row.duration_secs,
         outcome,
+        goal: row.goal.as_deref().and_then(Goal::from_token),
         errors,
         use_color: !plain,
     };
@@ -508,13 +518,15 @@ fn outcome_to_json(row: &nmbrs_metrics::reporters::sqlite::PhaseOutcomeRow) -> S
     let mut s = String::with_capacity(256);
     let _ = write!(
         &mut s,
-        r#"{{"session":{:?},"exec_id":{},"phase_name":{:?},"phase_labels":{:?},"status":{:?},"reason_class":{},"duration_secs":{},"started_at_nanos":{},"ended_at_nanos":{},"errors":["#,
+        r#"{{"session":{:?},"exec_id":{},"phase_name":{:?},"phase_labels":{:?},"status":{:?},"reason_class":{},"goal":{},"ended_by":{},"duration_secs":{},"started_at_nanos":{},"ended_at_nanos":{},"errors":["#,
         row.session,
         row.exec_id,
         row.phase_name,
         row.phase_labels,
         row.status,
         opt_str_json(row.reason_class.as_deref()),
+        opt_str_json(row.goal.as_deref()),
+        opt_str_json(row.ended_by.as_deref()),
         row.duration_secs,
         row.started_at_nanos,
         row.ended_at_nanos,

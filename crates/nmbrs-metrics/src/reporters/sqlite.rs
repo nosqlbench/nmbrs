@@ -360,12 +360,17 @@ mod inner {
         const SCHEMA_VERSION: i64 = 3;
         const INDEXED_VERSION: i64 = 4;
 
-        /// SRD-107 — add `phase_outcomes.params_consumed` to dbs
-        /// created before the column existed. Probed (not blindly
-        /// ALTERed) because SQLite has no ADD COLUMN IF NOT
-        /// EXISTS; skipped entirely on brand-new dbs where the
-        /// CREATE below carries the column.
-        fn ensure_phase_outcomes_params_column(conn: &Connection) -> Result<(), String> {
+        /// The `phase_outcomes` columns added after the table first
+        /// shipped: SRD-107's `params_consumed`, SRD-129's `goal` and
+        /// `ended_by`. All are nullable TEXT.
+        const PHASE_OUTCOMES_ADDED_COLUMNS: [&'static str; 3] =
+            ["params_consumed", "goal", "ended_by"];
+
+        /// Add the [`Self::PHASE_OUTCOMES_ADDED_COLUMNS`] a db created
+        /// before them lacks. Probed (not blindly ALTERed) because
+        /// SQLite has no ADD COLUMN IF NOT EXISTS; skipped entirely on
+        /// brand-new dbs where the CREATE below carries the columns.
+        fn ensure_phase_outcomes_added_columns(conn: &Connection) -> Result<(), String> {
             let table_exists: bool = conn
                 .query_row(
                     "SELECT COUNT(*) FROM sqlite_master \
@@ -378,25 +383,30 @@ mod inner {
             if !table_exists {
                 return Ok(());
             }
-            let mut stmt = conn
-                .prepare("PRAGMA table_info(phase_outcomes)")
-                .map_err(|e| format!("phase_outcomes pragma: {e}"))?;
-            let mut rows = stmt
-                .query([])
-                .map_err(|e| format!("phase_outcomes pragma query: {e}"))?;
-            while let Ok(Some(r)) = rows.next() {
-                if r.get::<_, String>(1)
-                    .map(|n| n == "params_consumed")
-                    .unwrap_or(false)
-                {
-                    return Ok(());
+            let mut present: Vec<String> = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare("PRAGMA table_info(phase_outcomes)")
+                    .map_err(|e| format!("phase_outcomes pragma: {e}"))?;
+                let mut rows = stmt
+                    .query([])
+                    .map_err(|e| format!("phase_outcomes pragma query: {e}"))?;
+                while let Ok(Some(r)) = rows.next() {
+                    if let Ok(name) = r.get::<_, String>(1) {
+                        present.push(name);
+                    }
                 }
             }
-            conn.execute(
-                "ALTER TABLE phase_outcomes ADD COLUMN params_consumed TEXT",
-                [],
-            )
-            .map_err(|e| format!("phase_outcomes params migration: {e}"))?;
+            for column in Self::PHASE_OUTCOMES_ADDED_COLUMNS {
+                if present.iter().any(|c| c == column) {
+                    continue;
+                }
+                conn.execute(
+                    &format!("ALTER TABLE phase_outcomes ADD COLUMN {column} TEXT"),
+                    [],
+                )
+                .map_err(|e| format!("phase_outcomes {column} migration: {e}"))?;
+            }
             Ok(())
         }
 
@@ -458,13 +468,13 @@ mod inner {
         /// SRD-44 resume/refine reopen that appends in place — is skipped as
         /// wasted parse + catalog work.
         fn create_schema(&mut self) -> Result<(), String> {
-            // SRD-107 — the `params_consumed` column migration runs
-            // on EVERY read-write open, BEFORE the version
-            // early-return: version stamps predate the column, so
-            // gating on them would skip upgrading dbs already at the
-            // current version. One PRAGMA probe (and at most one
-            // ALTER, once per db) per open.
-            Self::ensure_phase_outcomes_params_column(&self.conn)?;
+            // The added-column migration (SRD-107, SRD-129) runs on
+            // EVERY read-write open, BEFORE the version early-return:
+            // version stamps predate the columns, so gating on them
+            // would skip upgrading dbs already at the current version.
+            // One PRAGMA probe (and at most one ALTER per column, once
+            // per db) per open.
+            Self::ensure_phase_outcomes_added_columns(&self.conn)?;
             let version: i64 = self
                 .conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -710,6 +720,13 @@ mod inner {
                     -- the per-param leg of skip validity. NULL
                     -- for legacy rows and skipped phases.
                     params_consumed TEXT,
+                    -- SRD-129 — whether a goal phase ended by its
+                    -- goal (met / not_met). NULL for a phase with
+                    -- no goal rule and for legacy rows.
+                    goal          TEXT,
+                    -- SRD-129 — the stop rule that ended the
+                    -- phase. NULL when no rule ended it.
+                    ended_by      TEXT,
                     PRIMARY KEY (session, exec_id, phase_name, phase_labels)
                 );
                 -- SRD-76: per-error detail rows, 0..N per phase
@@ -822,8 +839,8 @@ mod inner {
                     "INSERT OR REPLACE INTO phase_outcomes \
                      (session, exec_id, phase_name, phase_labels, status, \
                       duration_secs, started_at_nanos, ended_at_nanos, \
-                      phase_hash, reason_class, params_consumed) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                      phase_hash, reason_class, params_consumed, goal, ended_by) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     params![
                         row.session,
                         row.exec_id as i64,
@@ -836,6 +853,8 @@ mod inner {
                         row.phase_hash,
                         row.reason_class,
                         row.params_consumed,
+                        row.goal,
+                        row.ended_by,
                     ],
                 )?;
                 tx.execute(
@@ -1071,6 +1090,16 @@ mod inner {
             false
         }
 
+        /// The SELECT term for a column added after the table first
+        /// shipped: its name, or `NULL` on a db that lacks it.
+        fn phase_outcomes_column_or_null(&self, name: &'static str) -> &'static str {
+            if self.phase_outcomes_has_column(name) {
+                name
+            } else {
+                "NULL"
+            }
+        }
+
         pub fn read_phase_outcomes(&self, exec_id_filter: Option<u64>) -> Vec<PhaseOutcomeRow> {
             let mut outcomes: Vec<PhaseOutcomeRow> = Vec::new();
             let rc_col = if self.phase_outcomes_has_reason_class() {
@@ -1083,13 +1112,15 @@ mod inner {
             } else {
                 "NULL"
             };
+            let goal_col = self.phase_outcomes_column_or_null("goal");
+            let ended_col = self.phase_outcomes_column_or_null("ended_by");
             let (sql, params): (String, Vec<i64>) = match exec_id_filter {
                 Some(id) => (
                     format!(
                         "SELECT session, exec_id, phase_name, phase_labels, \
                             status, duration_secs, \
                             started_at_nanos, ended_at_nanos, phase_hash, \
-                            {rc_col}, {pc_col} \
+                            {rc_col}, {pc_col}, {goal_col}, {ended_col} \
                      FROM phase_outcomes WHERE exec_id = ?1 \
                      ORDER BY ended_at_nanos, session, exec_id, \
                               phase_name, phase_labels"
@@ -1101,7 +1132,7 @@ mod inner {
                         "SELECT session, exec_id, phase_name, phase_labels, \
                             status, duration_secs, \
                             started_at_nanos, ended_at_nanos, phase_hash, \
-                            {rc_col}, {pc_col} \
+                            {rc_col}, {pc_col}, {goal_col}, {ended_col} \
                      FROM phase_outcomes \
                      ORDER BY ended_at_nanos, session, exec_id, \
                               phase_name, phase_labels"
@@ -1127,6 +1158,8 @@ mod inner {
                         phase_hash: row.get::<_, Option<String>>(8)?,
                         reason_class: row.get::<_, Option<String>>(9)?,
                         params_consumed: row.get::<_, Option<String>>(10)?,
+                        goal: row.get::<_, Option<String>>(11)?,
+                        ended_by: row.get::<_, Option<String>>(12)?,
                         errors: Vec::new(),
                     })
                 });
@@ -1166,12 +1199,14 @@ mod inner {
             } else {
                 "NULL"
             };
+            let goal_col = self.phase_outcomes_column_or_null("goal");
+            let ended_col = self.phase_outcomes_column_or_null("ended_by");
             let mut row = self
                 .conn
                 .query_row(
                     &format!(
                         "SELECT status, duration_secs, started_at_nanos, ended_at_nanos, \
-                        phase_hash, {rc_col}, {pc_col} \
+                        phase_hash, {rc_col}, {pc_col}, {goal_col}, {ended_col} \
                  FROM phase_outcomes \
                  WHERE session = ?1 AND exec_id = ?2 \
                    AND phase_name = ?3 AND phase_labels = ?4"
@@ -1190,6 +1225,8 @@ mod inner {
                             phase_hash: r.get::<_, Option<String>>(4)?,
                             reason_class: r.get::<_, Option<String>>(5)?,
                             params_consumed: r.get::<_, Option<String>>(6)?,
+                            goal: r.get::<_, Option<String>>(7)?,
+                            ended_by: r.get::<_, Option<String>>(8)?,
                             errors: Vec::new(),
                         })
                     },
@@ -2003,6 +2040,13 @@ mod inner {
         /// leg of skip validity. `None` for legacy rows and
         /// skipped phases.
         pub params_consumed: Option<String>,
+        /// SRD-129 — whether a goal phase ended by its goal: `met` or
+        /// `not_met`. `None` for a phase with no goal rule and for
+        /// legacy rows.
+        pub goal: Option<String>,
+        /// SRD-129 — the stop rule that ended the phase. `None` when
+        /// no rule ended it.
+        pub ended_by: Option<String>,
         pub errors: Vec<PhaseErrorRow>,
     }
 
@@ -3451,6 +3495,8 @@ mod inner {
                 phase_hash: None,
                 reason_class: None,
                 params_consumed: None,
+                goal: None,
+                ended_by: None,
                 errors: Vec::new(),
             };
             r.write_phase_outcome(&row);
@@ -3479,6 +3525,8 @@ mod inner {
                 phase_hash: None,
                 reason_class: None,
                 params_consumed: None,
+                goal: None,
+                ended_by: None,
                 errors: vec![
                     super::PhaseErrorRow {
                         class: "poll_timeout".into(),
@@ -3529,6 +3577,8 @@ mod inner {
                 phase_hash: None,
                 reason_class: None,
                 params_consumed: None,
+                goal: None,
+                ended_by: None,
                 errors: vec![super::PhaseErrorRow {
                     class: "A".into(),
                     message: "m".into(),
@@ -3571,6 +3621,8 @@ mod inner {
                     phase_hash: None,
                     reason_class: None,
                     params_consumed: None,
+                    goal: None,
+                    ended_by: None,
                     errors: Vec::new(),
                 });
             }
@@ -4642,6 +4694,8 @@ mod inner {
                     phase_hash: None,
                     reason_class: None,
                     params_consumed: None,
+                    goal: None,
+                    ended_by: None,
                     errors: Vec::new(),
                 });
             }
@@ -4669,6 +4723,8 @@ mod inner {
                     phase_hash: None,
                     reason_class: None,
                     params_consumed: None,
+                    goal: None,
+                    ended_by: None,
                     errors: Vec::new(),
                 });
             }

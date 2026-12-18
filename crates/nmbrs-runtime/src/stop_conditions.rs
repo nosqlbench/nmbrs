@@ -477,7 +477,17 @@ impl StopConditionDecl {
         }
     }
 
-    /// Map an SRD-83 `action:`/`effect:` string to its [`Outcome`]. `"stop"`
+    /// SRD-129 — true for a goal rule: one whose effect is
+    /// `Completed + Succeeded` (`effect: complete`). When it holds the
+    /// phase has reached its natural end, where every other effect
+    /// cuts the phase short of it.
+    pub fn is_goal(&self) -> bool {
+        self.effect.disposition == crate::phase_outcome::Disposition::Completed
+            && !self.effect.is_failure()
+    }
+
+    /// Map an SRD-83 `effect:` string to its [`Outcome`]. `"complete"`
+    /// is the phase's goal (`Completed + Succeeded`, SRD-129); `"stop"`
     /// is a clean halt (`Interrupted + Succeeded`, keep the partial result);
     /// `"fail"` and `"abort"` are failure halts (`Interrupted + Failed`).
     /// `None` — and any unrecognized value — resolves to `default`, which the
@@ -489,6 +499,7 @@ impl StopConditionDecl {
     /// validation proper belongs to workload load (dryrun).
     pub fn effect_from_str(effect: Option<&str>, default: Outcome) -> Outcome {
         match effect {
+            Some("complete") => Outcome::completed(),
             Some("stop") => Outcome::interrupted(),
             Some("fail") | Some("abort") => Outcome::failed(),
             _ => default,
@@ -501,6 +512,28 @@ impl StopConditionDecl {
     /// classifies the verb identically.
     pub fn action_cancels_ops(action: Option<&str>) -> bool {
         matches!(action, Some("abort"))
+    }
+}
+
+/// SRD-129 — whether a phase that ran ended by its goal.
+///
+/// `declared` is the phase's stop rules and `latched` the outcome a
+/// rule's trip latched on the activity (`Activity::stop_outcome`),
+/// `None` when no rule ended the phase. A phase with no goal rule has
+/// no goal. A goal phase met it when the latched outcome is a goal
+/// rule's (`Completed + Succeeded`; no other rule latches that), and
+/// missed it however else it ended.
+pub fn goal_of(
+    declared: &[StopConditionDecl],
+    latched: Option<&Outcome>,
+) -> Option<crate::phase_outcome::Goal> {
+    use crate::phase_outcome::{Disposition, Goal};
+    if !declared.iter().any(StopConditionDecl::is_goal) {
+        return None;
+    }
+    match latched {
+        Some(o) if o.disposition == Disposition::Completed && !o.is_failure() => Some(Goal::Met),
+        _ => Some(Goal::NotMet),
     }
 }
 
@@ -898,6 +931,48 @@ mod tests {
                 StopScope::Phase,
                 false
             ))
+        );
+    }
+
+    /// SRD-129 — `effect: complete` is the phase's goal: the outcome is
+    /// `Completed + Succeeded`, and the rule is a goal rule. No other
+    /// effect is one.
+    #[test]
+    fn complete_is_the_goal_effect() {
+        let decl = |effect: &str| StopConditionDecl {
+            when: "cycles_total > 5".into(),
+            effect: StopConditionDecl::effect_from_str(Some(effect), Outcome::failed()),
+            reason: None,
+            target: StopScope::Phase,
+            cancel_ops: false,
+        };
+        assert_eq!(decl("complete").effect, Outcome::completed());
+        assert!(decl("complete").is_goal());
+        for other in ["stop", "fail", "abort"] {
+            assert!(!decl(other).is_goal(), "`{other}` is not a goal");
+        }
+        assert!(!StopConditionDecl::timeout_guard(10).is_goal());
+        assert!(!StopConditionDecl::error_rate_guard(0.5).is_goal());
+
+        // A phase with no goal rule has no goal, however it ended.
+        let plain = [decl("stop")];
+        assert_eq!(goal_of(&plain, None), None);
+        assert_eq!(goal_of(&plain, Some(&Outcome::interrupted())), None);
+        // A goal phase met it only when its goal rule ended it.
+        let goal_phase = [decl("stop"), decl("complete")];
+        use crate::phase_outcome::Goal;
+        assert_eq!(
+            goal_of(&goal_phase, Some(&Outcome::completed())),
+            Some(Goal::Met)
+        );
+        assert_eq!(goal_of(&goal_phase, None), Some(Goal::NotMet));
+        assert_eq!(
+            goal_of(&goal_phase, Some(&Outcome::interrupted())),
+            Some(Goal::NotMet)
+        );
+        assert_eq!(
+            goal_of(&goal_phase, Some(&Outcome::failed())),
+            Some(Goal::NotMet)
         );
     }
 

@@ -1,0 +1,71 @@
+#!/usr/bin/env nmbrs
+# phase_goal.yaml — a phase that runs until its goal holds (SRD-129).
+#
+# A stop rule with `effect: complete` is the phase's goal: when it
+# holds, the phase has reached its natural end. The phase's `cycles:`
+# is then a bound, and running it out means the goal was not met.
+#
+#   met      the goal holds well inside the bound. The phase ends
+#            `✓ … goal met`, stored as completed with goal `met`.
+#   missed   the bound runs out first. The phase ends `! … goal not
+#            met`, stored as completed with goal `not_met`. It is not a
+#            failure, and the run summary names it.
+#   stopped  the same rule with `effect: stop`. The phase is cut short
+#            of its end: `… stopped by`, stored as interrupted.
+#
+#   nmbrs run workload=phase_goal.yaml scenario=missed
+
+params:
+  adapter: testkit
+  goal_cycles: "40"
+
+scenarios:
+  default:
+    - scenario: met
+  met:
+    - reach
+  missed:
+    - set: { goal_cycles: "100000" }
+      phases: [reach]
+  stopped:
+    - cut_short
+
+phases:
+  reach:
+    cycles: 400
+    rate: 400
+    stop_when:
+      - when: 'cycles_total >= {goal_cycles}'
+        effect: complete
+    ops:
+      q:
+        stmt: "SELECT 1;"
+
+  cut_short:
+    cycles: 400
+    rate: 400
+    stop_when:
+      - when: 'cycles_total >= {goal_cycles}'
+        effect: stop
+    ops:
+      q:
+        stmt: "SELECT 1;"
+
+#@ case a_goal_met_completes_the_phase
+#@   run scenario=met
+#@   expect 1 completed, 0 failed
+#@   expect goal met in phase 'reach'
+#@   metric cycles_total{phase="reach"}
+#@     at-least 1
+#@     at-most 300
+#@     series one
+#
+#@ case a_bound_that_runs_out_is_a_goal_not_met
+#@   run scenario=missed
+#@   expect 1 completed, 0 failed
+#@   expect goal not met — the phase ended without its goal rule holding: cycles_total >= 100000
+#
+#@ case a_stop_rule_cuts_the_phase_short
+#@   run scenario=stopped
+#@   expect 1 completed, 0 failed
+#@   expect stop condition tripped in phase 'cut_short'

@@ -852,7 +852,8 @@ pub struct StopConditionSpec {
     /// `phase_end`).
     #[serde(default)]
     pub pulse: Option<PulseSpec>,
-    /// Effect on fire: `"stop"`, `"fail"` or `"abort"`. `None` → `fail`.
+    /// Effect on fire: `"complete"` (the rule is the phase's goal,
+    /// SRD-129), `"stop"`, `"fail"` or `"abort"`. `None` → `fail`.
     #[serde(default)]
     pub effect: Option<String>,
     /// The ACTION target scope — where the effect lands, independent of
@@ -864,27 +865,77 @@ pub struct StopConditionSpec {
     pub at: Option<ScopeLevel>,
 }
 
-impl StopConditionSpec {
-    /// SRD-83 Part 5 — the closed `effect:` verb vocabulary.
-    /// `stop` = Interrupted+Succeeded (a clean early halt that keeps the
-    /// partial result); `fail` = Interrupted+Failed; `abort` = `fail`
-    /// plus cancelling in-flight ops.
-    pub const EFFECT_VOCABULARY: [&'static str; 3] = ["stop", "fail", "abort"];
+/// Where a [`StopConditionSpec`] is written: a phase's `stop_when:` or
+/// the workload's top-level one. `self` in `each:` and `at:` means the
+/// declaring node, so it names a phase in one and the workload in the
+/// other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopRuleSite {
+    Phase,
+    Workload,
+}
 
-    /// Validate the semantic surface serde cannot: the effect verb.
-    /// The runtime's verb→Outcome map resolves any unrecognized string
-    /// to the shell default, so before this check a typo'd
-    /// `effect: sotp` silently became `fail` — an authoring trap.
-    /// Rejected at workload load instead ("never ignore silently").
-    pub fn validate(&self) -> Result<(), String> {
-        match self.effect.as_deref() {
-            Some(e) if !Self::EFFECT_VOCABULARY.contains(&e) => Err(format!(
+impl StopConditionSpec {
+    /// SRD-83 Part 5, SRD-129 — the closed `effect:` verb vocabulary.
+    /// `complete` = Completed+Succeeded (the rule is the phase's goal,
+    /// its natural end); `stop` = Interrupted+Succeeded (a clean early
+    /// halt that keeps the partial result); `fail` = Interrupted+Failed;
+    /// `abort` = `fail` plus cancelling in-flight ops.
+    pub const EFFECT_VOCABULARY: [&'static str; 4] = ["complete", "stop", "fail", "abort"];
+
+    /// SRD-129 — the effect that declares a phase's goal.
+    pub const EFFECT_COMPLETE: &'static str = "complete";
+
+    /// SRD-129 — true for a goal rule (`effect: complete`).
+    pub fn is_goal(&self) -> bool {
+        self.effect.as_deref() == Some(Self::EFFECT_COMPLETE)
+    }
+
+    /// Validate the semantic surface serde cannot.
+    ///
+    /// - The effect verb. The runtime's verb→Outcome map resolves any
+    ///   unrecognized string to the shell default, so before this
+    ///   check a typo'd `effect: sotp` silently became `fail` — an
+    ///   authoring trap. Rejected at workload load instead ("never
+    ///   ignore silently").
+    /// - SRD-129 — a goal belongs to a phase. `effect: complete` is
+    ///   refused on a rule evaluated anywhere but at a phase, and on
+    ///   one whose `at:` routes its effect out of the phase.
+    pub fn validate(&self, site: StopRuleSite) -> Result<(), String> {
+        if let Some(e) = self.effect.as_deref()
+            && !Self::EFFECT_VOCABULARY.contains(&e)
+        {
+            return Err(format!(
                 "unknown stop-condition effect '{e}' on `when: {}` — \
-                 expected one of stop|fail|abort",
+                 expected one of complete|stop|fail|abort",
                 self.when
-            )),
-            _ => Ok(()),
+            ));
         }
+        if self.is_goal() {
+            let is_phase = |level: &ScopeLevel| match level {
+                ScopeLevel::Phase => true,
+                ScopeLevel::SelfScope => site == StopRuleSite::Phase,
+                ScopeLevel::Op | ScopeLevel::Scenario | ScopeLevel::Workload => false,
+            };
+            if !self.each.iter().all(is_phase) {
+                return Err(format!(
+                    "`effect: complete` on `when: {}` declares a phase's goal, and \
+                     this rule is evaluated outside a phase — declare it in a \
+                     phase's `stop_when:`, or with `each: phase`",
+                    self.when
+                ));
+            }
+            if let Some(at) = &self.at
+                && !is_phase(at)
+            {
+                return Err(format!(
+                    "`effect: complete` on `when: {}` declares a phase's goal, and \
+                     its `at:` routes the effect out of the phase — remove `at:`",
+                    self.when
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
