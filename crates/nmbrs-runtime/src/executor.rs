@@ -30,6 +30,32 @@ use polydat::kernel::{ScopeCoord, format_scope_coordinate_path};
 /// wins; otherwise the innermost (most specific) detection level is used,
 /// so a rule with no `at:` acts exactly where it is detected (the
 /// historical behaviour, preserved for backward compatibility).
+/// The stop rules a phase shell evaluates: its own whose `each:` names
+/// the declaring scope or `phase`, and the workload's whose `each:`
+/// names `phase` (a workload declaration fanned out to every phase
+/// shell; a workload `each: self`/`workload` stays at the workload
+/// shell).
+fn phase_stop_rules<'a>(
+    phase: &'a nmbrs_workload::model::WorkloadPhase,
+    workload_stop_when: &'a [nmbrs_workload::model::StopConditionSpec],
+) -> Vec<&'a nmbrs_workload::model::StopConditionSpec> {
+    use nmbrs_workload::model::ScopeLevel;
+    phase
+        .stop_when
+        .iter()
+        .filter(|c| {
+            c.each
+                .iter()
+                .any(|l| matches!(l, ScopeLevel::SelfScope | ScopeLevel::Phase))
+        })
+        .chain(
+            workload_stop_when
+                .iter()
+                .filter(|c| c.each.iter().any(|l| matches!(l, ScopeLevel::Phase))),
+        )
+        .collect()
+}
+
 pub(crate) fn resolve_stop_scope(
     at: Option<nmbrs_workload::model::ScopeLevel>,
     each: &[nmbrs_workload::model::ScopeLevel],
@@ -4603,7 +4629,33 @@ async fn run_phase_inner(
         // this phase via the parent-kernel manifest's
         // auto-extern. Local injection here would just create
         // duplicate locals.
-        let scope = match crate::scope::build_scope(
+        // SRD-128 §1 — the names the phase's stop rules and sample
+        // values read are reads of the phase, so its scope carries the
+        // ones an enclosing scope has whether or not an op mentions them.
+        let watch_reads: Vec<String> = {
+            let mut names: Vec<String> = Vec::new();
+            let mut scan = |text: &str| {
+                for name in crate::scope::scan_idents_in_polydat_source(text) {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            };
+            for rule in phase_stop_rules(&phase, &ctx.workload_stop_when) {
+                scan(&rule.when);
+            }
+            for sample in &phase.samples {
+                match &sample.value {
+                    nmbrs_workload::model::SampleValue::One(expr) => scan(expr),
+                    nmbrs_workload::model::SampleValue::Members(members) => {
+                        members.values().for_each(|expr| scan(expr));
+                    }
+                }
+            }
+            names.sort();
+            names
+        };
+        let scope = match crate::scope::build_scope_with_reads(
             &ops,
             &EMPTY_BINDINGS,
             &effective_manifest,
@@ -4612,6 +4664,7 @@ async fn run_phase_inner(
             phase.cycles.as_deref(),
             &[], // exclude
             Some(classifier_kernel),
+            &watch_reads,
         ) {
             Ok(v) => v,
             Err(e) => return crate::phase_outcome::Outcome::failed().with_reason(e),
@@ -5773,6 +5826,69 @@ async fn run_phase_inner(
         }
     };
 
+    // SRD-128 §2 — a `{name}` in a stop rule or a sample is the phase
+    // scope's name, nearest scope first: the phase's own bindings, then
+    // the names around it (iteration variables, enclosing bindings),
+    // then the workload's params. One rule for every field of a phase,
+    // so a placeholder reads in a stop rule what it reads in an op.
+    let fill = |text: &str| -> String {
+        crate::phase_watch::fill_placeholders(text, Some(activation_scope.as_ref()), &|name| {
+            iter_var_values
+                .get(name)
+                .cloned()
+                .or_else(|| ctx.workload_params.get(name).cloned())
+        })
+    };
+    // SRD-128 §4 — the phase's samples, each `every` resolved here as
+    // `timeout:` and `rate:` are: a step that does not parse fails the
+    // phase up front.
+    let mut samples: Vec<crate::phase_watch::SampleDecl> = Vec::new();
+    for spec in &phase.samples {
+        let every = fill(&spec.every);
+        let every = match crate::timeval::parse_time_ms(&every) {
+            Ok(ms) if ms > 0 => std::time::Duration::from_millis(ms),
+            Ok(_) => {
+                return crate::phase_outcome::Outcome::failed().with_reason(format!(
+                    "phase '{phase_name}': the sample into `{}` has `every: \"{}\"` \
+                     (resolved: \"{every}\"), which is no time at all",
+                    spec.into, spec.every
+                ));
+            }
+            Err(e) => {
+                return crate::phase_outcome::Outcome::failed().with_reason(format!(
+                    "phase '{phase_name}': the sample into `{}` has `every: \"{}\"` \
+                     (resolved: \"{every}\"): {e}",
+                    spec.into, spec.every
+                ));
+            }
+        };
+        samples.push(crate::phase_watch::SampleDecl {
+            into: spec.into.clone(),
+            value: match &spec.value {
+                nmbrs_workload::model::SampleValue::One(expr) => {
+                    crate::phase_watch::SampleExpr::One(fill(expr))
+                }
+                nmbrs_workload::model::SampleValue::Members(members) => {
+                    crate::phase_watch::SampleExpr::Members(
+                        members
+                            .iter()
+                            .map(|(member, expr)| (member.clone(), fill(expr)))
+                            .collect(),
+                    )
+                }
+            },
+            every,
+        });
+    }
+    let watch_options = {
+        let mut options = polydat::dsl::CompileOptions::default()
+            .lib_paths(ctx.polydat_lib_paths.clone())
+            .strict(ctx.strict)
+            .context(format!("phase '{phase_name}'"));
+        options.source_dir = ctx.workload_dir.clone();
+        options
+    };
+
     let config = ActivityConfig {
         name: activity_name,
         cycles: phase_cycles,
@@ -5820,59 +5936,31 @@ async fn run_phase_inner(
             // the same visible list (computed + logged above).
             .chain(timeout_guard)
             .chain(
-                phase
-                    .stop_when
-                    .iter()
-                    .filter(|c| {
-                        c.each.iter().any(|l| {
-                            matches!(
-                                l,
-                                nmbrs_workload::model::ScopeLevel::SelfScope
-                                    | nmbrs_workload::model::ScopeLevel::Phase
-                            )
-                        })
-                    })
-                    .chain(ctx.workload_stop_when.iter().filter(|c| {
-                        c.each
-                            .iter()
-                            .any(|l| matches!(l, nmbrs_workload::model::ScopeLevel::Phase))
-                    }))
+                phase_stop_rules(&phase, &ctx.workload_stop_when)
+                    .into_iter()
                     // SRD-83 Part 5 — a phase-level trip defaults to `fail`
                     // (the phase result is suspect once a phase predicate fires).
-                    .map(|c| {
-                        // SRD-83 — interpolate `{param}` placeholders in the predicate
-                        // against workload params (and this phase's iteration vars) so a
-                        // breaker threshold can be a modular workload param, e.g.
-                        // `error_rate > {error_rate_backstop}`. A stop predicate is a
-                        // static config expression; the substituted value compiles as a
-                        // literal (stop_when's compiled scope can't resolve a bare
-                        // param wire — that's continue_if's scope-walked path).
-                        let mut when =
-                            crate::runner::expand_workload_params(&c.when, &ctx.workload_params);
-                        for (v, val) in &iter_var_values {
-                            when = when.replace(&format!("{{{v}}}"), val);
-                        }
-                        crate::stop_conditions::StopConditionDecl {
-                            when,
-                            effect: crate::stop_conditions::StopConditionDecl::effect_from_str(
-                                c.effect.as_deref(),
-                                crate::phase_outcome::Outcome::failed(),
-                            ),
-                            reason: None,
-                            // SRD-83 follow-up — detection stays at the phase (this
-                            // gather); `at:` (default = innermost of `per:`/`each:`)
-                            // selects where the action lands. No `at:` ⇒ phase.
-                            target: resolve_stop_scope(c.at, &c.each),
-                            // `action: abort` escalates the halt to cancelling
-                            // in-flight ops at the trip site.
-                            cancel_ops:
-                                crate::stop_conditions::StopConditionDecl::action_cancels_ops(
-                                    c.effect.as_deref(),
-                                ),
-                        }
+                    .map(|c| crate::stop_conditions::StopConditionDecl {
+                        when: fill(&c.when),
+                        effect: crate::stop_conditions::StopConditionDecl::effect_from_str(
+                            c.effect.as_deref(),
+                            crate::phase_outcome::Outcome::failed(),
+                        ),
+                        reason: None,
+                        // SRD-83 follow-up — detection stays at the phase (this
+                        // gather); `at:` (default = innermost of `per:`/`each:`)
+                        // selects where the action lands. No `at:` ⇒ phase.
+                        target: resolve_stop_scope(c.at, &c.each),
+                        // `action: abort` escalates the halt to cancelling
+                        // in-flight ops at the trip site.
+                        cancel_ops: crate::stop_conditions::StopConditionDecl::action_cancels_ops(
+                            c.effect.as_deref(),
+                        ),
                     }),
             )
             .collect(),
+        samples,
+        watch_options,
         // Total-attempts budget inherited by this phase's ops: the phase's
         // own `tries:` wins, else the workload-root `tries` param. `None`
         // when neither is set — an op without its own `tries:` field then
@@ -6091,6 +6179,27 @@ async fn run_phase_inner(
     // compile against it — logged, swallowed, and the phase ran with
     // no stop conditions armed (the disarmed-backstop regression,
     // 2026-08-06).
+    // SRD-128 §3 — build the phase's stop rules and samplers now. One
+    // that does not build is a configuration error of the phase, which
+    // fails here and runs nothing; it does not run unguarded.
+    if let Err(e) = crate::phase_watch::refuse_unfed_streams(&activation_scope)
+        .and_then(|()| iter_op_builder.check_fiber_bind())
+    {
+        return crate::phase_outcome::Outcome::failed()
+            .with_reason(format!("phase '{phase_name}': {e}"));
+    }
+    let watch = match crate::phase_watch::PhaseWatch::build(
+        &activation_scope,
+        &config.stop_when,
+        &config.samples,
+        &config.watch_options,
+    ) {
+        Ok(watch) => watch,
+        Err(e) => {
+            return crate::phase_outcome::Outcome::failed()
+                .with_reason(format!("phase '{phase_name}': {e}"));
+        }
+    };
     let phase_kernel = Some(activation_scope.clone());
     // SRD-91 — outcome-instrument detail (counter vs timer) comes from
     // the run's effective params (`metrics_detail`), which live on
@@ -6114,6 +6223,7 @@ async fn run_phase_inner(
     // phase failed, or a stop condition tripped). Per-execution
     // (`ctx.workload_shell` is one shell per `ExecCtx`), so a fault in
     // one execution never aborts another's phases.
+    activity.set_watch(watch);
     activity.walk_stop = Some(ctx.workload_shell.walk_stop_flag());
     // SRD-82 Part 6 — a daemon phase also carries its group's completion
     // flag (set on `task_ctx` by the scenario shell before spawning it),

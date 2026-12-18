@@ -1,0 +1,18 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+// steady.polydat — a rule over a trailing window of rates, for a stop
+// rule to call (stream_samples.yaml).
+//
+// `rates` is the kept list of a stream the phase samples into. The rule
+// holds once the stream keeps `window` rates and the last `window` of
+// them are stable within `margin`. A window too short to judge has no
+// answer, which a stop rule reads as false.
+//
+// The file sits beside the workload that calls it, which is where
+// polydat looks for a module the program does not define.
+
+steady(rates: vec_f64, window: u64, margin: f64) -> (ok: bool) := {
+    n  := min(window, vec_len(rates))
+    ok := vec_len(rates) >= window && stability(vec_tail(rates, n), margin, 6).stable
+}

@@ -47,14 +47,20 @@ pub struct ScopedPredicate {
 
 impl ScopedPredicate {
     /// Bind `matter`, which defines `output` and the externs it reads,
-    /// under `parent`.
-    pub fn bind(parent: &ScopeKernel, output: &str, matter: GraphMatter) -> Result<Self, String> {
+    /// under `parent`, compiled with `options`: the source directory
+    /// and library paths its modules are found in, and the strict flag.
+    pub fn bind(
+        parent: &ScopeKernel,
+        output: &str,
+        matter: GraphMatter,
+        options: polydat::dsl::CompileOptions,
+    ) -> Result<Self, String> {
         let kernel = ScopeKernel::build_under(
             parent.kernel(),
             crate::scope_kernel::SourceMatter::statements(
                 output,
                 matter.into_statements(),
-                Default::default(),
+                options,
             )
             .reads_only(),
         )
@@ -67,6 +73,13 @@ impl ScopedPredicate {
             output: output.to_string(),
             output_type,
         })
+    }
+
+    /// The names this expression reads from outside itself: the
+    /// runtime-state wires it declares and the names of the scope it is
+    /// bound under.
+    pub fn reads(&self) -> Vec<String> {
+        self.kernel.program().input_names()
     }
 
     /// The kernel whose inputs are written before an evaluation.
@@ -289,59 +302,26 @@ pub fn compile_stop_condition(
     phase_kernel: &ScopeKernel,
     idx: usize,
     when: &str,
+    options: &polydat::dsl::CompileOptions,
 ) -> Result<ScopedPredicate, String> {
     let name = format!("__stop_cond_{idx}");
+    // The predicate declares the runtime-state wires and nothing else.
+    // Every other name it reads is the phase scope's, by polydat's rule
+    // for a module built under a scope (subcontext_construction.md
+    // §2.5): a `shared` cell and a stream's kept list are read live, a
+    // const by value, a computed binding through its cell. A name the
+    // scope does not have is refused, naming the nearest name. The
+    // phase's scope is synthesized with the names its stop rules read
+    // (`scope::build_scope`'s `watch_reads`), so a rule reads a name of
+    // an enclosing scope whether or not an op mentions it (SRD-128 §1).
     let mut matter = extern_matter();
-    // A predicate may also read `shared` wires from the scope cascade —
-    // the windowed-backstop shape: a daemon computes trailing-window
-    // state into root shared cells and the loader's stop condition
-    // guards on them. Those names are NOT in the phase kernel's own
-    // matter (nothing there references them), so the subscope compile
-    // cannot resolve them from the parent snapshot — but the cascade's
-    // cell carrier IS transitive (`shared_cells_in_scope` includes
-    // ancestors' cells even when this scope never names them), and an
-    // extern declared here attaches to the in-scope cell by name at
-    // subscope build. Declare one typed extern per referenced in-scope
-    // cell, AT THE CELL'S OWN PORT TYPE (an f64 cell read through a
-    // u64 extern would corrupt the comparison). The predicate then
-    // reads the LIVE cell on every evaluation — `volatile` below keeps
-    // it out of const-fold — so a daemon's write between ticks is seen
-    // without rebinding. Names that are neither canonical runtime
-    // wires nor in-scope cells stay undeclared: a misspelling must
-    // remain a loud compile error, not a silently-0 extern.
-    // (Regression 2026-08-06: every adaptive run since the windowed
-    // backstop landed logged "unknown wire: 'recent_result_failures'"
-    // per tier and ran with NO stop conditions armed.)
-    const CANONICAL: [&str; 9] = [
-        wire::CYCLES_TOTAL,
-        wire::RESULT_FAILURE,
-        wire::ELAPSED_MS,
-        wire::ATTEMPT_TOTAL,
-        wire::ATTEMPT_SUCCESS,
-        wire::ATTEMPT_FAILURE,
-        wire::CHILDREN_TOTAL,
-        wire::CHILDREN_FAILED,
-        wire::CHILDREN_DONE,
-    ];
-    // A name that is neither stays undeclared: the predicate is built
-    // under the phase scope, which polydat refuses it against unless the
-    // phase has it, naming the nearest name.
-    let cells = phase_kernel.cells_in_scope();
-    for referenced in polydat::dsl::refs::referenced_names(when) {
-        if CANONICAL.contains(&referenced.as_str()) {
-            continue;
-        }
-        if let Some(cell) = cells.iter().find(|c| c.name == referenced) {
-            matter.extern_wire_typed(&cell.name, cell.port_type());
-        }
-    }
     matter.bind(
         ExprStub::parse(&name, when)
             .map_err(|e| format!("stop condition {idx} predicate `{when}`: {e}"))?
             .returning::<u64>()
             .volatile(),
     );
-    ScopedPredicate::bind(phase_kernel, &name, matter)
+    ScopedPredicate::bind(phase_kernel, &name, matter, options.clone())
         .map_err(|e| format!("stop condition {idx} predicate `{when}`: {e}"))
 }
 
@@ -561,10 +541,11 @@ impl StopConditionSet {
     pub fn build_for_phase(
         phase_kernel: &ScopeKernel,
         declared: &[StopConditionDecl],
+        options: &polydat::dsl::CompileOptions,
     ) -> Result<Self, String> {
         let mut conditions = Vec::new();
         for (idx, decl) in declared.iter().enumerate() {
-            let expr = compile_stop_condition(phase_kernel, idx, &decl.when)?;
+            let expr = compile_stop_condition(phase_kernel, idx, &decl.when, options)?;
             conditions.push(StopCondition {
                 expr,
                 effect: decl.effect.clone(), // Outcome no longer Copy (SRD-92 reason field)
@@ -579,12 +560,26 @@ impl StopConditionSet {
         Ok(Self { conditions })
     }
 
-    /// An installed-nothing set (used as the safe fallback when a
-    /// predicate fails to compile at runtime).
+    /// The set of a shell that declares no conditions.
     pub fn empty() -> Self {
         Self {
             conditions: Vec::new(),
         }
+    }
+
+    /// The names the conditions read from outside themselves, each
+    /// once: the runtime-state wires and the names of the scope the set
+    /// was built under.
+    pub fn reads(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for cond in &self.conditions {
+            for name in cond.expr.reads() {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        names
     }
 
     /// True when no condition is installed (skip evaluation entirely).
@@ -614,37 +609,43 @@ impl StopConditionSet {
 mod tests {
     use super::*;
 
-    /// Regression 2026-08-06 — the windowed-backstop shape: a stop
-    /// predicate reading root `shared` wires the phase matter never
-    /// mentions (a daemon computes trailing-window state into the
-    /// cells; the loader guards on them). The subscope compile used to
-    /// fail with "unknown wire" — logged as an ERROR at activity start
-    /// and swallowed, so every adaptive run since the backstop landed
-    /// ran with NO stop conditions armed. compile_stop_condition now
-    /// declares typed externs for referenced in-scope cells, which
-    /// attach to the cells at subscope build (the cascade's cell
-    /// carrier is transitive) and read them LIVE.
+    /// The windowed-backstop shape: a stop predicate reading root
+    /// `shared` wires (a daemon computes trailing-window state into the
+    /// cells; the loader guards on them). The phase's scope carries the
+    /// names its stop rules read (SRD-128 §1), as externs the binder
+    /// attaches to the root's cells, and the predicate reads them
+    /// through the phase LIVE. (Regression 2026-08-06: the predicate
+    /// did not build, the error was logged and swallowed, and every
+    /// adaptive run ran with no stop conditions armed.)
     #[test]
     fn stop_condition_reads_root_shared_wire() {
         // Root scope: f64 cells, as the incremental compaction sweep declares
-        // (`shared recent_result_failures: f64 := 0.0`) — the typed-
-        // extern path matters, a u64 guess would corrupt the compare.
+        // (`shared recent_result_failures: f64 := 0.0`) — the cell's
+        // own type matters, a u64 guess would corrupt the compare.
         let mut root = ScopeKernel::compile(
             "shared recent_result_failures: f64 := 0.0
              shared recent_result_total: f64 := 0.0
              rx := 1",
         )
         .expect("root kernel");
-        // Phase kernel as a subscope whose matter does NOT reference
-        // the shared wires (like load_increment_adaptive's bindings).
-        let phase = ScopeKernel::build_under(
-            root.kernel(),
-            crate::scope_kernel::SourceMatter::source("phase_test", "x := 5", Default::default()),
+        // The phase scope as synthesis builds it for a phase whose stop
+        // rules read the two cells and whose ops read neither.
+        let phase = ScopeKernel::synthesize_under(
+            &root,
+            crate::scope_kernel::SourceMatter::source(
+                "phase_test",
+                "extern recent_result_failures: f64\nextern recent_result_total: f64\nx := 5\n",
+                Default::default(),
+            )
+            .inherited(vec![
+                "recent_result_failures".to_string(),
+                "recent_result_total".to_string(),
+            ]),
         )
         .expect("phase kernel");
 
         // Canonical-only predicates keep compiling.
-        compile_stop_condition(&phase, 0, "result_failure >= 100")
+        compile_stop_condition(&phase, 0, "result_failure >= 100", &Default::default())
             .expect("canonical-only predicate must compile");
 
         // The field predicate (5bd8b53's windowed backstop, verbatim
@@ -652,7 +653,8 @@ mod tests {
         let mut cond = compile_stop_condition(
             &phase, 0,
             "((result_failure >= 100) & (to_f64(result_failure) > (to_f64(cycles_total) * 0.025))) \
-             | ((recent_result_failures >= 100.0) & (recent_result_failures > (recent_result_total + 1.0) * 0.025))")
+             | ((recent_result_failures >= 100.0) & (recent_result_failures > (recent_result_total + 1.0) * 0.025))",
+            &Default::default())
             .expect("shared-wire predicate must compile");
 
         // LIVE-READ proof: cells at 0 → no trip...
@@ -676,10 +678,16 @@ mod tests {
             .expect("write the shared cell");
         assert!(!state.trips(&mut cond), "cell reset must un-trip");
 
-        // A misspelled name is neither canonical nor a cell: still a
-        // loud compile error, never a silently-0 extern.
+        // A misspelled name is neither a runtime wire nor a name of the
+        // phase's scope: polydat refuses it, never a silently-0 extern.
         assert!(
-            compile_stop_condition(&phase, 0, "recent_result_failurez >= 1").is_err(),
+            compile_stop_condition(
+                &phase,
+                0,
+                "recent_result_failurez >= 1",
+                &Default::default()
+            )
+            .is_err(),
             "unknown names must stay compile errors"
         );
     }
@@ -720,6 +728,7 @@ mod tests {
             &phase_kernel,
             0,
             "cycles_total >= 50 && to_f64(result_failure) > (to_f64(cycles_total) * 1.0)",
+            &Default::default(),
         )
         .expect("compile scoped stop condition");
         assert!(
@@ -731,6 +740,7 @@ mod tests {
             &phase_kernel,
             0,
             "cycles_total >= 50 && to_f64(result_failure) > (to_f64(cycles_total) * 0.5)",
+            &Default::default(),
         )
         .unwrap();
         assert!(
@@ -783,6 +793,7 @@ mod tests {
             &phase_kernel,
             0,
             "cycles_total > 50 && to_f64(result_failure) > (to_f64(cycles_total) * 0.1)",
+            &Default::default(),
         )
         .expect("compile scoped stop condition");
         // op_count under threshold → does not trip (error_rate is 0.5
@@ -833,6 +844,7 @@ mod tests {
                     cancel_ops: false,
                 },
             ],
+            &Default::default(),
         )
         .expect("build set");
         // The compiled set is independent of the parent kernel — drop it
@@ -921,6 +933,7 @@ mod tests {
                 target: StopScope::Workload,
                 cancel_ops: true,
             }],
+            &Default::default(),
         )
         .expect("build set");
         assert_eq!(

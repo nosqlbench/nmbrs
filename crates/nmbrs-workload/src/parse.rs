@@ -1552,6 +1552,17 @@ fn parse_phases(
             sc.validate()
                 .map_err(|e| format!("phase `stop_when`: {e}"))?;
         }
+        // SRD-128 — `samples:` is a list of {into, value, every}.
+        let samples: Vec<crate::model::SampleSpec> = match phase_obj.get("samples") {
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|e| format!("phase '{phase_name}': invalid `samples` block: {e}"))?,
+            None => Vec::new(),
+        };
+        for sample in &samples {
+            sample
+                .validate()
+                .map_err(|e| format!("phase '{phase_name}' `samples`: {e}"))?;
+        }
 
         let tags = phase_obj
             .get("tags")
@@ -1975,6 +1986,7 @@ fn parse_phases(
                 error_rate_max,
                 timeout,
                 stop_when,
+                samples,
                 throttle,
                 tags,
                 ops: inline_ops,

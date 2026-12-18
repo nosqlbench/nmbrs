@@ -125,6 +125,7 @@ pub mod phase_outcome;
 /// SRD-71 P3 phase-scoped CLI parameter overrides
 /// (`<phase-pattern>.<param>=<value>`).
 pub(crate) mod phase_params;
+pub mod phase_watch;
 pub mod polydat_audit;
 pub mod polydat_nodes;
 pub(crate) mod profiler;

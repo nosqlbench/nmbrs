@@ -339,14 +339,26 @@ fn synthesize(rng: &mut Rng, cov: &mut BTreeSet<String>) -> Synthesized {
         }
         if !poll && rng.chance(15) {
             let _ = writeln!(y, "    stop_when:");
-            let _ = writeln!(y, "      - when: \"to_f64(result_success) > 3\"");
+            let _ = writeln!(y, "      - when: \"to_f64(cycles_total) > 3\"");
             let _ = writeln!(y, "        effect: stop");
             hit(cov, "phase:stop_when");
+        }
+        // SRD-128: a sample into a stream the phase declares below.
+        let samples = !poll && rng.chance(12);
+        if samples {
+            let _ = writeln!(y, "    samples:");
+            let _ = writeln!(y, "      - into: fz_samples");
+            let _ = writeln!(y, "        value: \"to_f64(cycles_total)\"");
+            let _ = writeln!(y, "        every: 50ms");
+            hit(cov, "phase:samples");
         }
 
         // Phase bindings.
         let mut phase_wires: Vec<String> = root_wires.clone();
         let mut binding_lines: Vec<String> = Vec::new();
+        if samples {
+            binding_lines.push("shared fz_samples: stream(f64, keep: 4) := []".to_string());
+        }
         if use_cursor {
             binding_lines.push(format!("cursor cur = range(0, {})", 2 + rng.range(5)));
             hit(cov, "binding:cursor");

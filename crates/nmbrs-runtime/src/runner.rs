@@ -2789,6 +2789,39 @@ async fn run_execution(
         let _ = name; // suppress unused warning
     }
 
+    // SRD-128 §1 — a workload binding only a stop rule or a sample
+    // value reads has no reader among the ops, so the root keeps it for
+    // the phase that reads it.
+    if let Some(root_source) = workload_level_polydat.as_deref() {
+        let declared = crate::scope::scan_locally_declared_idents(root_source);
+        let mut keep = |text: &str| {
+            for name in crate::scope::scan_idents_in_polydat_source(text) {
+                if declared.contains(&name) && !config_refs.contains(&name) {
+                    config_refs.push(name);
+                }
+            }
+        };
+        for rule in &workload.stop_when {
+            keep(&rule.when);
+        }
+        let mut phase_names: Vec<&String> = phases.keys().collect();
+        phase_names.sort();
+        for name in phase_names {
+            let phase = &phases[name];
+            for rule in &phase.stop_when {
+                keep(&rule.when);
+            }
+            for sample in &phase.samples {
+                match &sample.value {
+                    nmbrs_workload::model::SampleValue::One(expr) => keep(expr),
+                    nmbrs_workload::model::SampleValue::Members(members) => {
+                        members.values().for_each(|expr| keep(expr));
+                    }
+                }
+            }
+        }
+    }
+
     // Parse limit param for cursor clamping
     let cursor_limit: Option<u64> = merged_params.get("limit").and_then(|s| s.parse().ok());
 
@@ -3547,6 +3580,9 @@ async fn run_execution(
             // as declared conditions and reaches concurrent / cross-subtree
             // siblings the local `Err` cascade can't. First in the list →
             // a failed child trips it before any declared graceful rule.
+            let root_kernel = scope_tree.nodes[scope_tree.workload_root_idx()]
+                .cached_kernel
+                .get();
             let mut conditions: Vec<crate::stop_conditions::StopConditionDecl> =
                 vec![crate::stop_conditions::StopConditionDecl {
                     when: "children_failed > 0".to_string(),
@@ -3570,10 +3606,15 @@ async fn run_execution(
                             .any(|l| matches!(l, ScopeLevel::SelfScope | ScopeLevel::Workload))
                     })
                     .map(|c| crate::stop_conditions::StopConditionDecl {
-                        // Same `{param}` interpolation as phase-level stop_when
-                        // (executor build_activity_config_for_phase) so a workload
-                        // breaker threshold can be a modular workload param.
-                        when: expand_workload_params(&c.when, &workload_params),
+                        // SRD-128 §2 — a `{name}` is the scope's name, as at
+                        // the phase level: the workload root's own, then a
+                        // param, so a breaker threshold can be a workload
+                        // param.
+                        when: crate::phase_watch::fill_placeholders(
+                            &c.when,
+                            root_kernel.map(|k| k.as_ref()),
+                            &|name| workload_params.get(name).cloned(),
+                        ),
                         effect: crate::stop_conditions::StopConditionDecl::effect_from_str(
                             c.effect.as_deref(),
                             crate::phase_outcome::Outcome::interrupted(),
@@ -3589,22 +3630,24 @@ async fn run_execution(
                         ),
                     }),
             );
-            let set = match scope_tree.nodes[scope_tree.workload_root_idx()]
-                .cached_kernel
-                .get()
-            {
-                Some(root_kernel) => crate::stop_conditions::StopConditionSet::build_for_phase(
-                    root_kernel,
-                    &conditions,
-                )
-                .unwrap_or_else(|e| {
-                    crate::diag!(
-                        crate::observer::LogLevel::Error,
-                        "workload stop-condition compile failed: {e}"
-                    );
-                    crate::stop_conditions::StopConditionSet::empty()
-                }),
-                _ => crate::stop_conditions::StopConditionSet::empty(),
+            // SRD-128 §3 — a workload stop rule that does not build
+            // fails the run before any phase starts. It does not run
+            // with no rules.
+            let set = match root_kernel {
+                Some(root_kernel) => {
+                    let mut options = polydat::dsl::CompileOptions::default()
+                        .lib_paths(polydat_lib_paths.clone())
+                        .strict(strict)
+                        .context("workload stop_when");
+                    options.source_dir = workload_dir.map(|p| p.to_path_buf());
+                    crate::stop_conditions::StopConditionSet::build_for_phase(
+                        root_kernel,
+                        &conditions,
+                        &options,
+                    )
+                    .map_err(|e| format!("workload `stop_when`: {e}"))?
+                }
+                None => crate::stop_conditions::StopConditionSet::empty(),
             };
             std::sync::Arc::new(crate::workload_shell::WorkloadShell::new(set))
         };
@@ -5016,8 +5059,11 @@ fn collect_param_references(workload: &nmbrs_workload::model::Workload) -> Param
     // SRD-83 — workload-level `stop_when:` predicates: `{param}` interpolation
     // only (same as phase-level), so a param used only by a workload breaker
     // counts as referenced.
+    // A stop rule takes a param both ways (SRD-128): `{param}` filled
+    // as text, and its bare name read through the scope.
     for c in &workload.stop_when {
         scan_param_refs(&c.when, &mut refs);
+        scan_expression_idents(&c.when, &mut refs.expression_idents);
     }
 
     // Scan phases
@@ -5083,6 +5129,20 @@ fn collect_param_references(workload: &nmbrs_workload::model::Workload) -> Param
         //     scope-walk (inherited consts/params) → bare idents only.
         for c in &phase.stop_when {
             scan_param_refs(&c.when, &mut refs);
+            scan_expression_idents(&c.when, &mut refs.expression_idents);
+        }
+        // A sample's `every` takes `{param}`; its values take a param
+        // both ways, as a stop rule does (SRD-128).
+        for sample in &phase.samples {
+            scan_param_refs(&sample.every, &mut refs);
+            let exprs: Vec<&String> = match &sample.value {
+                nmbrs_workload::model::SampleValue::One(expr) => vec![expr],
+                nmbrs_workload::model::SampleValue::Members(members) => members.values().collect(),
+            };
+            for expr in exprs {
+                scan_param_refs(expr, &mut refs);
+                scan_expression_idents(expr, &mut refs.expression_idents);
+            }
         }
         if let Some(ci) = &phase.continue_if {
             scan_expression_idents(&ci.when, &mut refs.expression_idents);
@@ -7364,6 +7424,7 @@ mod tests {
             error_rate_max: None,
             timeout: None,
             stop_when: Vec::new(),
+            samples: Vec::new(),
             throttle: None,
             continue_if: None,
             tags: None,

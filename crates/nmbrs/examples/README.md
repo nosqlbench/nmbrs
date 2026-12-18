@@ -82,6 +82,8 @@ runnable, but the per-theme demos above them are the better starting point.
 - `phase_poll_smoke` — SRD-75 phase-poll (needs a backend)
 - `op_result_verification` — an op's `verify:` checks pass on a response and fail on none; a block that is not a list is refused
 - `stop_conditions_coverage` — SRD-83 stop-condition matrix *(fixture)*
+- `stop_rule_scope` — what a stop rule reads from its phase's scope: a workload binding no op mentions, a placeholder and a bare name bound by the iteration cell, a binding computed from a stream
+- `stream_samples` — a phase that runs until its own rate is steady: `samples:` appends to a polydat stream on a step, and a stop rule from `steady.polydat` reads it; what cannot be built fails the phase
 
 ### logfile/ — following a log (SRD-117)
 - `gate_and_settle` — `await:` a line, then `observe:` under `poll:` until a count is reached

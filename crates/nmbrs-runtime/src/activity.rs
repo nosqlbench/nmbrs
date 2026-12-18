@@ -62,6 +62,13 @@ pub struct ActivityConfig {
     /// `ScopedPredicate`s alongside the default error-rate condition and
     /// evaluated per tick.
     pub stop_when: Vec<crate::stop_conditions::StopConditionDecl>,
+    /// SRD-128 — the samples the phase's supervisor appends to polydat
+    /// streams on a step, for the stop rules to read.
+    pub samples: Vec<crate::phase_watch::SampleDecl>,
+    /// The compile options the stop rules and the sample values are
+    /// built with: the workload's source directory and library paths,
+    /// where their modules are found, and the strict flag.
+    pub watch_options: polydat::dsl::CompileOptions,
     /// SRD-83 §throttle — the phase's adaptive backpressure governor
     /// spec: keep the windowed attempt-failure fraction under a bound
     /// by walking a dynamic control (`concurrency`/`rate`). Evaluated
@@ -178,6 +185,8 @@ impl Default for ActivityConfig {
             error_spec: ".*:warn,stop".into(),
             error_rate_max: None,
             stop_when: Vec::new(),
+            samples: Vec::new(),
+            watch_options: Default::default(),
             throttle: None,
             // Default 0 — retries are opt-in via the workload `retries:` param
             // (runner default is also 0). Matches the effective pre-wrapper
@@ -949,6 +958,13 @@ pub struct Activity {
     /// native scope as it sits, not a conjured root. `None` when the
     /// phase has no installed kernel (then no conditions evaluate).
     pub phase_kernel: Option<Arc<crate::scope_kernel::ScopeKernel>>,
+    /// SRD-128 — the phase's stop rules and samplers, built by the
+    /// executor before the activity runs ([`Self::set_watch`]) so that
+    /// one that does not build fails the phase there. The supervisor
+    /// takes it when the phase starts. `None` when none was handed in:
+    /// the supervisor then builds it from the config and the phase
+    /// kernel.
+    watch: std::sync::Mutex<Option<crate::phase_watch::PhaseWatch>>,
     /// SRD-82 — the phase shell's `crate::error_policy::ErrorPolicy`
     /// (op router + aggregate guard), resolved at scope-init from the
     /// parent policy so equal configs share one instance. Built
@@ -1295,6 +1311,7 @@ impl Activity {
             phase_poll_wait: Arc::new(std::sync::Mutex::new(None)),
             stop_outcome: Arc::new(std::sync::Mutex::new(None)),
             phase_errors: Arc::new(std::sync::Mutex::new(Vec::new())),
+            watch: std::sync::Mutex::new(None),
             validation_frame: Arc::new(std::sync::Mutex::new(None)),
             component: None,
             wrappers_override: None,
@@ -1307,6 +1324,65 @@ impl Activity {
             gutter_final_template: std::sync::Mutex::new(None),
             phase_poll: None,
         }
+    }
+
+    /// Hand the activity the watch built for its phase (SRD-128): its
+    /// stop rules and samplers, over the phase's scope.
+    pub fn set_watch(&mut self, watch: crate::phase_watch::PhaseWatch) {
+        *self.watch.lock().unwrap_or_else(|e| e.into_inner()) = Some(watch);
+    }
+
+    /// The phase's watch: the one handed in, or one built from the
+    /// config over the phase kernel. An activity with no phase kernel
+    /// (a test or library caller) has an idle one.
+    fn take_watch(&self) -> Result<crate::phase_watch::PhaseWatch, String> {
+        if let Some(watch) = self.watch.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return Ok(watch);
+        }
+        match &self.phase_kernel {
+            Some(kernel) => crate::phase_watch::PhaseWatch::build(
+                kernel,
+                &self.config.stop_when,
+                &self.config.samples,
+                &self.config.watch_options,
+            ),
+            None => Ok(crate::phase_watch::PhaseWatch::idle()),
+        }
+    }
+
+    /// Record a failure that stops the phase before or outside any op:
+    /// the headline reason, the error detail, and the stop flag.
+    fn fail_phase(&self, class: &str, message: String) {
+        crate::diag!(
+            crate::observer::LogLevel::Error,
+            "activity '{}': {message}",
+            self.config.name
+        );
+        if let Ok(mut slot) = self.stop_reason.lock()
+            && slot.is_none()
+        {
+            *slot = Some(format!("[{class}] {message}"));
+            if let Ok(mut oc) = self.stop_outcome.lock() {
+                *oc = Some(crate::phase_outcome::Outcome::failed());
+            }
+        }
+        if let Ok(mut errs) = self.phase_errors.lock() {
+            errs.push(crate::phase_outcome::PhaseErrorDetail {
+                class: class.to_string(),
+                message,
+                op_name: None,
+                cycle: None,
+                op_template: None,
+                op_resolved: None,
+                at_nanos: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0),
+                retryable: false,
+            });
+        }
+        self.stop_flag
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether this execution's scenario walk has halted (SRD-82 Part
@@ -3069,7 +3145,21 @@ impl Activity {
             .as_ref()
             .and_then(|g| g.initial_concurrency())
             .unwrap_or(activity.config.concurrency);
-        fiber_pool.spawn_initial(initial_fibers);
+        // SRD-128 — the phase's stop rules and samplers, built before
+        // the pool spawns: one that does not build is the workload
+        // author's error, and the phase fails on it before it runs an
+        // op. It does not run unguarded.
+        let phase_start = std::time::Instant::now();
+        let mut watch = match activity.take_watch() {
+            Ok(watch) => {
+                fiber_pool.spawn_initial(initial_fibers);
+                watch
+            }
+            Err(e) => {
+                activity.fail_phase("config", e);
+                crate::phase_watch::PhaseWatch::idle()
+            }
+        };
         // Wait for fibers to exit by natural exhaustion (source
         // drained) or `stop_flag` set by the error router.
         // Runtime resize-down flags some of them earlier; those
@@ -3079,38 +3169,11 @@ impl Activity {
         let mut last_seen_cycles = activity.metrics.cycles_completed();
         let mut stuck_since = std::time::Instant::now();
         let mut last_logged_count = activity.config.concurrency;
-        // SRD-83 — compile this phase's stop conditions (the default
-        // `error_rate > error_rate_max` plus any declared `stop_when:`
-        // predicates) as scope-bound `ScopedPredicate`s, evaluated per tick
-        // below. Fire at most once per phase.
-        //
-        // The predicates bind to this phase node's OWN scope kernel
-        // (`activity.phase_kernel`, the structural walk's cached kernel),
-        // so they read the phase's wires as they sit — no conjured root.
-        // (Distribution to other shell levels via `each:` is the broader
-        // SRD-83 shell-evaluation follow-up; this binds the phase-level
-        // conditions to their native phase scope.)
+        // SRD-83 — the phase's stop conditions (the synthesized guards
+        // plus any declared `stop_when:` predicates) are modules of the
+        // watch, built under the supervisor's fork of the phase scope
+        // and evaluated per tick below. Fire at most once per phase.
         let mut policy_tripped = false;
-        let phase_start = std::time::Instant::now();
-        let mut stop_conditions = match &activity.phase_kernel {
-            Some(kernel) => crate::stop_conditions::StopConditionSet::build_for_phase(
-                kernel,
-                &activity.config.stop_when,
-            )
-            .unwrap_or_else(|e| {
-                // A predicate that won't compile is the workload author's
-                // bug; dryrun is where it should be rejected. At runtime,
-                // log loudly and run with no stop conditions rather than
-                // abort the phase on a synthesis error.
-                crate::diag!(
-                    crate::observer::LogLevel::Error,
-                    "activity '{}': stop-condition compile failed: {e}",
-                    activity.config.name
-                );
-                crate::stop_conditions::StopConditionSet::empty()
-            }),
-            None => crate::stop_conditions::StopConditionSet::empty(),
-        };
         loop {
             fiber_pool.reap_finished();
             let n = fiber_pool.tracked_count();
@@ -3141,7 +3204,7 @@ impl Activity {
             // their next cycle boundary and the phase-end outcome becomes
             // Failed. (The per-condition `effect` → two-axis Outcome
             // mapping lands with SRD-82 Part 1; for now a trip is Failed.)
-            if !policy_tripped && !stop_conditions.is_empty() {
+            if !policy_tripped && !watch.is_idle() {
                 // Read `error_count` BEFORE `op_count`, then take a FRESH
                 // `op_count`: every terminal error also increments
                 // `cycles_completed`, so a cycles read taken at-or-after the
@@ -3177,9 +3240,24 @@ impl Activity {
                     attempt_failure,
                     ..Default::default()
                 };
-                if let Some((outcome, reason, target, cancel_ops)) =
-                    stop_conditions.evaluate(&state)
-                {
+                // SRD-128 — samples that are due are appended before the
+                // rules are evaluated, so a rule sees the sample of its
+                // own turn. One with no value to append is skipped: the
+                // first for each stream is a warning, and the phase
+                // reports the count when it ends.
+                for skipped in watch.take_due_samples(&state, phase_start.elapsed()) {
+                    if skipped.first {
+                        crate::diag!(
+                            crate::observer::LogLevel::Warn,
+                            "activity '{}': a sample into `{}` was not appended: {} \
+                             (further skipped samples are counted, not logged)",
+                            activity.config.name,
+                            skipped.into,
+                            skipped.why
+                        );
+                    }
+                }
+                if let Some((outcome, reason, target, cancel_ops)) = watch.evaluate(&state) {
                     policy_tripped = true;
                     // SRD-83 Part 5 — honour the condition's effect. A
                     // `fail` effect records a phase error (the phase ends
@@ -3390,6 +3468,21 @@ impl Activity {
             "activity '{}': all fibers drained",
             activity.config.name
         );
+        for tally in watch.tallies() {
+            let level = if tally.skipped > 0 {
+                crate::observer::LogLevel::Warn
+            } else {
+                crate::observer::LogLevel::Debug
+            };
+            crate::diag!(
+                level,
+                "activity '{}': samples into `{}`: {} appended, {} skipped",
+                activity.config.name,
+                tally.into,
+                tally.taken,
+                tally.skipped
+            );
+        }
 
         // Daemon-pool drain. Cycle-pool reached zero (cursor
         // exhausted or stop signal honoured); now signal each

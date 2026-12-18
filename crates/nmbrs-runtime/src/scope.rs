@@ -2183,6 +2183,38 @@ pub fn build_scope(
     phases: &HashMap<String, nmbrs_workload::model::WorkloadPhase>,
     phase_cycles: Option<&str>,
     exclude: &[String],
+    parent_kernel: Option<&crate::scope_kernel::ScopeKernel>,
+) -> Result<BindingScope, String> {
+    build_scope_with_reads(
+        ops,
+        iteration_vars,
+        outer_manifest,
+        workload_params,
+        phases,
+        phase_cycles,
+        exclude,
+        parent_kernel,
+        &[],
+    )
+}
+
+/// [`build_scope`] for a phase whose supervisor reads names its ops do
+/// not: `watch_reads` are the names the phase's stop rules and sample
+/// values read (SRD-128 §1). One the outer scope has is a reference to
+/// it and is brought into the phase's scope by the rule an op's
+/// reference is; any other is left to the module that reads it, which
+/// declares the runtime-state wires itself and is refused by polydat
+/// for a name nothing has.
+// reason: as `build_scope`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_scope_with_reads(
+    ops: &[ParsedOp],
+    iteration_vars: &HashMap<String, String>,
+    outer_manifest: &[crate::runner::ManifestEntry],
+    workload_params: &HashMap<String, String>,
+    phases: &HashMap<String, nmbrs_workload::model::WorkloadPhase>,
+    phase_cycles: Option<&str>,
+    exclude: &[String],
     // SRD-13f §"Wire-reference classification" — the parent
     // scope's compiled kernel. The synthesizer reads its
     // retained AST (for case 3 local-inclusion walks) and its
@@ -2190,6 +2222,7 @@ pub fn build_scope(
     // emission). `None` for the workload-root build (it IS the
     // root; no parent).
     parent_kernel: Option<&crate::scope_kernel::ScopeKernel>,
+    watch_reads: &[String],
 ) -> Result<BindingScope, String> {
     let mut scope = BindingScope::new();
 
@@ -2365,6 +2398,15 @@ pub fn build_scope(
             if outer_manifest.iter().any(|entry| entry.name == name) {
                 referenced.insert(name);
             }
+        }
+    }
+    // A name only the supervisor reads has no reader in the phase's own
+    // program, so it is marked required as an iteration variable is:
+    // the compiler keeps it, and the module that reads it finds it.
+    for name in watch_reads {
+        if outer_manifest.iter().any(|entry| &entry.name == name) {
+            referenced.insert(name.clone());
+            scope.add_required_output(name);
         }
     }
 

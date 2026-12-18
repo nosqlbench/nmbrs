@@ -436,6 +436,9 @@ fn scaffolding_fields_set(phase: &WorkloadPhase) -> Vec<&'static str> {
     if !phase.stop_when.is_empty() {
         out.push("stop_when");
     }
+    if !phase.samples.is_empty() {
+        out.push("samples");
+    }
     if phase.tags.is_some() {
         out.push("tags");
     }

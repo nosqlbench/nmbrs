@@ -888,6 +888,74 @@ impl StopConditionSpec {
     }
 }
 
+/// SRD-128 — one sample a phase takes: on every `every` step the
+/// phase's supervisor evaluates `value` and appends it to the stream
+/// `into`, a polydat stream declared in the phase's scope cascade
+/// (`shared rates: stream(f64, keep: 150) := []`). The stop rules of
+/// the phase read the stream, so a rule over a trailing window is
+/// written in polydat and nmbrs only makes the cut.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SampleSpec {
+    /// The stream the sample is appended to.
+    pub into: String,
+    /// What is appended: one polydat expression for a stream of one
+    /// value, or one expression per member for a stream of records.
+    /// An expression reads what a stop rule reads: the runtime-state
+    /// wires, every name in the phase's scope, and the metric readers.
+    pub value: SampleValue,
+    /// The step between samples: a duration (`2s`, `500ms`) or a
+    /// `{param}` reference. The first sample is taken one step after
+    /// the phase starts.
+    pub every: String,
+}
+
+/// The `value:` of a [`SampleSpec`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum SampleValue {
+    /// One expression, for a stream of one value.
+    One(String),
+    /// One expression per member, for a stream of records.
+    Members(std::collections::BTreeMap<String, String>),
+}
+
+impl SampleSpec {
+    /// Validate what serde cannot: the stream's name is a name, and no
+    /// expression is empty.
+    pub fn validate(&self) -> Result<(), String> {
+        let is_name = |s: &str| {
+            let mut chars = s.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        };
+        if !is_name(&self.into) {
+            return Err(format!("`into: {}` is not a stream's name", self.into));
+        }
+        let empty = match &self.value {
+            SampleValue::One(expr) => expr.trim().is_empty(),
+            SampleValue::Members(members) => {
+                members.is_empty() || members.values().any(|e| e.trim().is_empty())
+            }
+        };
+        if empty {
+            return Err(format!(
+                "the sample into `{}` has an empty `value`",
+                self.into
+            ));
+        }
+        if self.every.trim().is_empty() {
+            return Err(format!(
+                "the sample into `{}` has an empty `every`",
+                self.into
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn default_continue_if_each() -> Vec<ScopeLevel> {
     // SRD-101 — a `continue_if` gate defaults to halting the enclosing
     // SCENARIO sweep (the comprehension loop it rides), NOT the declaring
@@ -1186,6 +1254,10 @@ pub struct WorkloadPhase {
     /// with its effect.
     #[serde(default)]
     pub stop_when: Vec<StopConditionSpec>,
+    /// SRD-128 — the samples this phase takes: values its supervisor
+    /// appends to polydat streams on a step, for its stop rules to read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub samples: Vec<SampleSpec>,
     /// SRD-83 §throttle — adaptive backpressure governor: keep the
     /// windowed attempt-failure fraction under a bound by walking a
     /// dynamic control (`concurrency`/`rate`) down under overload and

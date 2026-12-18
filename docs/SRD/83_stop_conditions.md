@@ -355,6 +355,13 @@ Reconciling the landed SRD-82 work:
 
 ## Part 7 — Configuration surface
 
+> **Amended by [SRD-128](128_stream_samples_and_stop_rule_reads.md)
+> (2026-12-18).** A predicate reads its phase's scope by polydat's rule
+> for a module under a scope, and `{name}` resolves nearest scope
+> first. A phase's `samples:` appends a value to a polydat stream on a
+> step, for its predicates to read. A predicate that does not build
+> fails its phase; it is not dropped.
+
 ```yaml
 phases:
   query_sweep:

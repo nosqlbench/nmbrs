@@ -1802,6 +1802,7 @@ mod tests {
                 error_rate_max: None,
                 timeout: None,
                 stop_when: Vec::new(),
+                samples: Vec::new(),
                 throttle: None,
                 tags: None,
                 ops: vec![
@@ -1860,6 +1861,7 @@ mod tests {
                 error_rate_max: None,
                 timeout: None,
                 stop_when: Vec::new(),
+                samples: Vec::new(),
                 throttle: None,
                 tags: None,
                 ops: vec![ParsedOp::simple("only", "noop")],
@@ -1909,6 +1911,7 @@ mod tests {
                 error_rate_max: None,
                 timeout: None,
                 stop_when: Vec::new(),
+                samples: Vec::new(),
                 throttle: None,
                 tags: None,
                 ops: vec![ParsedOp::simple("foo", "noop")],

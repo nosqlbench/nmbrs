@@ -259,6 +259,7 @@ mod tests {
                 target: crate::stop_conditions::StopScope::Workload,
                 cancel_ops: false,
             }],
+            &Default::default(),
         )
         .expect("build set");
         let shell = WorkloadShell::new(set);
@@ -300,6 +301,7 @@ mod tests {
                 target: crate::stop_conditions::StopScope::Workload,
                 cancel_ops: false,
             }],
+            &Default::default(),
         )
         .expect("build set");
         let shell = WorkloadShell::new(set);

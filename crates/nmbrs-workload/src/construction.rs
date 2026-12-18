@@ -205,6 +205,7 @@ pub static OP: OpNode = OpNode;
 pub static POLL: PollNode = PollNode;
 pub static SCENARIO: ScenarioNode = ScenarioNode;
 pub static STOP_WHEN: StopWhenNode = StopWhenNode;
+pub static SAMPLE: SampleNode = SampleNode;
 pub static METRIC: MetricNode = MetricNode;
 pub static ABSTRACT: AbstractNode = AbstractNode;
 pub static EVALUATIONS: EvaluationsNode = EvaluationsNode;
@@ -231,6 +232,7 @@ pub static ALL_NODES: &[&dyn EnumerableNode] = &[
     &POLL,
     &SCENARIO,
     &STOP_WHEN,
+    &SAMPLE,
     &METRIC,
     &ABSTRACT,
     &EVALUATIONS,
@@ -315,6 +317,11 @@ pub static PHASE_ELEMENTS: &[ElementSpec] = &[
         "stop_when",
         &[Form::ListOf(&STOP_WHEN)],
         "SRD-83 stop conditions",
+    ),
+    el(
+        "samples",
+        &[Form::ListOf(&SAMPLE)],
+        "SRD-128 samples appended to a polydat stream on a step",
     ),
     el(
         "throttle",
@@ -698,6 +705,27 @@ pub static STOP_WHEN_ELEMENTS: &[ElementSpec] = &[
         &[Form::Str],
         "ACTION target scope — where the effect lands",
     ),
+];
+
+pub static SAMPLE_ELEMENTS: &[ElementSpec] = &[
+    ElementSpec {
+        name: "into",
+        forms: &[Form::Str],
+        required: true,
+        doc: "the polydat stream the sample is appended to",
+    },
+    ElementSpec {
+        name: "value",
+        forms: &[Form::GkExpr, Form::MapOf(&Form::GkExpr)],
+        required: true,
+        doc: "what is appended: one expression, or one per member of a record stream",
+    },
+    ElementSpec {
+        name: "every",
+        forms: &[Form::Duration, Form::ParamRef],
+        required: true,
+        doc: "the step between samples",
+    },
 ];
 
 pub static METRIC_ELEMENTS: &[ElementSpec] = &[
@@ -1088,6 +1116,12 @@ simple_node!(
     "stop_when",
     "SRD-83 stop condition",
     STOP_WHEN_ELEMENTS
+);
+simple_node!(
+    SampleNode,
+    "sample",
+    "SRD-128 sample appended to a stream on a step",
+    SAMPLE_ELEMENTS
 );
 simple_node!(
     MetricNode,
@@ -1583,6 +1617,13 @@ mod tests {
             assert!(
                 STOP_WHEN_ELEMENTS.iter().any(|e| e.name == *f),
                 "STOP_WHEN_ELEMENTS missing struct field '{f}'"
+            );
+        }
+        let probed = fields_of::<crate::model::SampleSpec>().expect("SampleSpec is a serde struct");
+        for f in probed {
+            assert!(
+                SAMPLE_ELEMENTS.iter().any(|e| e.name == *f),
+                "SAMPLE_ELEMENTS missing struct field '{f}'"
             );
         }
         let probed =

@@ -1,0 +1,205 @@
+#!/usr/bin/env nmbrs
+# stream_samples.yaml — a phase that runs until its own rate is steady
+# (SRD-128).
+#
+# The rule that says "steady" is the workload's, written in polydat:
+# `steady.polydat`, beside this file. nmbrs does the host's part. A
+# phase's `samples:` appends one value to a polydat stream on every
+# step, and the phase's stop rules read the stream:
+#
+#   samples:
+#     - into: rates          a stream in the phase's scope
+#       value: '<expr>'      what is appended, in a stop rule's vocabulary
+#       every: 50ms          the step
+#
+# The phase's supervisor takes the samples, so no op is involved and
+# sampling does not depend on the phase's rate. A sample that is due is
+# appended before the rules of the same turn are evaluated.
+#
+# Where the stream is declared decides how long it lives:
+#
+#   default       the phase declares it, so each iteration cell starts
+#                 with an empty one. `{window}` in the rule is the
+#                 cell's value.
+#   across_phases the workload root declares it, so a later phase reads
+#                 what an earlier one appended.
+#
+# A fold over a stream is carried across appends where the stream is
+# declared; `carried` stops on one.
+#
+# What cannot be built fails the phase before it runs an op: a rule
+# polydat refuses, a sample into no stream, a value of the wrong type,
+# a stream nothing can feed. The last four scenarios show each.
+#
+#   nmbrs run workload=stream_samples.yaml
+#   nmbrs run workload=stream_samples.yaml scenario=across_phases
+
+params:
+  adapter: testkit
+  windows: "6, 8"
+
+bindings: |
+  shared seen: stream(f64, keep: 16) := []
+
+scenarios:
+  default:
+    - for: "window in windows"
+      phases: [settle]
+  across_phases:
+    - fill
+    - read
+  carried:
+    - carried_total
+  bad_rule:
+    - rule_does_not_build
+  no_stream:
+    - sample_into_nothing
+  wrong_type:
+    - sample_of_wrong_type
+  unfed_stream:
+    - stream_nothing_feeds
+
+phases:
+  # The mean rate so far, sampled every 50 ms. The phase would run for
+  # 30 s; it stops when the last `window` samples agree within 10%.
+  settle:
+    cycles: 6000
+    rate: 200
+    concurrency: 2
+    bindings: |
+      shared rates: stream(f64, keep: 20) := []
+    samples:
+      - into: rates
+        value: 'to_f64(cycles_total) * 1000.0 / to_f64(elapsed_ms)'
+        every: 50ms
+    stop_when:
+      - when: 'steady(rates, {window}, 0.10)'
+        effect: stop
+    ops:
+      q:
+        stmt: "SELECT 1;"
+
+  # Samples into the workload root's stream until it keeps four.
+  fill:
+    cycles: 6000
+    rate: 200
+    samples:
+      - into: seen
+        value: 'to_f64(cycles_total)'
+        every: 50ms
+    stop_when:
+      - when: 'vec_len(seen) >= 4'
+        effect: stop
+    ops:
+      q:
+        stmt: "SELECT 1;"
+
+  # Reads what `fill` appended: the rule holds from the first turn.
+  read:
+    cycles: 6000
+    rate: 200
+    stop_when:
+      - when: 'vec_len(seen) >= 4'
+        effect: stop
+    ops:
+      q:
+        stmt: "SELECT 1;"
+
+  # `total` is a fold carried across appends, declared with its stream.
+  carried_total:
+    cycles: 6000
+    rate: 200
+    bindings: |
+      shared counts: stream(f64, keep: 8) := []
+      total := fold(for c in counts, f64_add(_, _), 0.0)
+    samples:
+      - into: counts
+        value: 'to_f64(cycles_total)'
+        every: 50ms
+    stop_when:
+      - when: 'total > 100.0'
+        effect: stop
+    ops:
+      q:
+        stmt: "SELECT 1;"
+
+  # A rule that does not build fails its phase. It does not run with no
+  # rule.
+  rule_does_not_build:
+    cycles: 50
+    stop_when:
+      - when: 'no_such_name > 1'
+    ops:
+      q:
+        stmt: "SELECT 1;"
+
+  sample_into_nothing:
+    cycles: 50
+    samples:
+      - into: nowhere
+        value: '1.0'
+        every: 50ms
+    ops:
+      q:
+        stmt: "SELECT 1;"
+
+  # `cycles_total` is a u64 and the stream's elements are f64.
+  sample_of_wrong_type:
+    cycles: 50
+    samples:
+      - into: seen
+        value: 'cycles_total'
+        every: 50ms
+    ops:
+      q:
+        stmt: "SELECT 1;"
+
+  # An `extern` stream is an input of a fiber's own kernel, and nothing
+  # appends to it.
+  stream_nothing_feeds:
+    cycles: 50
+    bindings: |
+      extern local: stream(f64, keep: 4)
+    ops:
+      q:
+        stmt: "SELECT 1;"
+
+# Each cell stops long before its 6000 cycles.
+#@ case each_cell_stops_when_its_rate_is_steady
+#@   run
+#@   expect 2 completed, 0 failed, 0 not run
+#@   metric cycles_total{phase="settle"}
+#@     at-least 1
+#@     at-most 3000
+#@     series each
+#
+# `read` trips on what `fill` appended, before it has run 600 cycles.
+#@ case a_later_phase_reads_the_root_stream
+#@   run scenario=across_phases
+#@   expect 2 completed, 0 failed, 0 not run
+#@   metric cycles_total{phase="read"}
+#@     at-most 600
+#@     series one
+#
+#@ case a_carried_fold_stops_the_phase
+#@   run scenario=carried
+#@   expect 1 completed, 0 failed
+#@   metric cycles_total{phase="carried_total"}
+#@     at-most 3000
+#@     series one
+#
+#@ case a_rule_that_does_not_build_fails_the_phase
+#@   run scenario=bad_rule
+#@   expect-fail stop condition 0 predicate `no_such_name > 1`
+#
+#@ case a_sample_into_no_stream_fails_the_phase
+#@   run scenario=no_stream
+#@   expect-fail `nowhere` is no stream the phase can append to
+#
+#@ case a_sample_of_the_wrong_type_fails_the_phase
+#@   run scenario=wrong_type
+#@   expect-fail the stream's elements are of type f64, and `cycles_total` is u64
+#
+#@ case a_stream_nothing_feeds_fails_the_phase
+#@   run scenario=unfed_stream
+#@   expect-fail stream `local` is declared `extern`

@@ -1,0 +1,135 @@
+#!/usr/bin/env nmbrs
+# stop_rule_scope.yaml — what a stop rule reads from its phase's scope
+# (SRD-128 §1, §2).
+#
+# A stop rule is a polydat module built under its phase's scope, so it
+# reads what a binding of the phase would read. Each scenario holds one
+# name a rule reads:
+#
+#   root_binding     a workload binding no op of the phase mentions.
+#   cell_placeholder `{dataset}` where the phase binds `dataset` from
+#                    its iteration cell and a param has the same name.
+#                    The phase's binding is the nearer scope, as it is
+#                    for the op's `{dataset}`.
+#   cell_name        the same binding by its bare name.
+#   derived          a workload binding computed from a stream, read as
+#                    the phase computes it on each turn.
+#
+#   nmbrs run workload=stop_rule_scope.yaml scenario=cell_placeholder
+
+params:
+  adapter: testkit
+  dataset: example
+  names: "alpha, beta"
+
+bindings: |
+  shared seen: stream(f64, keep: 8) := []
+  kept := vec_len(seen)
+  floor := 5
+
+scenarios:
+  default:
+    - scenario: cell_placeholder
+  root_binding:
+    - reads_root
+  cell_placeholder:
+    - for: "src in names"
+      phases: [by_placeholder]
+  cell_name:
+    - for: "src in names"
+      phases: [by_name]
+  derived:
+    - reads_derived
+
+phases:
+  # `floor` is the workload's, and no op here reads it.
+  reads_root:
+    cycles: 4000
+    rate: 400
+    stop_when:
+      - when: 'cycles_total >= floor'
+        effect: stop
+    ops:
+      q:
+        stmt: "SELECT 1;"
+
+  # The rule holds in the `alpha` cell only: `{dataset}` is the cell's
+  # `alpha`, not the param's `example`.
+  by_placeholder:
+    cycles: 400
+    rate: 400
+    bindings: |
+      const dataset := src
+    stop_when:
+      - when: 'cycles_total >= 5 && "{dataset}" == "alpha"'
+        effect: stop
+    ops:
+      q:
+        stmt: "SELECT '{dataset}';"
+
+  by_name:
+    cycles: 400
+    rate: 400
+    bindings: |
+      const dataset := src
+    stop_when:
+      - when: 'cycles_total >= 5 && dataset == "alpha"'
+        effect: stop
+    ops:
+      q:
+        stmt: "SELECT '{dataset}';"
+
+  # `kept` is computed from the stream this phase samples into. The
+  # rule holds once three samples are kept.
+  reads_derived:
+    cycles: 4000
+    rate: 400
+    samples:
+      - into: seen
+        value: 'to_f64(cycles_total)'
+        every: 50ms
+    stop_when:
+      - when: 'kept >= 3'
+        effect: stop
+    ops:
+      q:
+        stmt: "SELECT 1;"
+
+#@ case a_rule_reads_a_workload_binding_no_op_mentions
+#@   run scenario=root_binding
+#@   expect 1 completed, 0 failed
+#@   metric cycles_total{phase="reads_root"}
+#@     at-least 5
+#@     at-most 2000
+#@     series one
+#
+# The alpha cell stops near 5 cycles and the beta cell runs its 400.
+# The store's last sample of a phase can trail its final count, so the
+# beta cell is held to a floor well above where alpha stops.
+#@ case a_placeholder_is_the_phases_binding_not_the_param
+#@   run scenario=cell_placeholder
+#@   expect 2 completed, 0 failed
+#@   metric cycles_total{phase="by_placeholder",src="alpha"}
+#@     at-most 200
+#@     series one
+#@   metric cycles_total{phase="by_placeholder",src="beta"}
+#@     at-least 300
+#@     series one
+#
+#@ case a_bare_name_is_the_phases_binding
+#@   run scenario=cell_name
+#@   expect 2 completed, 0 failed
+#@   metric cycles_total{phase="by_name",src="alpha"}
+#@     at-most 200
+#@     series one
+#@   metric cycles_total{phase="by_name",src="beta"}
+#@     at-least 300
+#@     series one
+#
+#@ case a_binding_computed_from_a_stream_is_current
+#@   run scenario=derived
+#@   expect 1 completed, 0 failed
+#@   metric cycles_total{phase="reads_derived"}
+#@     at-least 1
+#@     at-most 2000
+#@     series one

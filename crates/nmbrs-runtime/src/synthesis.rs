@@ -266,6 +266,20 @@ impl OpBuilder {
     /// stanza boundaries) can re-apply them — otherwise the
     /// blanket "reset all non-coord inputs" pass would clobber
     /// the iteration's bound values.
+    /// Bind a fiber's main kernel once, as [`Self::create_fiber_builder`]
+    /// will for every fiber, and report what that bind refuses: a scope
+    /// value its slot cannot take, a value polydat refuses while
+    /// binding. The executor calls this before a phase starts, so a
+    /// phase whose fibers cannot be made fails as a configuration error
+    /// and no fiber panics on it (SRD-128 §6).
+    pub fn check_fiber_bind(&self) -> Result<(), String> {
+        let parent = &self.source_kernel;
+        let bindings = try_scope_bindings(parent.program(), &self.scope_values)?;
+        polydat::kernel::bind_under(parent.kernel(), parent.image().clone(), &bindings)
+            .map(|_| ())
+            .map_err(|e| format!("a fiber's main kernel failed to bind: {e}"))
+    }
+
     pub fn create_fiber_builder(&self) -> FiberBuilder {
         // The fiber's main kernel is bound under the activity's source
         // kernel: cells, transit cells, and value-copy bindings flow in
@@ -298,28 +312,38 @@ fn takes_scope_value(program: &PolydatProgram, name: &str) -> bool {
 /// The scope values a kernel of `program` takes, as the `iter_bindings`
 /// its binder writes before the kernel's consts are initialized: each
 /// value converted to its slot's declared type, skipping the values
-/// `program` has no (non-coordinate) input for.
-///
-/// # Panics
-/// On a scope value its slot's type cannot take, converted or not: a
-/// fail-loud condition, since it would otherwise corrupt every read.
-fn scope_bindings(
+/// `program` has no (non-coordinate) input for. A value its slot's type
+/// cannot take, converted or not, is an error.
+fn try_scope_bindings(
     program: &PolydatProgram,
     scope_values: &[(String, Value)],
-) -> Vec<(String, Value)> {
+) -> Result<Vec<(String, Value)>, String> {
     scope_values
         .iter()
         .filter(|(name, _)| takes_scope_value(program, name))
         .map(|(name, value)| {
             let value = match program.input_port_type(name) {
-                Some(port) => polydat::convert::to_port(value.clone(), port).unwrap_or_else(|e| {
-                    panic!("scope value '{name}' failed typed write at scope-init: {e}")
-                }),
+                Some(port) => polydat::convert::to_port(value.clone(), port).map_err(|e| {
+                    format!("scope value '{name}' failed typed write at scope-init: {e}")
+                })?,
                 None => value.clone(),
             };
-            (name.clone(), value)
+            Ok((name.clone(), value))
         })
         .collect()
+}
+
+/// [`try_scope_bindings`] for a fiber, whose phase was checked by
+/// [`OpBuilder::check_fiber_bind`] before it started.
+///
+/// # Panics
+/// On a scope value its slot's type cannot take, which that check
+/// refuses first: a bug.
+fn scope_bindings(
+    program: &PolydatProgram,
+    scope_values: &[(String, Value)],
+) -> Vec<(String, Value)> {
+    try_scope_bindings(program, scope_values).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Per-fiber op builder. Owns its own kernels.
