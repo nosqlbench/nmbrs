@@ -25,7 +25,7 @@ engine-scylla = ["dep:scylla", "dep:uuid"]
 # and `adapter=cassandra` in inventory; contributes the alias
 # entry with `default_rank: 100` so it wins over scylla when
 # both engines are linked.
-engine-cassandra-cpp = ["dep:cassandra-cpp", "dep:cassandra-cpp-sys", "dep:uuid"]
+engine-cassandra-cpp = ["dep:cassandra-cpp", "dep:cassandra-cpp-sys", "dep:uuid", "dep:rand"]
 
 # Convenience: enable both engines in one binary. Pick at
 # runtime via `cqldriver=scylla` / `cqldriver=cassandra-cpp`,
@@ -51,14 +51,13 @@ inventory = "0.3"
 # bits from a u64 seed — see common/nodes.rs.
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
-# Per-execute RNG for sparse-tracing probability rolls. Using
-# `rand::random::<f64>()` per call — thread-local PRNG, no
-# contention across fibers, fine for "sample at this rate"
-# semantics. Not cryptographic.
-rand = "0.10"
-
 # Engine-specific deps. Optional + feature-gated so the default
 # build (scylla only) needs no C++ toolchain.
+# Per-execute RNG for the cassandra-cpp engine's sparse-tracing
+# probability rolls. Using `rand::random::<f64>()` per call —
+# thread-local PRNG, no contention across fibers, fine for "sample
+# at this rate" semantics. Not cryptographic.
+rand = { version = "0.10", optional = true }
 scylla = { version = "1.6", optional = true }
 uuid = { version = "1", optional = true }
 # Vendored — the upstream cassandra-cpp 3.0.2 wrapper does not
