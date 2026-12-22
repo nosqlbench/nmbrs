@@ -110,6 +110,28 @@ fn the_sampler_records_its_new_categories() {
     assert!(!ram.contains("sysmon_ram_util{"), "{ram}");
 }
 
+/// The sampler's families that have a sample in every window for each
+/// subject they are labelled by. The CPU and process families have one
+/// series each on any host, nine together; the device families add one
+/// per disk and interface. `sysmon_cpu_core_max` is left out: its series
+/// is the busiest core's, which changes from window to window.
+#[cfg(target_os = "linux")]
+const STEADY_FAMILIES: &[&str] = &[
+    "sysmon_cpu_util",
+    "sysmon_cpu_core_p25",
+    "sysmon_cpu_core_p50",
+    "sysmon_cpu_core_p75",
+    "sysmon_proc_cpu_cores",
+    "sysmon_proc_rss_bytes",
+    "sysmon_proc_threads",
+    "sysmon_proc_read_bytes_per_s",
+    "sysmon_proc_write_bytes_per_s",
+    "sysmon_io_read_bytes_per_s",
+    "sysmon_io_write_bytes_per_s",
+    "sysmon_net_rx_bytes_per_s",
+    "sysmon_net_tx_bytes_per_s",
+];
+
 /// Every series of the sampler keeps every stored window, however many
 /// series there are: a tick closes a window for each at once, and none
 /// is dropped for being past a delivery capacity (SRD-42). The interval
@@ -128,16 +150,20 @@ fn every_series_of_the_sampler_keeps_every_window() {
     assert!(printed.contains("every 250ms"), "{printed}");
 
     let conn = rusqlite::Connection::open(dir.join("sessions/s/metrics.db")).expect("open store");
+    let families = STEADY_FAMILIES
+        .iter()
+        .map(|family| format!("'{family}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT name.value, sv.instance_id, COUNT(*) \
              FROM sample_value sv \
              JOIN instance_label name \
                ON name.instance_id = sv.instance_id AND name.key = '__name__' \
-             WHERE name.value IN ('sysmon_cpu_util', 'sysmon_net_rx_bytes_per_s', \
-                                  'sysmon_io_read_bytes_per_s', 'sysmon_proc_rss_bytes') \
-             GROUP BY 1, 2",
-        )
+             WHERE name.value IN ({families}) \
+             GROUP BY 1, 2"
+        ))
         .expect("prepare");
     let series: Vec<(String, i64, i64)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -145,7 +171,8 @@ fn every_series_of_the_sampler_keeps_every_window() {
         .map(|r| r.expect("row"))
         .collect();
     // More series than the default delivery capacity of eight, or the
-    // test would not tell a dropped window from a kept one.
+    // test would not tell a dropped window from a kept one. The CPU and
+    // process families alone are nine, on a host with any devices.
     assert!(series.len() > 8, "{series:?}");
     let windows = series
         .iter()
