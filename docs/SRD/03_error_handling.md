@@ -79,6 +79,56 @@ errors="Timeout:retry,warn;Auth.*:stop;.*:warn,count"
 errors="HttpStatus404:ignore;HttpStatus503:retry,warn;.*:warn,count"
 ```
 
+### A phase's `errors:`
+
+*Amended 2026-12-22 ([issue #7](https://github.com/nosqlbench/nmbrs/issues/7)).
+Owner: `nmbrs_runtime::phase_errors`.*
+
+The session's spec is the `errors` param, `.*:warn,stop` when none is
+given. A phase takes its spec from the first of these that applies:
+
+1. **Its own `errors:`.** The text is filled as the phase's other
+   fields are: a `{name}` is the phase scope's name, nearest scope
+   first (the phase's bindings, the iteration variables and enclosing
+   scopes, then the workload's params; SRD-128 §2). A brace that holds
+   anything but one name, such as a regex quantifier `\d{2}`, is left
+   as written.
+2. **The `errors` of the nearest enclosing scope.** A scenario node's
+   `set: { errors: ... }` gives the spec to the phases beneath it that
+   declare none.
+3. **The session's `errors`.**
+
+```yaml
+params:
+  probe_errors: ".*:warn,stop"
+phases:
+  probe:
+    errors: "{probe_errors}"
+```
+
+A spec is never replaced by a default:
+
+- The session's `errors`, and a phase's `errors:` with nothing to
+  fill, are parsed before any phase runs. One the router does not
+  read is refused.
+- A phase's `errors:` with a placeholder is parsed when the phase
+  resolves it. One that is no error spec fails the phase before it
+  runs an op, and the reason gives the text as written and as
+  resolved. A placeholder nothing answers is refused this way too.
+- A `{param}` in a phase's `errors:` is a reference to that param for
+  the unused-param check.
+
+`--force-retry-failed` (SRD-44) puts `.*:retry,warn` ahead of the spec
+of every phase, whichever of the three it came from.
+
+Before this amendment a phase's `errors:` was used as written. A
+placeholder in it was text the router could not read, the parse error
+was dropped, and the phase ran under stop-on-anything. A scope's
+`errors` was not read at all, and `--force-retry-failed` did not reach
+a phase that declared its own `errors:`.
+
+Example: `controls/phase_errors.yaml`.
+
 ---
 
 ## Retry Semantics

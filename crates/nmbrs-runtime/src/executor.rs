@@ -174,7 +174,11 @@ pub struct ExecCtx {
     pub seq_type: SequencerType,
     pub concurrency: usize,
     pub rate: Option<f64>,
+    /// The session's error spec, without the forced-retry rule.
     pub error_spec: String,
+    /// `--force-retry-failed`: every phase's error spec is led by
+    /// [`crate::phase_errors::FORCED_RETRY_RULE`] (SRD-44).
+    pub force_retry_failed: bool,
     /// Workload-root total-attempts budget (the `tries` param). Each phase
     /// resolves its effective budget as its own `tries:` over this; ops may
     /// override with their own `tries:` field. `None` = no budget anywhere →
@@ -4652,6 +4656,13 @@ async fn run_phase_inner(
                     }
                 }
             }
+            // The phase's error spec reads its scope too (SRD-03 §"A
+            // phase's `errors:`").
+            for name in crate::phase_errors::scope_reads(phase.errors.as_deref()) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
             names.sort();
             names
         };
@@ -5889,16 +5900,30 @@ async fn run_phase_inner(
         options
     };
 
+    // SRD-03 §"A phase's `errors:`" — the phase's error spec is filled
+    // as its other fields are, and one that is no error spec fails the
+    // phase before it runs an op.
+    let phase_error_spec = match crate::phase_errors::resolve(
+        phase.errors.as_deref(),
+        Some(activation_scope.as_ref()),
+        &ctx.error_spec,
+        ctx.force_retry_failed,
+        &fill,
+    ) {
+        Ok(spec) => spec,
+        Err(e) => {
+            return crate::phase_outcome::Outcome::failed()
+                .with_reason(format!("phase '{phase_name}': {e}"));
+        }
+    };
+
     let config = ActivityConfig {
         name: activity_name,
         cycles: phase_cycles,
         concurrency: phase_concurrency,
         rate: phase_rate.or(ctx.rate),
         sequencer: ctx.seq_type,
-        error_spec: phase
-            .errors
-            .clone()
-            .unwrap_or_else(|| ctx.error_spec.clone()),
+        error_spec: phase_error_spec,
         error_rate_max: phase.error_rate_max.or(ctx.error_rate_max),
         // SRD-83 §throttle — normalized spec (`true` → defaults,
         // `false` → None); the drain loop builds the governor from it

@@ -148,7 +148,7 @@ nmbrs run workload=<file> [parameters...]
 | `tags=` | all ops | Tag filter (e.g., `block:main`) |
 | `seq=` | `bucket` | Sequencer: `bucket`, `interval`, `concat` |
 | `format=` | `stmt` | Output: `stmt`, `json`, `csv`, `assignments` |
-| `errors=` | `.*:warn,counter` | Error handler spec |
+| `errors=` | `.*:warn,stop` | Error handler spec |
 | `filename=` | `stdout` | Output file (or `stdout`) |
 | `watch=` | (off) | Phase-end re-render triggers — see [Watch Triggers](#watch-triggers) |
 
@@ -280,10 +280,10 @@ Both can be combined. The tighter limit wins.
 Configure how errors are handled:
 
 ```
-# Stop on any error (default for production)
-nmbrs run workload=w.yaml errors=".*:stop"
+# Warn and stop on any error (the default)
+nmbrs run workload=w.yaml errors=".*:warn,stop"
 
-# Warn and count (default)
+# Warn and count, and go on
 nmbrs run workload=w.yaml errors=".*:warn,counter"
 
 # Retry timeouts, stop on everything else
@@ -292,6 +292,32 @@ nmbrs run workload=w.yaml errors="Timeout:retry,warn;.*:stop"
 
 Handler modes: `stop`, `warn`, `error`, `ignore`, `retry`, `counter`.
 Comma-separated modes execute in chain order.
+
+A phase can have its own policy, and a param can hold it:
+
+```yaml
+params:
+  probe_errors: ".*:warn,stop"
+scenarios:
+  default:
+    - probe
+  lenient:
+    - set: { errors: "Timeout:warn,counter;.*:warn,stop" }
+      phases: [load]
+phases:
+  probe:
+    errors: "{probe_errors}"
+  load: {}
+```
+
+- A `{name}` in a phase's `errors:` is filled from the phase's scope,
+  so `probe_errors=...` on the command line changes the probe's policy.
+- A phase with no `errors:` takes the `errors` a scenario's `set:`
+  gives the phases beneath it, and the session's `errors` otherwise.
+- A policy that does not parse is refused. It is never replaced by a
+  default.
+
+The example is `controls/phase_errors.yaml`.
 
 ---
 

@@ -1,0 +1,93 @@
+#!/usr/bin/env nmbrs
+# phase_errors.yaml — where a phase's error spec comes from
+# (SRD-03 §"A phase's `errors:`").
+#
+# One probe phase runs under different error policies. About one op in
+# twenty fails with a `Timeout`. Under `.*:warn,stop` the probe stops at
+# the first; under `Timeout:warn,count;.*:warn,stop` it counts them and
+# runs its 200 cycles.
+#
+#   from_param   the phase's `errors:` is `{probe_errors}`, a param.
+#   from_scope   the phase declares no `errors:` and takes the `errors`
+#                a scenario's `set:` gives the phases beneath it.
+#   strict       the same phase with no scope around it: the session's
+#                `errors`, which stops at the first error.
+#   unreadable   a spec that resolves to text the router does not read
+#                fails the phase before it runs an op.
+#
+#   nmbrs run workload=phase_errors.yaml scenario=from_param
+#   nmbrs run workload=phase_errors.yaml scenario=from_param \
+#       'probe_errors=.*:warn,stop'
+
+params:
+  adapter: testkit
+  errors: ".*:warn,stop"
+  probe_errors: "Timeout:warn,count;.*:warn,stop"
+  no_spec: "Timeout:explode"
+
+scenarios:
+  default:
+    - scenario: from_param
+  from_param:
+    - by_param
+  from_scope:
+    - set: { errors: "Timeout:warn,count;.*:warn,stop" }
+      phases: [inherits]
+  strict:
+    - inherits
+  unreadable:
+    - by_bad_param
+
+phases:
+  by_param:
+    cycles: 200
+    errors: "{probe_errors}"
+    ops:
+      q:
+        stmt: "SELECT 1;"
+        result-error-rate: 0.05
+        result-error-name: Timeout
+
+  inherits:
+    cycles: 200
+    ops:
+      q:
+        stmt: "SELECT 1;"
+        result-error-rate: 0.05
+        result-error-name: Timeout
+
+  by_bad_param:
+    cycles: 200
+    errors: "{no_spec}"
+    ops:
+      q:
+        stmt: "SELECT 1;"
+
+# The store's last sample of a phase can trail its final count, so a
+# phase that ran through is held to a floor well above where the strict
+# policy stops it.
+#@ case a_placeholder_is_filled_from_a_param
+#@   run scenario=from_param
+#@   expect 1 completed, 0 failed
+#@   metric cycles_total{phase="by_param"}
+#@     at-least 150
+#@     series one
+#
+#@ case the_param_is_overridden_on_the_command_line
+#@   run scenario=from_param probe_errors=.*:warn,stop
+#@   expect-fail stopped by error handler: .Timeout.
+#
+#@ case a_scope_sets_the_spec_of_the_phases_beneath_it
+#@   run scenario=from_scope
+#@   expect 1 completed, 0 failed
+#@   metric cycles_total{phase="inherits"}
+#@     at-least 150
+#@     series one
+#
+#@ case a_phase_with_no_scope_around_it_takes_the_sessions
+#@   run scenario=strict
+#@   expect-fail stopped by error handler: .Timeout.
+#
+#@ case a_spec_the_router_does_not_read_fails_the_phase
+#@   run scenario=unreadable
+#@   expect-fail resolved: "Timeout:explode". is not an error spec: unknown error handler: 'explode'

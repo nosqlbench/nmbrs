@@ -118,6 +118,8 @@ pub(crate) mod params;
 /// external view (plot image, report html) up-to-date as the
 /// run progresses.
 pub mod phase_end_triggers;
+/// The error spec a phase runs under (SRD-03 §"A phase's `errors:`").
+pub mod phase_errors;
 pub(crate) mod phase_filter;
 /// SRD-76 phase outcome disposition (structured
 /// per-phase status + error list).

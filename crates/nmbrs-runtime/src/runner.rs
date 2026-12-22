@@ -1905,10 +1905,12 @@ async fn run_execution(
         .get("seq")
         .map(|s| SequencerType::parse(s).unwrap_or(SequencerType::Bucket))
         .unwrap_or(SequencerType::Bucket);
-    let mut error_spec = merged_params
-        .get("errors")
+    let error_spec = merged_params
+        .get(crate::phase_errors::ERRORS_PARAM)
         .cloned()
-        .unwrap_or_else(|| ".*:warn,stop".to_string());
+        .unwrap_or_else(|| crate::phase_errors::DEFAULT_SPEC.to_string());
+    crate::phase_errors::check(&error_spec)
+        .map_err(|e| format!("errors=\"{error_spec}\" is not an error spec: {e}"))?;
     // `error_rate_max` — the OPT-IN session-wide error-rate circuit
     // breaker. When set, a phase fails once >this share of its ops error
     // (after a 50-op floor); per-phase `error_rate_max:` overrides it.
@@ -1944,10 +1946,10 @@ async fn run_execution(
         nmbrs_workload::boolean::parse_bool("force_retry_failed", s)
     })? || args.iter().any(|a| a == "--force-retry-failed");
     if force_retry_failed {
-        error_spec = format!(".*:retry,warn;{error_spec}");
         crate::diag!(
             crate::observer::LogLevel::Info,
-            "--force-retry-failed: errors cascade prefixed with '.*:retry,warn'"
+            "--force-retry-failed: every phase's errors cascade is prefixed with '{}'",
+            crate::phase_errors::FORCED_RETRY_RULE
         );
     }
 
@@ -2035,6 +2037,23 @@ async fn run_execution(
         }
 
         crate::params::check_param_names(workload.declared_params.iter())?;
+
+        // A phase's `errors:` with nothing to fill is the spec itself,
+        // and is checked before any phase runs. One with a placeholder
+        // is checked when its phase resolves it. Phases are named in
+        // sorted order, so two runs name the same one.
+        let mut declared_specs: Vec<(&String, &String)> = workload
+            .phases
+            .iter()
+            .filter_map(|(name, phase)| phase.errors.as_ref().map(|spec| (name, spec)))
+            .filter(|(_, spec)| crate::phase_errors::scope_reads(Some(spec.as_str())).is_empty())
+            .collect();
+        declared_specs.sort_unstable();
+        for (name, spec) in declared_specs {
+            crate::phase_errors::check(spec).map_err(|e| {
+                format!("phase '{name}': `errors: \"{spec}\"` is not an error spec: {e}")
+            })?;
+        }
 
         let referenced = collect_param_references(&workload);
         let adapter_params: std::collections::HashSet<&'static str> =
@@ -3554,9 +3573,15 @@ async fn run_execution(
         // SRD-82 — the session root error policy. Every shell resolves
         // its own from this (inherit or derive); equal configs share
         // one instance, parsed once per session.
-        let root_error_policy = crate::error_policy::ErrorPolicy::root(
-            crate::error_policy::PolicyConfig::new(error_spec.clone(), error_rate_max),
-        );
+        let root_error_policy =
+            crate::error_policy::ErrorPolicy::root(crate::error_policy::PolicyConfig::new(
+                if force_retry_failed {
+                    crate::phase_errors::with_forced_retry(&error_spec)
+                } else {
+                    error_spec.clone()
+                },
+                error_rate_max,
+            ));
         // SRD-83 — build the workload execution shell (SRD-82's
         // outermost shell). Its stop conditions are the workload's
         // `stop_when:` declarations whose `each:` names the workload
@@ -3705,6 +3730,7 @@ async fn run_execution(
             concurrency,
             rate,
             error_spec: error_spec.clone(),
+            force_retry_failed,
             tries,
             error_rate_max,
             error_policy: root_error_policy,
@@ -5094,6 +5120,11 @@ fn collect_param_references(workload: &nmbrs_workload::model::Workload) -> Param
         // must count. The poll predicate additionally consumes
         // bare identifiers (params/wires) like `continue_if`.
         if let Some(s) = &phase.rate {
+            scan_param_refs(s, &mut refs);
+        }
+        // A phase's `errors:` is filled from its scope (SRD-03 §"A
+        // phase's `errors:`").
+        if let Some(s) = &phase.errors {
             scan_param_refs(s, &mut refs);
         }
         if let Some(poll) = &phase.poll {

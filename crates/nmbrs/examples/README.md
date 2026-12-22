@@ -82,6 +82,7 @@ runnable, but the per-theme demos above them are the better starting point.
 - `phase_poll_smoke` — SRD-75 phase-poll (needs a backend)
 - `op_result_verification` — an op's `verify:` checks pass on a response and fail on none; a block that is not a list is refused
 - `stop_conditions_coverage` — SRD-83 stop-condition matrix *(fixture)*
+- `phase_errors` — where a phase's error spec comes from: a `{param}` in its `errors:`, the `errors` a scenario's `set:` gives the phases beneath it, the session's otherwise; a spec the router does not read fails the phase
 - `phase_goal` — a phase that runs until its goal holds: a stop rule with `effect: complete` is the phase's natural end, its `cycles:` is a bound, and the outcome records the goal as met or not met
 - `stop_rule_scope` — what a stop rule reads from its phase's scope: a workload binding no op mentions, a placeholder and a bare name bound by the iteration cell, a binding computed from a stream
 - `stream_samples` — a phase that runs until its own rate is steady: `samples:` appends to a polydat stream on a step, and a stop rule from `steady.polydat` reads it; what cannot be built fails the phase
