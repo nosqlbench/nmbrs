@@ -17,10 +17,14 @@
 //! (`docs/guide/releasing.md`). With no bump, `cargo ws publish` asks for
 //! the version, offering the next patch, minor and major versions.
 //! `--dry-run` passes through to `cargo ws publish`, so a rehearsal is
-//! gated the same way.
+//! gated the same way. After a real publish, the task asks crates.io's
+//! index whether every crate is there at the released version
+//! ([`published`]).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+
+mod published;
 
 /// One check of the release gate: what it is called and the cargo
 /// arguments that run it.
@@ -294,7 +298,27 @@ fn release(root: &Path, publish_args: &[String]) -> bool {
     if let Some(home) = physical_cargo_home() {
         command.env("CARGO_HOME", home);
     }
-    succeeds(&mut command)
+    // `cargo ws publish` tells a failed upload from a finished one by
+    // the text `error:` in cargo's output, which colour breaks up. Plain
+    // output lets it stop at the crate that failed.
+    published::plain_output(&mut command);
+    if !succeeds(&mut command) {
+        eprintln!(
+            "cargo ws-release: the publish failed. If the version commit and its tag \
+             were pushed, do not release again: publish the crates crates.io lacks \
+             with `cargo publish -p <crate>`, in dependency order \
+             (docs/guide/releasing.md)"
+        );
+        return false;
+    }
+    // A rehearsal uploads nothing, so there is nothing to look for.
+    if publish_args.iter().any(|arg| arg == "--dry-run") {
+        return true;
+    }
+    // The publish reported success. Ask the registry, which is the only
+    // account of what was published that does not pass through a tool's
+    // reading of another tool's output.
+    published::verify(root, &root.join(PACKAGING_TARGET_DIR))
 }
 
 /// Whether the working tree is one a release can be cut from: on

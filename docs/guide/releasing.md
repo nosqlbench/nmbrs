@@ -117,11 +117,29 @@ what was checked is exactly what is tagged.
      `v<version>`;
    - publishes the crates in dependency order. `xtask` is versioned with
      them and never published.
-3. **If a publish stops** on a crate whose dependency crates.io does not
-   list yet (`failed to select a version for the requirement`), the index
-   has not caught up with the crate published just before it. Wait a
-   minute and publish the rest with `cargo publish -p <crate>`, in
-   dependency order.
+
+   When the publish reports success, the task asks crates.io's index
+   whether every crate under `crates/` is listed at the new version, and
+   fails naming the ones that are not. The publish itself runs with
+   colour off (`NO_COLOR=1`): `cargo ws publish` does not read
+   `cargo publish`'s exit status and looks for the text `error:` in its
+   output, which a colour terminal breaks up, so with colour an upload
+   that failed was reported as published and the run went on.
+3. **If a publish stops, or the check finds a crate missing,** the
+   version commit and its tag are already pushed. Do not run
+   `cargo ws-release` again: it would make another version. Publish what
+   crates.io lacks from the same tree, a crate after the crates it
+   depends on:
+
+   ```sh
+   CARGO_TARGET_DIR=target/packaging-gate cargo publish -p <crate>
+   ```
+
+   A stop on `failed to select a version for the requirement` means a
+   crate this one depends on is not on crates.io at the new version.
+   Either the index has not caught up with a crate published a moment
+   before (wait a minute), or that crate's own upload failed: look for
+   its error above, and publish it first.
 4. **Watch the tag build.** A release starts two runs of the `build`
    workflow: one for the push to `main`, and one for the tag. Only the
    tag's run publishes. If `gh run list` shows no run whose branch is
