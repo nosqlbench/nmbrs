@@ -12,6 +12,8 @@
 //!   (`phase_elapsed_ms`): the activity drain loop re-snapshots these
 //!   every ~5 ms, so a `> N` predicate fails the phase the moment the
 //!   live value crosses it — well before the phase's 600 cycles.
+//!   `phase_elapsed_ms_saturated` is the same wire with fewer worker
+//!   threads than unpaced fibers: the clock still ends the phase.
 //! - **Workload shell** — `children_done` (`workload_children`): the
 //!   walker re-snapshots the child-phase aggregate after each finished
 //!   phase, so `children_done >= 2` halts the remaining walk after two
@@ -66,6 +68,11 @@ impl Drop for Sandbox {
 /// nothing touches the repo's `./sessions` (which a concurrently
 /// running real session may own).
 fn run_scenario(scenario: &str) -> (String, String, bool) {
+    run_scenario_with(scenario, &[])
+}
+
+/// [`run_scenario`], with further arguments for the run.
+fn run_scenario_with(scenario: &str, extra: &[&str]) -> (String, String, bool) {
     let sandbox = Sandbox::new(scenario);
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -81,7 +88,8 @@ fn run_scenario(scenario: &str) -> (String, String, bool) {
         .arg(format!("scenario={scenario}"))
         .arg("tui=off")
         .arg("--session-path")
-        .arg(&session);
+        .arg(&session)
+        .args(extra);
     let out = cmd.output().expect("run nmbrs");
     // Evidence = stderr + session.log: `tui=off` claims the log-only
     // surface, so in-run diagnostics (e.g. the graceful "workload stop
@@ -449,6 +457,30 @@ fn phase_elapsed_ms_trips_on_wall_clock() {
     assert!(
         stderr.contains("elapsed_ms > 150"),
         "expected the tripping predicate in the reason:\n{stderr}"
+    );
+}
+
+/// The clock ends a phase whose fibers never wait and outnumber the
+/// worker threads. The supervisor that reads the stop rules shares
+/// those threads with the fibers, so it is only polled if the fibers
+/// give them up: without that, this phase runs all 5,000,000 cycles.
+#[test]
+fn phase_elapsed_ms_trips_with_every_worker_thread_busy() {
+    let (stdout, stderr, ok) =
+        run_scenario_with("phase_elapsed_ms_saturated", &["--threads.workers=2"]);
+    assert!(
+        ok,
+        "an `effect: stop` rule ends the run cleanly; stderr:\n{stderr}"
+    );
+    let ticks = count_lines(&stdout, "SATURATED_TICK");
+    assert!(ticks > 0, "the phase should have run some ops");
+    assert!(
+        ticks < 5_000_000,
+        "the phase ran every cycle: the 150 ms rule never ended it\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("elapsed_ms > 150"),
+        "expected the rule that ended the phase:\n{stderr}"
     );
 }
 

@@ -225,6 +225,11 @@ impl OpDispenser for TriesDispenser {
             // `tries_histogram` per op.
             let mut attempt_no: u32 = 0;
             loop {
+                // With pacing off (`retry_backoff: 0`) and an adapter that
+                // fails at once, the attempts follow each other with no
+                // wait between them. Yields only once the task's
+                // cooperative budget is spent.
+                tokio::task::consume_budget().await;
                 attempt_no += 1;
                 let attempt_start = Instant::now();
 

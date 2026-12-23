@@ -16,6 +16,9 @@
 #
 #   phase_cycles_total    — PHASE shell, `cycles_total`     (climbs 1 per op)
 #   phase_elapsed_ms  — PHASE shell, `elapsed_ms`   (wall clock, ms)
+#   phase_elapsed_ms_saturated — the same wire, in a phase whose fibers
+#                       never wait: no rate, and more fibers than the
+#                       test gives the run worker threads
 #   workload_children — WORKLOAD shell, `children_done` (1 per phase)
 #
 # Effect mapping (SRD-83 Part 5): a PHASE-level trip with the default
@@ -66,6 +69,14 @@ scenarios:
   # ── PHASE shell — elapsed_ms wire (time-based) ───────────────
   phase_elapsed_ms:
     - phase_time_trip
+
+  # ── PHASE shell — elapsed_ms, every worker thread busy ───────
+  # The stop rules are read by the phase's supervisor, which shares
+  # the worker threads with the fibers. Run with fewer worker threads
+  # than fibers (`--threads.workers=2`), the rule still ends the phase
+  # on its clock, long before the cycles run out.
+  phase_elapsed_ms_saturated:
+    - phase_time_trip_saturated
 
   # ── PHASE shell — graceful `effect: stop` (SRD-83 Part 5) ─────
   # Same trip point as phase_cycles_total, but the declared effect is a
@@ -186,6 +197,18 @@ phases:
     ops:
       tick:
         stmt: "TIME_TICK"
+
+  # No `rate:`, so no fiber ever waits: each goes straight from one
+  # op to the next. The cycles are far more than 150 ms of them.
+  phase_time_trip_saturated:
+    cycles: 5000000
+    concurrency: 4
+    stop_when:
+      - when: "elapsed_ms > 150"
+        effect: stop
+    ops:
+      tick:
+        stmt: "SATURATED_TICK"
 
   # Three quick always-succeeding phases for the workload-shell
   # scenario. STEP_A / STEP_B print; STEP_C must not (skipped on the

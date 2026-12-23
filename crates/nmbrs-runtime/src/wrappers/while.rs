@@ -162,6 +162,12 @@ impl OpDispenser for WhileWrapper {
             let mut iterations: u64 = 0;
             let mut last_result: Option<OpResult> = None;
             loop {
+                // An inner op that completes without waiting would keep
+                // this loop on its worker thread for as long as the
+                // predicate holds, and the supervisor that raises the
+                // stop this loop watches for runs on those threads too.
+                // Yields only once the task's cooperative budget is spent.
+                tokio::task::consume_budget().await;
                 if self.stop_view.stopped() {
                     // Any cooperative stop (activity / session / SRD-83
                     // walk / SRD-82 P6 daemon-group). Treat as a clean

@@ -4514,6 +4514,15 @@ async fn executor_task(
     debug_assert_eq!(select_drive(source.realizability()), Drive::CursorReserve);
 
     loop {
+        // A fiber whose ops complete without waiting (no `rate:`, an
+        // adapter that answers at once) would otherwise never return
+        // to the scheduler. With a fiber on every worker thread, the
+        // phase supervisor that reads the stop rules, and every other
+        // task of the run, would not be polled until fibers exit. This
+        // spends one unit of the task's cooperative budget per stanza
+        // and yields only when the budget is used up, so a fiber that
+        // does wait pays nothing for it.
+        tokio::task::consume_budget().await;
         if activity.stopped() {
             break;
         } // SRD-92 Step 0: one stop view

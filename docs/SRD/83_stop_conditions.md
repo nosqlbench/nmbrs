@@ -214,6 +214,15 @@ from the work rate — the example's "only check every 10 seconds," and
 the settle backoff. A `trigger:` defaults sensibly per condition kind
 (rate predicates → the settle `Tick`; `children_failed` → `PhaseEnd`).
 
+A phase's `Tick` is raised by its supervisor, a task on the same worker
+threads as the phase's fibers. For the tick to come on time whatever
+the ratio of fibers to worker threads, a fiber gives its thread up
+between stanzas once it has used its cooperative budget
+(`tokio::task::consume_budget`): a fiber whose ops complete without
+waiting, in a phase with no `rate:`, would otherwise never return to
+the scheduler, and with one on every worker thread no stop rule would
+be read until fibers exited. A fiber that does wait is not affected.
+
 ---
 
 ## Part 4 — Daemon-scheduled timings and named backoffs
