@@ -899,80 +899,6 @@ impl OpShell {
     }
 }
 
-#[cfg(test)]
-mod srd92_leaf_shell_tests {
-    use super::*;
-    use crate::phase_outcome::{Disposition, Validity};
-
-    #[test]
-    fn op_shell_projects_quadrants_and_payload() {
-        use crate::adapter::{AdapterError, ExecutionError, OpResult, TextBody};
-
-        // clean, no body -> Completed+Succeeded, no payload
-        let o = OpShell::project(Ok(OpResult::default()));
-        assert_eq!(o.disposition, Disposition::Completed);
-        assert_eq!(o.validity, Validity::Succeeded);
-        assert!(o.payload.is_none());
-
-        // skipped -> Skipped
-        assert_eq!(
-            OpShell::project(Ok(OpResult::skipped())).disposition,
-            Disposition::Skipped
-        );
-
-        // ran-and-errored -> Completed+Failed (NOT Interrupted), message on reason
-        let err = ExecutionError::Op(AdapterError {
-            error_name: "test".into(),
-            message: "boom".into(),
-            retryable: false,
-        });
-        let o = OpShell::project(Err(err));
-        assert_eq!(o.disposition, Disposition::Completed);
-        assert_eq!(o.validity, Validity::Failed);
-        assert!(o.reason.as_deref().unwrap_or_default().contains("boom"));
-
-        // clean WITH a body -> payload populated
-        let r = OpResult {
-            body: Some(Box::new(TextBody("hi".into()))),
-            skipped: false,
-        };
-        let o = OpShell::project(Ok(r));
-        assert_eq!(o.disposition, Disposition::Completed);
-        assert!(o.payload.is_some());
-    }
-
-    #[test]
-    fn fold_aggregate_two_latch_quadrants() {
-        // stop-policy fail: cascade reason + cut short -> Interrupted+Failed
-        let o = fold_aggregate(Some("boom".into()), Some("boom".into()), false);
-        assert_eq!(
-            (o.disposition, o.validity),
-            (Disposition::Interrupted, Validity::Failed)
-        );
-        assert_eq!(o.reason.as_deref(), Some("boom"));
-        // NON-STOP fail (the fix): a failed child the handler let through, all
-        // ran -> Completed+Failed (failure NOT lost), reason carried.
-        let o = fold_aggregate(None, Some("soft".into()), false);
-        assert_eq!(
-            (o.disposition, o.validity),
-            (Disposition::Completed, Validity::Failed)
-        );
-        assert_eq!(o.reason.as_deref(), Some("soft"));
-        // workload halt, no failure -> Interrupted+Succeeded
-        let o = fold_aggregate(None, None, true);
-        assert_eq!(
-            (o.disposition, o.validity),
-            (Disposition::Interrupted, Validity::Succeeded)
-        );
-        // all clean -> Completed+Succeeded
-        let o = fold_aggregate(None, None, false);
-        assert_eq!(
-            (o.disposition, o.validity),
-            (Disposition::Completed, Validity::Succeeded)
-        );
-    }
-}
-
 /// Depth-tagged tree walk. Each recursive descent (into ForEach
 /// children, ForCombinations children, DoWhile / DoUntil bodies,
 /// or phase-level iterations) bumps `depth`. The `schedule_spec`
@@ -7724,5 +7650,79 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
         s.clone()
     } else {
         "<non-string panic payload>".to_string()
+    }
+}
+
+#[cfg(test)]
+mod srd92_leaf_shell_tests {
+    use super::*;
+    use crate::phase_outcome::{Disposition, Validity};
+
+    #[test]
+    fn op_shell_projects_quadrants_and_payload() {
+        use crate::adapter::{AdapterError, ExecutionError, OpResult, TextBody};
+
+        // clean, no body -> Completed+Succeeded, no payload
+        let o = OpShell::project(Ok(OpResult::default()));
+        assert_eq!(o.disposition, Disposition::Completed);
+        assert_eq!(o.validity, Validity::Succeeded);
+        assert!(o.payload.is_none());
+
+        // skipped -> Skipped
+        assert_eq!(
+            OpShell::project(Ok(OpResult::skipped())).disposition,
+            Disposition::Skipped
+        );
+
+        // ran-and-errored -> Completed+Failed (NOT Interrupted), message on reason
+        let err = ExecutionError::Op(AdapterError {
+            error_name: "test".into(),
+            message: "boom".into(),
+            retryable: false,
+        });
+        let o = OpShell::project(Err(err));
+        assert_eq!(o.disposition, Disposition::Completed);
+        assert_eq!(o.validity, Validity::Failed);
+        assert!(o.reason.as_deref().unwrap_or_default().contains("boom"));
+
+        // clean WITH a body -> payload populated
+        let r = OpResult {
+            body: Some(Box::new(TextBody("hi".into()))),
+            skipped: false,
+        };
+        let o = OpShell::project(Ok(r));
+        assert_eq!(o.disposition, Disposition::Completed);
+        assert!(o.payload.is_some());
+    }
+
+    #[test]
+    fn fold_aggregate_two_latch_quadrants() {
+        // stop-policy fail: cascade reason + cut short -> Interrupted+Failed
+        let o = fold_aggregate(Some("boom".into()), Some("boom".into()), false);
+        assert_eq!(
+            (o.disposition, o.validity),
+            (Disposition::Interrupted, Validity::Failed)
+        );
+        assert_eq!(o.reason.as_deref(), Some("boom"));
+        // NON-STOP fail (the fix): a failed child the handler let through, all
+        // ran -> Completed+Failed (failure NOT lost), reason carried.
+        let o = fold_aggregate(None, Some("soft".into()), false);
+        assert_eq!(
+            (o.disposition, o.validity),
+            (Disposition::Completed, Validity::Failed)
+        );
+        assert_eq!(o.reason.as_deref(), Some("soft"));
+        // workload halt, no failure -> Interrupted+Succeeded
+        let o = fold_aggregate(None, None, true);
+        assert_eq!(
+            (o.disposition, o.validity),
+            (Disposition::Interrupted, Validity::Succeeded)
+        );
+        // all clean -> Completed+Succeeded
+        let o = fold_aggregate(None, None, false);
+        assert_eq!(
+            (o.disposition, o.validity),
+            (Disposition::Completed, Validity::Succeeded)
+        );
     }
 }

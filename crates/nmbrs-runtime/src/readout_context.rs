@@ -647,9 +647,9 @@ pub(crate) fn rows_per_batch(
     match batch_writes {
         // A batch write count is present: divide by it directly. Show
         // only when a real batch (>1 row/op) was observed.
-        Some(batches) if batches > 0 => (rows > batches).then(|| rows as f64 / batches as f64),
+        Some(batches) if batches > 0 => (rows > batches).then_some(rows as f64 / batches as f64),
         // Legacy / non-CQL fallback: attempt-count denominator.
-        _ => (stanzas > 0 && rows > stanzas).then(|| rows as f64 / stanzas as f64),
+        _ => (stanzas > 0 && rows > stanzas).then_some(rows as f64 / stanzas as f64),
     }
 }
 

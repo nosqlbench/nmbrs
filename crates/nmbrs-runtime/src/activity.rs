@@ -576,7 +576,7 @@ impl ActivityMetrics {
         let ms = self
             .progress_override_elapsed_ms
             .load(std::sync::atomic::Ordering::Relaxed);
-        (ms != u64::MAX).then(|| ms as f64 / 1000.0)
+        (ms != u64::MAX).then_some(ms as f64 / 1000.0)
     }
 
     /// Increment counter for a specific error type. Creates the
@@ -2132,21 +2132,20 @@ impl Activity {
                         if let Some(r) = bo.get("ratio").and_then(|v| v.as_f64()) {
                             backoff_ratio = r;
                         }
-                        if let Some(m) = bo.get("min").and_then(&json_to_ms) {
+                        if let Some(m) = bo.get("min").and_then(json_to_ms) {
                             backoff_base_ms = m;
                         }
-                        if let Some(m) = bo.get("max").and_then(&json_to_ms) {
+                        if let Some(m) = bo.get("max").and_then(json_to_ms) {
                             backoff_max_ms = m;
                         }
                     } else {
-                        if let Some(m) = template.params.get("retry_backoff").and_then(&json_to_ms)
-                        {
+                        if let Some(m) = template.params.get("retry_backoff").and_then(json_to_ms) {
                             backoff_base_ms = m;
                         }
                         if let Some(m) = template
                             .params
                             .get("retry_backoff_max")
-                            .and_then(&json_to_ms)
+                            .and_then(json_to_ms)
                         {
                             backoff_max_ms = m;
                         }
@@ -2178,12 +2177,12 @@ impl Activity {
                         let exemplar_rate = template
                             .params
                             .get("retry_exemplar_rate")
-                            .and_then(&json_to_f64)
+                            .and_then(json_to_f64)
                             .unwrap_or(0.0);
                         let exemplar_max_hz = template
                             .params
                             .get("retry_exemplar_max_hz")
-                            .and_then(&json_to_f64)
+                            .and_then(json_to_f64)
                             .unwrap_or(5.0);
                         crate::exec_events::ExemplarSampler::pinned(exemplar_rate, exemplar_max_hz)
                     } else {
