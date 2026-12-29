@@ -7305,8 +7305,8 @@ async fn run_phase_inner(
 
 /// Phase-level `metrics:` emission, run once at phase completion.
 ///
-/// Builds a fresh subscope from the phase scope kernel (so the pull
-/// has its own evaluation state), sets the executor-injected
+/// Forks the phase scope kernel (so the pull has its own evaluation
+/// state and the scope's own inputs and consts), sets the executor-injected
 /// `phase_start` origin wire to the phase's chronological start
 /// (epoch millis), then pulls each `__metric_<name>` the phase
 /// synthesiser emitted and records it on the phase component as the
@@ -7351,15 +7351,13 @@ fn emit_phase_metrics(
             )
         })?;
 
-    // Fresh subscope for the completion-time pull (own state, shares
-    // the parent's cells). Mirrors the per-fiber main-kernel and the
-    // do-loop persistent-kernel construction.
+    // A fork for the completion-time pull: the phase scope's inputs and
+    // the consts its initialization captured, its cells shared, and
+    // evaluation state of its own. A const that reads an input lives in
+    // a slot only initialization writes, so the scope's values are taken
+    // whole with the fork and never copied in input by input.
     let metric_pull_error = |e: String| format!("phase '{phase_name}': metric-pull subscope: {e}");
-    let mut k = phase_kernel
-        .bind_under(phase_kernel.kernel(), &[])
-        .map_err(metric_pull_error)?;
-    polydat::kernel::propagate_inputs(phase_kernel.kernel(), k.kernel_mut())
-        .map_err(|e| metric_pull_error(e.to_string()))?;
+    let mut k = phase_kernel.fork();
 
     // The synthesized `phase_start` is no longer an extern filled here — it
     // binds `phase_start_millis()`, which reads the phase origin scoped by

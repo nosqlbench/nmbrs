@@ -1,0 +1,53 @@
+# Copyright 2024-2026 Jonathan Shook
+# SPDX-License-Identifier: Apache-2.0
+#
+# phase_metric_beside_const.yaml — a phase-level `metrics:` entry in a
+# phase whose bindings hold a const that reads a param.
+#
+# A const that reads an input is computed when the phase's scope is
+# initialized, not when the program is built. The phase's metric is
+# pulled once, when the phase ends, from a fork of that scope, so the
+# const is there with the value initialization gave it. The metric
+# below reads the const, and the case checks the value that was
+# recorded.
+#
+# Self-contained: default adapter. Run under a sandbox --session-path;
+# never from the project root.
+
+params:
+  rows: "5"
+
+scenarios:
+  default:
+    - walk
+
+phases:
+  walk:
+    concurrency: 1
+    bindings: |
+      const extent := rows * 2
+      cursor row = range(0, extent)
+      id := format_u64(row.ordinal, 10)
+    metrics:
+      walk_extent:
+        kind: gauge
+        value: "extent"
+    ops:
+      visit:
+        stmt: "ROW {id}"
+
+# ─── example-walker test directives ───
+#@ case the_metric_is_recorded_with_the_consts_value
+#@   run
+#@   expect completed, 0 failed
+#@   metric walk_extent
+#@     is 10
+#@     within 0
+#@     series one
+#@ case the_metric_follows_the_param
+#@   run rows=8
+#@   expect completed, 0 failed
+#@   metric walk_extent
+#@     is 16
+#@     within 0
+#@     series one

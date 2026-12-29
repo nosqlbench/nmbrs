@@ -67,6 +67,7 @@ runnable, but the per-theme demos above them are the better starting point.
 
 ### metrics/ — synthetic metrics, summaries, reports
 - `synthetic_metrics` — formula-driven SRD-40b synthetic metrics; its `metric` rules check the measured values against the formulas (SRD-120)
+- `phase_metric_beside_const` — a phase-level metric in a phase whose const reads a param; its `metric` rules check the recorded value
 - `summary/` — `basics` / `aggregates` / `cli_override` / `gk_context` / `multi_phase` / `sidecar_demo`
 - `report_text_file_demo` — `text` + `file` report item kinds
 - `reports_coverage` — unified `report:` block matrix *(fixture)*
