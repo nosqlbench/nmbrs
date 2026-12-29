@@ -136,9 +136,10 @@ appear in declaration order, the two forms interleaved freely.
 
 - With no `unit`, the renderer behaves as now for durations: it
   reads the stored unit from the expression (a `_ns`/`_us`/`_ms`/
-  `_seconds` name suffix, nmbrs's own time instruments, a trailing
-  division by a power of 1000) and picks one display unit for the
-  column from its largest value.
+  `_seconds` name suffix, on the metric or on the family a statistic
+  such as `_max` or `_p99` is of; nmbrs's own time instruments; a
+  trailing division by a power of 1000) and picks one display unit
+  for the column from its largest value.
 - With `unit` set to a time unit (`ns`, `µs` or `us`, `ms`, `s`),
   the values are converted from the stored unit to that unit. The
   author no longer divides by 1000000 in the query; a query that

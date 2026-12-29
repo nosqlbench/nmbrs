@@ -11,7 +11,9 @@
 //!   stats, anything named `latency`, `duration`, `elapsed`, …) are
 //!   nanoseconds;
 //! - a metric whose name ends in `_ns`, `_us`, `_ms` or `_seconds` is in the
-//!   unit its name states;
+//!   unit its name states, and so is a statistic of it: a histogram
+//!   `read_us` has the series `read_us_max`, `read_us_p99`, …, all in
+//!   microseconds (`read_us_count` is a count, and not a duration);
 //! - a whole expression divided by a bare `1000`, `1000000` or `1000000000`
 //!   is a conversion its author wrote, so the value is that much coarser.
 //!
@@ -77,8 +79,9 @@ fn stored_nanos_per_unit(lower: &str) -> Option<f64> {
     // `http_request_duration_seconds` is seconds, whatever "duration"
     // suggests.
     for tok in tokens() {
+        let family = without_duration_stat(tok);
         for (suffix, nanos) in SUFFIXES {
-            if tok.ends_with(suffix) {
+            if family.ends_with(suffix) {
                 return Some(*nanos);
             }
         }
@@ -115,6 +118,24 @@ fn stored_nanos_per_unit(lower: &str) -> Option<f64> {
         }
     }
     None
+}
+
+/// A series name without the statistic a histogram or summary adds to its
+/// family's name, when the statistic is in the family's own unit:
+/// `read_us_p99` is `read_us`. A name with no such statistic is returned
+/// as it is, and so is one whose statistic is not a duration
+/// (`read_us_count`, `read_us_rate`).
+fn without_duration_stat(series: &str) -> &str {
+    let Some((family, stat)) = series.rsplit_once('_') else {
+        return series;
+    };
+    let is_percentile =
+        stat.len() >= 2 && stat.starts_with('p') && stat[1..].chars().all(|c| c.is_ascii_digit());
+    if is_percentile || matches!(stat, "mean" | "min" | "max" | "stddev" | "sum") {
+        family
+    } else {
+        series
+    }
 }
 
 /// Display unit for a duration column: one unit for the whole column, so
@@ -193,6 +214,20 @@ mod tests {
             duration_nanos_per_unit("rate(http_request_duration_seconds[5m])"),
             Some(1e9)
         );
+    }
+
+    #[test]
+    fn a_statistic_of_a_metric_is_in_the_metrics_unit() {
+        assert_eq!(
+            duration_nanos_per_unit("max(max_over_time(index_read_us_max[30d]))"),
+            Some(1e3)
+        );
+        assert_eq!(duration_nanos_per_unit("avg(wait_ms_p99)"), Some(1e6));
+        assert_eq!(duration_nanos_per_unit("sum(load_seconds_sum)"), Some(1e9));
+        // A count of observations is not a duration, whatever the family
+        // measures.
+        assert_eq!(duration_nanos_per_unit("max(index_read_us_count)"), None);
+        assert_eq!(duration_nanos_per_unit("max(index_read_us_rate)"), None);
     }
 
     #[test]
