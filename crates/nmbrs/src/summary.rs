@@ -73,6 +73,9 @@ pub fn list_stored_summary_names(db_path: &Path) -> Vec<String> {
     if !db_path.exists() {
         return Vec::new();
     }
+    // TODO(SRD-93 A4): a read (shell completion) through the
+    // read-write opener, which also runs `create_schema`. Owed the
+    // same read-only reporter opener as `replay`.
     let Ok(reporter) = SqliteReporter::new(db_path) else {
         return Vec::new();
     };

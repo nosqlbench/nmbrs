@@ -165,6 +165,17 @@ SRD-93 completes the scaffold instead of caching around it.
   touching the db. The "first read builds indexes" docstring
   promise is either implemented under that exclusivity proof or
   deleted — it must not stay aspirational.
+  **The journal mode belongs to the session's writer.** The mode is
+  stored in the db file. `SqliteReporter::open_live`, which only the
+  runner calls, puts the db in WAL mode for the life of the session,
+  and `consolidate_wal` returns it to rollback-journal mode at
+  shutdown. Every other opener, `SqliteReporter::new` included
+  (session creation, `summary`, `report`, `replay`), takes the mode
+  it finds and never sets one. So a cleanly ended session's
+  `metrics.db` is one self-contained rollback-journal file, and
+  reading it, read-only or not, creates no `-wal` or `-shm` beside
+  it. A db left in WAL mode makes every later reader create those
+  files, and a read-only reader cannot remove them.
 - **A5 — Dual-clock stamping.** Every lifecycle event row carries
   **both** `at_utc_nanos` (UTC wall clock, nanoseconds since the
   Unix epoch — the `executions.started_at_nanos` convention) and

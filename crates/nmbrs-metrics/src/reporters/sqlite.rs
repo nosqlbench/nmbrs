@@ -135,23 +135,65 @@ mod inner {
     }
 
     impl SqliteReporter {
+        /// Open the session database at `path` in the journal mode it
+        /// is found in, creating the schema when it is missing.
+        ///
+        /// This is the opener for everything that is not the writer
+        /// of a live session: creating a session directory, the
+        /// `summary`, `report` and `replay` commands, and tests. It
+        /// never sets the journal mode, because the mode is stored in
+        /// the database file and belongs to the session's writer
+        /// ([`Self::open_live`]). A database that a run consolidated
+        /// at shutdown stays one self-contained rollback-journal
+        /// file, and a database whose session is still running stays
+        /// in WAL mode.
         pub fn new(path: impl AsRef<Path>) -> Result<Self, String> {
-            let conn = Connection::open(path).map_err(|e| format!("failed to open SQLite: {e}"))?;
-            // WAL mode: readers don't block writers, no fsync on every commit.
-            // synchronous=NORMAL: fsync only on WAL checkpoint, not every transaction.
-            conn.execute_batch(
-                // SRD-77 — `foreign_keys=ON` enables the schema's
-                // FK constraints on `metric_instance(session, exec_id)`
-                // → `executions(session, exec_id)` so every metric
-                // sample is transitively tied to a real execution.
-                // Off-by-default in sqlite; must be enabled per-
-                // connection.
+            // `synchronous=NORMAL` and `foreign_keys=ON` are settings
+            // of this connection only; neither is stored in the file.
+            Self::open(
+                path,
+                "PRAGMA synchronous=NORMAL;\
+                 PRAGMA foreign_keys=ON;",
+            )
+        }
+
+        /// Open the session database at `path` as the writer of a
+        /// live session, in WAL journal mode.
+        ///
+        /// WAL lets the session's readers (the live query service,
+        /// `nmbrs report` against a running session) read while this
+        /// connection writes, and avoids an fsync on every commit.
+        /// The mode is stored in the database file, so the caller
+        /// owns its whole lifecycle: it must run
+        /// [`Self::consolidate_wal`] at session end (the runner does,
+        /// through [`SqliteShutdownGuard`]), which merges the log
+        /// into the main file and returns it to rollback-journal
+        /// mode. Exactly one opener per session uses this.
+        pub fn open_live(path: impl AsRef<Path>) -> Result<Self, String> {
+            // synchronous=NORMAL: fsync only on WAL checkpoint, not
+            // every transaction.
+            Self::open(
+                path,
                 "PRAGMA journal_mode=WAL;\
                  PRAGMA synchronous=NORMAL;\
                  PRAGMA wal_autocheckpoint=1000;\
                  PRAGMA foreign_keys=ON;",
             )
-            .map_err(|e| format!("failed to set SQLite pragmas: {e}"))?;
+        }
+
+        /// Shared body of [`Self::new`] and [`Self::open_live`]: open
+        /// the file, apply `pragmas`, create the schema and resolve
+        /// the session epoch.
+        fn open(path: impl AsRef<Path>, pragmas: &str) -> Result<Self, String> {
+            let conn = Connection::open(path).map_err(|e| format!("failed to open SQLite: {e}"))?;
+            // SRD-77 — `foreign_keys=ON`, in both pragma sets, enables
+            // the schema's FK constraints on
+            // `metric_instance(session, exec_id)` →
+            // `executions(session, exec_id)` so every metric sample is
+            // transitively tied to a real execution. Off-by-default in
+            // sqlite; must be enabled per-connection.
+            conn.execute_batch(pragmas)
+                .map_err(|e| format!("failed to set SQLite pragmas: {e}"))?;
             let mut reporter = Self::from_connection(conn)?;
             reporter.create_schema()?;
             reporter.session_epoch_utc_nanos =
@@ -3084,7 +3126,16 @@ mod inner {
         /// when the connection drops (the TRUNCATE alone
         /// leaves zero-length sidecars on disk under
         /// WAL mode). The main file alone holds the complete
-        /// session record after this sequence.
+        /// session record after this sequence. The pragma answers
+        /// with the mode in force, and an answer other than
+        /// `delete` is logged as a warning.
+        ///
+        /// The flip is what makes the file safe to read afterwards:
+        /// a reader of a database still marked WAL creates `-wal`
+        /// and `-shm` files beside it, and a read-only reader cannot
+        /// remove them. Nothing opens the database in WAL mode again
+        /// after this: every opener but [`Self::open_live`] takes
+        /// the mode it finds.
         ///
         /// Called once at session end from
         /// `nmbrs-runtime::runner` after every reporter has
@@ -3164,19 +3215,30 @@ mod inner {
             // which we don't want to risk on an already-failed
             // shutdown path.
             if checkpoint_ok {
-                let _ = self
-                    .conn
-                    .query_row("PRAGMA journal_mode=DELETE", rusqlite::params![], |_row| {
-                        Ok(())
-                    })
-                    .map_err(|e| {
-                        crate::diag::warn(&format!(
-                            "sqlite journal_mode=DELETE failed: {e} \
-                             — `metrics.db-wal` / `metrics.db-shm` \
-                             will remain as zero/minimal sidecars \
-                             alongside the .db; safe to delete by hand"
-                        ));
-                    });
+                // The pragma answers with the mode now in force, and
+                // SQLite documents that it answers with the original
+                // mode when the mode could not be changed. So the
+                // statement succeeding is not proof of the flip: the
+                // answer is.
+                match self.conn.query_row(
+                    "PRAGMA journal_mode=DELETE",
+                    rusqlite::params![],
+                    |row| row.get::<_, String>(0),
+                ) {
+                    Ok(mode) if mode.eq_ignore_ascii_case("delete") => {}
+                    Ok(mode) => crate::diag::warn(&format!(
+                        "sqlite journal_mode=DELETE left the db in '{mode}' mode \
+                         — the .db holds every committed write, but the next \
+                         reader will create `metrics.db-wal` / `metrics.db-shm` \
+                         beside it"
+                    )),
+                    Err(e) => crate::diag::warn(&format!(
+                        "sqlite journal_mode=DELETE failed: {e} \
+                         — `metrics.db-wal` / `metrics.db-shm` \
+                         will remain as zero/minimal sidecars \
+                         alongside the .db; safe to delete by hand"
+                    )),
+                }
             }
         }
 

@@ -261,6 +261,12 @@ fn run(opts: Opts) -> Result<(), String> {
         return run_tree(&opts);
     }
 
+    // TODO(SRD-93 A4): this is a read, and A4 has every CLI read path
+    // open `mode=ro`. `SqliteReporter::new` opens read-write and runs
+    // `create_schema`. It no longer sets the journal mode, so it
+    // leaves a consolidated db as one file, but a read-only reporter
+    // opener is still owed here. Deciding it means deciding what a
+    // read-only reader does with a db that is in WAL mode at rest.
     let reporter = nmbrs_metrics::reporters::sqlite::SqliteReporter::new(&opts.db_path)
         .map_err(|e| format!("opening {}: {e}", opts.db_path.display()))?;
 

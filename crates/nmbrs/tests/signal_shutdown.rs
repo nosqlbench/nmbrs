@@ -138,6 +138,17 @@ fn sigterm_drives_graceful_shutdown_with_consolidated_db() {
         !session.join("metrics.db-wal").exists(),
         "-wal sidecar still present: WAL consolidation did not run"
     );
+    // The sidecar's absence alone does not show the flip: closing the
+    // last connection removes it in WAL mode too. The mode is in the
+    // file's header, bytes 18 and 19 (1 = rollback journal, 2 = WAL),
+    // read here without opening a connection. A db left in WAL mode
+    // would make the read-only open below create `-wal` and `-shm`.
+    let header = std::fs::read(&db).expect("read db file");
+    assert_eq!(
+        [header[18], header[19]],
+        [1, 1],
+        "shutdown must leave the db in rollback-journal mode"
+    );
     let conn =
         rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .expect("open consolidated db read-only");

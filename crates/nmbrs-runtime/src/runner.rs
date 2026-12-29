@@ -683,8 +683,9 @@ fn build_session_metrics(
     // write volume low for long runs, fine enough for post-run
     // analysis. Aligns to the nearest declared cadence ≥ 30 s
     // (default declared set includes 30 s so this resolves exactly).
-    // Journal mode is WAL (set in SqliteReporter::new via
-    // `PRAGMA journal_mode=WAL`), so readers never block writers.
+    // Journal mode is WAL while the session runs (set in
+    // SqliteReporter::open_live via `PRAGMA journal_mode=WAL`), so
+    // readers never block writers.
     //
     // Always-on: this subscription fires whenever the SQLite
     // reporter was constructed successfully. Operators don't need
@@ -1391,23 +1392,27 @@ impl SessionHost {
         // is written separately below, per execution, so N concurrent
         // executions each record their own without clobbering.
         let sqlite_path = session.metrics_path();
-        let sqlite_reporter = nmbrs_metrics::reporters::sqlite::SqliteReporter::new(&sqlite_path)
-            .map(|mut r| {
-                r.set_metadata("session", &session.id);
-                crate::diag!(
-                    crate::observer::LogLevel::Info,
-                    "metrics: {}",
-                    sqlite_path.display()
-                );
-                r
-            })
-            .map_err(|e| {
-                crate::diag!(
-                    crate::observer::LogLevel::Warn,
-                    "warning: SQLite metrics disabled: {e}"
-                )
-            })
-            .ok();
+        // `open_live`: this is the session's one writer, so it is the
+        // one opener that puts the db in WAL mode. The shutdown guard
+        // below returns it to rollback-journal mode.
+        let sqlite_reporter =
+            nmbrs_metrics::reporters::sqlite::SqliteReporter::open_live(&sqlite_path)
+                .map(|mut r| {
+                    r.set_metadata("session", &session.id);
+                    crate::diag!(
+                        crate::observer::LogLevel::Info,
+                        "metrics: {}",
+                        sqlite_path.display()
+                    );
+                    r
+                })
+                .map_err(|e| {
+                    crate::diag!(
+                        crate::observer::LogLevel::Warn,
+                        "warning: SQLite metrics disabled: {e}"
+                    )
+                })
+                .ok();
         let sqlite_reporter = std::sync::Arc::new(std::sync::Mutex::new(sqlite_reporter));
 
         // RAII shutdown guard — runs `consolidate_wal` at session
