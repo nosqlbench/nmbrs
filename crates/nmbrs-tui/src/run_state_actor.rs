@@ -39,6 +39,10 @@ use nmbrs_runtime::scene_tree::{SceneNodeId, SceneTree};
 
 use crate::state::{ActivePhase, LogEntry, LogSeverity, PhaseSummary, RunState};
 
+mod owed_acks;
+
+use owed_acks::OwedAcks;
+
 /// One log line on the **durable scrollback stream** — the second
 /// down-channel from the actor to the active terminal-mode sink.
 ///
@@ -233,11 +237,13 @@ pub enum RunStateCmd {
     /// so its position in the queue marks "all preceding mutations
     /// have been applied". The actor:
     ///
-    /// 1. registers `tx` in the shared `pending_acks` queue,
-    /// 2. sets the `force_redraw` flag,
-    /// 3. publishes a fresh snapshot,
+    /// 1. publishes a fresh snapshot, holding the batch this arrived in,
+    /// 2. registers `tx` in the shared `pending_acks` queue,
+    /// 3. sets the `force_redraw` flag,
     ///
-    /// after which the TUI thread observes `force_redraw`, drops
+    /// in that order: a redraw forced before the publish would draw
+    /// the snapshot from before those mutations.
+    /// The TUI thread then observes `force_redraw`, drops
     /// its poll timeout to zero, draws one frame against the
     /// just-published state, and drains `pending_acks` — at which
     /// point each registered `tx` is signalled and the original
@@ -249,14 +255,15 @@ pub enum RunStateCmd {
     /// phase before the executor moves on. The `tick_rate`
     /// throttle is bypassed for this single redraw.
     FrameAck(mpsc::Sender<()>),
-    /// Queue barrier: acked by the actor the moment it is
-    /// processed, AFTER every command sent before it (the inbox is
-    /// ordered). Unlike [`Self::FrameAck`] it does not wait for a
-    /// TUI draw, so it works on every surface — the post-run
-    /// reporter uses it to guarantee the snapshot reflects all
-    /// lifecycle events before counting phases (a fast walk could
-    /// otherwise outrun the actor and report bogus not-run counts
-    /// and exit codes).
+    /// Queue barrier: acked by the actor once it has PUBLISHED a
+    /// snapshot that holds every command sent before it (the inbox
+    /// is ordered, and the ack follows the publish of the batch the
+    /// barrier arrived in). Unlike
+    /// [`Self::FrameAck`] it does not wait for a TUI draw, so it
+    /// works on every surface — the post-run reporter uses it to
+    /// guarantee the snapshot reflects all lifecycle events before
+    /// counting phases (a fast walk could otherwise outrun the actor
+    /// and report bogus not-run counts and exit codes).
     Barrier(mpsc::Sender<()>),
 }
 
@@ -357,10 +364,12 @@ impl RunStateHandle {
         rx.recv_timeout(timeout).is_ok()
     }
 
-    /// Block until the actor has PROCESSED every command sent on
-    /// this handle prior to the call (ordered-inbox barrier; no TUI
-    /// involvement, so it works on every surface). Best-effort:
-    /// `false` on timeout or a dead actor.
+    /// Block until the snapshot [`Self::load`] returns holds every
+    /// command sent on this handle prior to the call: the actor has
+    /// applied them AND published the result (ordered-inbox barrier;
+    /// no TUI involvement, so it works on every surface).
+    /// Best-effort: `false` on timeout or a dead actor, and the
+    /// snapshot may then be an earlier one.
     pub fn drain_barrier(&self, timeout: Duration) -> bool {
         let (tx, rx) = mpsc::channel::<()>();
         if self.inbox.send(RunStateCmd::Barrier(tx)).is_err() {
@@ -495,6 +504,7 @@ pub fn spawn_run_state_actor(initial: RunState) -> (RunStateHandle, JoinHandle<(
         .spawn(move || {
             let mut state = initial;
             let mut transcript = Transcript::default();
+            let mut owed = OwedAcks::default();
             // recv() blocks the actor thread when the inbox is
             // empty — fine, this is a dedicated OS thread, not a
             // tokio worker. SRD-02 §"No Blocking Primitives in
@@ -503,7 +513,7 @@ pub fn spawn_run_state_actor(initial: RunState) -> (RunStateHandle, JoinHandle<(
             while let Ok(first) = rx.recv() {
                 handle_cmd(
                     &mut state,
-                    &frame_sync_for_thread,
+                    &mut owed,
                     &log_tx,
                     &log_stream_active_for_thread,
                     &mut transcript,
@@ -516,7 +526,7 @@ pub fn spawn_run_state_actor(initial: RunState) -> (RunStateHandle, JoinHandle<(
                 while let Ok(more) = rx.try_recv() {
                     handle_cmd(
                         &mut state,
-                        &frame_sync_for_thread,
+                        &mut owed,
                         &log_tx,
                         &log_stream_active_for_thread,
                         &mut transcript,
@@ -524,6 +534,10 @@ pub fn spawn_run_state_actor(initial: RunState) -> (RunStateHandle, JoinHandle<(
                     );
                 }
                 snapshot_for_thread.store(Arc::new(state.clone()));
+                // Only now does the snapshot readers load hold this
+                // batch, so only now are its barriers acknowledged and
+                // its redraws forced.
+                owed.release(&frame_sync_for_thread);
             }
             // Final publish on shutdown — straggler readers see
             // post-shutdown state (finished = true, last logs).
@@ -551,12 +565,13 @@ pub fn spawn_run_state_actor(initial: RunState) -> (RunStateHandle, JoinHandle<(
 }
 
 /// Top-level command dispatch. Most commands route to `apply`,
-/// which mutates the [`RunState`] in place. `FrameAck` is handled
-/// here because its target is the [`FrameSync`] surface, not the
-/// state.
+/// which mutates the [`RunState`] in place. `Barrier` and `FrameAck`
+/// are handled here because they change no state: each is a promise
+/// about the snapshot, recorded in `owed` and kept by the actor loop
+/// after it publishes the batch.
 fn handle_cmd(
     state: &mut RunState,
-    frame_sync: &FrameSync,
+    owed: &mut OwedAcks,
     log_tx: &mpsc::Sender<LogLine>,
     log_stream_active: &AtomicBool,
     transcript: &mut Transcript,
@@ -567,21 +582,18 @@ fn handle_cmd(
             transcript.open(&path);
         }
         RunStateCmd::Barrier(tx) => {
-            // All prior commands are already applied (ordered inbox);
-            // ack immediately. Receiver may have timed out — ignore.
-            let _ = tx.send(());
+            // All prior commands are applied (ordered inbox) but not
+            // yet published. An ack from here would let the caller
+            // load the snapshot from before this batch, so it waits
+            // for the publish.
+            owed.barrier(tx);
         }
         RunStateCmd::FrameAck(tx) => {
-            // Register the tx so the TUI app can signal it after
-            // the next draw. Setting `force_redraw` bypasses the
-            // app's tick_rate so that draw fires within ~1 ms
-            // rather than waiting up to a full tick.
-            frame_sync
-                .pending_acks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(tx);
-            frame_sync.force_redraw.store(true, Ordering::Release);
+            // After the publish the tx is registered for the TUI app
+            // to signal once it has drawn, and `force_redraw` is set,
+            // which bypasses the app's tick_rate so that draw fires
+            // within ~1 ms rather than waiting up to a full tick.
+            owed.frame(tx);
         }
         RunStateCmd::Log {
             severity,
@@ -748,8 +760,9 @@ fn handle_cmd(
 
 fn apply(state: &mut RunState, cmd: RunStateCmd) {
     match cmd {
-        // Intercepted by `handle_cmd` (acked there); a stray one
-        // reaching the state-mutation fold is a harmless no-op.
+        // Intercepted by `handle_cmd` (recorded there, acked after
+        // the publish); a stray one reaching the state-mutation fold
+        // is a harmless no-op.
         RunStateCmd::Barrier(_) => {}
         // Handled in `handle_cmd` (it owns the writer); no snapshot state.
         RunStateCmd::OpenTranscript(_) => {}

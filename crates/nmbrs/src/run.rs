@@ -655,10 +655,19 @@ fn print_post_run_reports(
     // dryrun completes 256 phases in ~1s) can outrun the actor's
     // command queue, and a stale snapshot here miscounted phases
     // nondeterministically (reported "N not run" + a bogus exit
-    // code 2 while the log said "all phases complete"). Ordered-
-    // inbox ack guarantees every lifecycle event is applied;
-    // best-effort on timeout.
-    let _ = run_state.drain_barrier(std::time::Duration::from_secs(5));
+    // code 2 while the log said "all phases complete"). The ack
+    // comes after the actor has applied AND published every
+    // lifecycle event sent before it. Without one the snapshot may
+    // be an earlier one, and everything counted from it below is
+    // said to be so rather than passed off as the run's result.
+    const DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    if !run_state.drain_barrier(DRAIN_WAIT) {
+        eprintln!(
+            "warning: the display state did not confirm the run's last events within {}s; \
+             the phase counts reported below may be behind the run",
+            DRAIN_WAIT.as_secs()
+        );
+    }
     // Resolve the *active* session dir for this run. When the
     // user passed `--session-path`, `--logs-dir`, or
     // `--session-name`, the session lives there — NOT under
