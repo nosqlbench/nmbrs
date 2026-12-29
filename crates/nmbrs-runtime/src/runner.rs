@@ -736,6 +736,10 @@ fn build_session_metrics(
     // already sequenced, append-only data, so persisting it costs one file
     // handle and answers "what did the run actually show me" after the fact.
     observer.session_dir_ready(&session.output_dir);
+    // And tell the parts of the run that are built from params alone
+    // (a driver that keeps a file of its own, such as the CQL trace
+    // log) where the session is.
+    crate::session::announce_active_dir(&session.output_dir);
 
     // Session-level system-performance sampler (SRD-118). Enabled per
     // session with `sysmon=`; off when absent. A named category is

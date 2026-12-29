@@ -300,6 +300,32 @@ The existing workload-level `trace_rate` (stochastic sampling
 probability per cycle) coexists with per-op `cql_trace` (forced for
 this statement): same subsystem, different policy.
 
+**What the op states is final, and a traced execution is collected
+whichever policy chose it.** The two policies select executions; they
+do not differ in what happens to a selected one.
+
+| The op's `cql_trace` | Traced |
+|---|---|
+| `true` | every execution, at any `trace_rate` |
+| `false` | none, at any `trace_rate` |
+| absent | the fraction `trace_rate` gives |
+
+On the cassandra-cpp engine a selected execution runs through the
+driver's traced path, so its trace id comes back, and its record is
+submitted to the adapter's trace log, a file in the session's own
+directory. The raw, prepared and batch dispensers make the selection
+through one function (`trace_policy::trace_this_op`), which reads the
+op's field as resolved once at `map_op`
+(`common::op_modifier::resolve_cql_trace`). An op that asked for a
+trace and got only the server-side flag, with the trace id discarded,
+was the defect this paragraph closes: it left a workload no way to
+trace the statements of one phase without tracing every phase.
+
+A workload reads a trace back with a `logfile` op on the trace log
+([SRD-117](117_logfile_adapter.md)): the record of a traced statement
+is one line, and an `await:` in the same cycle holds the phase until
+the line is written.
+
 ## Worked example: per-op timeout on the idx_sweep cleanup
 
 A cleanup teardown phase that wants a 5-minute per-statement

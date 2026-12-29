@@ -286,6 +286,19 @@ impl DriverAdapter for ScyllaCqlAdapter {
             let modifiers_for_prepared = crate::common::op_modifier::build_cql_modifier_chain::<
                 op_modifier::ScyllaModifierFactory<scylla::statement::prepared::PreparedStatement>,
             >(template, &*parent)?;
+            // This engine sets the tracing flag and collects nothing. An op
+            // that asks for traces is told so once, when it is built.
+            if crate::common::op_modifier::resolve_cql_trace(template, &*parent)? == Some(true) {
+                nmbrs_runtime::observer::log(
+                    nmbrs_runtime::observer::LogLevel::Warn,
+                    &format!(
+                        "op '{}': cql_trace makes the server trace each execution, but the scylla \
+                         engine does not collect the trace; it stays in the server's system_traces \
+                         tables (the cassandra-cpp engine collects it)",
+                        template.name
+                    ),
+                );
+            }
 
             if mode == OpMode::Batch {
                 crate::common::batch_rows::require_rows_follow_the_cursor(

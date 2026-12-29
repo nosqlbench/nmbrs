@@ -53,9 +53,35 @@ Durations are strings like `60s` or `500ms`, or a bare number of seconds.
 | `heartbeat_interval` | `30s` | Connection heartbeat interval. The scylla engine uses it as its CQL keepalive interval. |
 | `connection_idle_timeout` | `60s` | How long a connection may go without a heartbeat response before it is closed. The scylla engine uses it as its keepalive timeout. |
 | `reconnect_base_delay`, `reconnect_max_delay` | `2s`, `600s` | Exponential reconnect policy. Only cassandra-cpp uses these. The scylla engine logs a warning and ignores them. |
-| `trace_rate` | `0` | Fraction of ops (0.0 to 1.0) that request server-side tracing. This sets the starting value of the `cql_trace_rate` dynamic control. cassandra-cpp only. |
-| `trace_log` | session directory | Path of the trace output file. cassandra-cpp only. |
+| `trace_rate` | `0` | Fraction of executions (0.0 to 1.0) that are traced, among ops that do not set `cql_trace` themselves. This sets the starting value of the `cql_trace_rate` dynamic control. cassandra-cpp only. |
+| `trace_log` | `cql_traces.jsonl` | Name of the trace log, a file in the session's directory. The name is relative to that directory; an absolute path or one with `..` is refused. cassandra-cpp only. |
 | `cassandra_log_level` | | cassandra-cpp driver log level: `DISABLED`, `CRITICAL`, `ERROR`, `WARN`, `INFO`, `DEBUG`, `TRACE`. |
+
+### Tracing
+
+A traced execution asks the server for a query trace. On the
+cassandra-cpp engine the trace is then collected: the adapter reads the
+trace's rows from `system_traces.sessions` and `system_traces.events`
+and appends one JSON object per traced execution to the trace log, a
+file in the session's directory (`cql_traces.jsonl` unless `trace_log`
+names another). Each record holds the cycle, the statement text, the
+client-side latency, the trace id, the server's session row and every
+event with its `activity` text. Nothing is opened or prepared until the
+first traced execution.
+
+Two things make an execution traced. The op field `cql_trace: true`
+traces every execution of that op, so a workload can trace a few
+statements in one phase and none in the others. The `trace_rate` param
+traces a fraction of the executions of every op that does not set
+`cql_trace`.
+
+Records are written by one background worker, shortly after the
+statement returns. A phase that needs a traced statement's record
+before it goes on can wait for it with a `logfile` op on the trace log
+in the same cycle.
+
+The scylla engine sets the tracing flag for `cql_trace` but collects
+nothing: the trace stays in the server's `system_traces` tables.
 
 ### Secure connect bundles
 
@@ -116,7 +142,7 @@ These optional fields change how a statement runs:
 | `timeout` | Request timeout for this op: a duration string, or a number of seconds. Wins over `request_timeout_ms`. |
 | `request_timeout_ms` | Request timeout for this op, in milliseconds. |
 | `page_size` | Result page size (positive integer). |
-| `cql_trace` | `true` requests server-side tracing for this op. |
+| `cql_trace` | `true` traces every execution of this op; `false` traces none, whatever `trace_rate` is. An op without the field is traced at `trace_rate`. See [Tracing](#tracing). |
 | `batch` | For `prepared`/`stmt` ops: send N rows per CQL `BATCH`. |
 | `max_batch_size` | For `prepared`/`stmt` ops: keep each batch under a byte budget. With `batch`, N rows are split into sub-batches that each fit the budget. On its own, the row count is estimated from the size of the first row. |
 | `batchtype` | `logged`, `unlogged` (default) or `counter`. |

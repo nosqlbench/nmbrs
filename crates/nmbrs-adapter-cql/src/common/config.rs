@@ -80,12 +80,11 @@ pub struct CqlConfig {
     /// declared but does not yet wire the per-statement
     /// tracing flag.
     pub trace_rate: Option<f64>,
-    /// Override for the trace-log file path. `None` falls back
-    /// to the session-dir default (`logs/latest/cql_traces.jsonl`,
-    /// resolved via the `logs/latest` symlink the runner
-    /// maintains). Set explicitly when the operator wants
-    /// traces in a stable cross-session location, or wants to
-    /// pipe several runs into one file.
+    /// Another name for the trace-log file. `None` is
+    /// `cql_traces.jsonl`. Either way the file is in the session's
+    /// own directory: the name is relative to it, and one that is
+    /// absolute or holds `..` is refused, since a workload file can
+    /// set it.
     pub trace_log_path: Option<String>,
 }
 

@@ -185,6 +185,34 @@ pub fn resolve_cql_request_timeout_ms(
     Ok(None)
 }
 
+/// What an op says about tracing in its own `cql_trace` field, read
+/// from the op-template kernel it is bound against.
+///
+/// `Some(true)` is an op that is always traced, `Some(false)` one that
+/// never is, and `None` an op that says nothing and is traced at the
+/// session's `trace_rate` (SRD 73 §"Tracing terminology"). An engine
+/// that collects traces reads this once when it builds the dispenser,
+/// so that the op's field decides both the tracing flag on the
+/// statement and whether the trace is collected.
+///
+/// The field is a bool; any other value is the same error the modifier
+/// chain gives for it.
+pub fn resolve_cql_trace(template: &ParsedOp, parent: &dyn Kernel) -> Result<Option<bool>, String> {
+    cql_trace_from(op_field_value(&template.op, parent, "cql_trace")?)
+}
+
+/// [`resolve_cql_trace`] on the field's value as the kernel gave it.
+fn cql_trace_from(value: Option<Value>) -> Result<Option<bool>, String> {
+    match value {
+        None => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(b)),
+        Some(other) => Err(format!(
+            "CQL universal field 'cql_trace': expected bool, got {:?}",
+            other.port_type()
+        )),
+    }
+}
+
 /// Convert a bound `timeout` [`Value`] to whole milliseconds.
 ///
 /// A **string** is parsed as a duration spec / bare fractional-seconds
@@ -265,6 +293,21 @@ mod tests {
         // Garbage rejected.
         assert!(cql_timeout_value_to_ms(&Value::Str("nope".into())).is_err());
         assert!(cql_timeout_value_to_ms(&Value::Bool(true)).is_err());
+    }
+
+    #[test]
+    fn an_ops_trace_field_is_what_it_states_or_nothing() {
+        assert_eq!(cql_trace_from(None).unwrap(), None);
+        assert_eq!(cql_trace_from(Some(Value::Bool(true))).unwrap(), Some(true));
+        assert_eq!(
+            cql_trace_from(Some(Value::Bool(false))).unwrap(),
+            Some(false)
+        );
+        let err = cql_trace_from(Some(Value::Str("yes".into()))).unwrap_err();
+        assert!(
+            err.contains("cql_trace") && err.contains("expected bool"),
+            "{err}"
+        );
     }
 
     #[test]

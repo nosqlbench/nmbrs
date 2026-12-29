@@ -3,9 +3,10 @@
 
 //! Sparse per-op tracing log for the cassandra-cpp engine.
 //!
-//! When the dynamic `cql_trace_rate` control is set above zero,
-//! each dispenser rolls per-execute against the rate and (on
-//! hit) calls
+//! An execution is traced when its op says so (`cql_trace: true`),
+//! or, for an op that says nothing, when a per-execute roll against
+//! the dynamic `cql_trace_rate` control hits
+//! ([`super::trace_policy::trace_this_op`]). The dispenser then calls
 //! [`cassandra_cpp::Statement::set_tracing`](https://docs.rs/cassandra-cpp/3.0.2/cassandra_cpp/struct.Statement.html#method.set_tracing)
 //! on the bound statement before executing it. After the execute
 //! completes, the dispenser submits a [`TraceRecord`] describing
@@ -29,12 +30,16 @@
 //!    rows, ordered by `event_id`.
 //!
 //! C* flushes events to `system_traces` asynchronously after the
-//! response is returned, so on a fast worker we can race the
-//! flush. The events query retries up to 5 times with 50ms sleep
-//! when either zero rows come back or the last `activity` does
-//! not look like a request-complete marker. After the budget,
-//! whatever has been collected is logged — partial events are
-//! more useful than none.
+//! response is returned, and every node that took part writes its
+//! own events, so on a fast worker we can race the flush. The
+//! events query is repeated, 50ms apart and up to 10 times, until
+//! the trace is whole ([`super::trace_policy::trace_is_whole`]): the
+//! coordinator's request-complete marker is there AND the read
+//! returned as many events as the read before it. The marker alone
+//! is not enough: a replica's last events (the index-read summary
+//! of a search among them) can arrive after it. So every trace is
+//! read at least twice. After the budget, whatever has been
+//! collected is logged — partial events are more useful than none.
 //!
 //! If preparing either statement fails at startup (cluster has
 //! tracing disabled, `system_traces` schema absent, etc.), the
@@ -50,8 +55,8 @@
 //! - **Worker concurrency**: 1 (one trace retired at a time).
 //! - **Saturation** (queue depth ≥ 1 at submit): one `Warn`-level
 //!   diag per occurrence, telling the operator the worker is
-//!   falling behind. With the server-side fetch path one slow
-//!   record can take 250ms+ to retire under retry pressure;
+//!   falling behind. With the server-side fetch path every
+//!   record takes 50ms+ to retire and a slow one up to 500ms;
 //!   under high `cql_trace_rate` the operator should expect more
 //!   saturation warnings.
 //! - **Queue full** (capacity reached): one `Error`-level diag
@@ -185,7 +190,8 @@ struct TraceLogInner {
 
 /// Lazily-initialised [`TraceLog`] shared by every dispenser of an adapter.
 ///
-/// Tracing is OFF by default (`cql_trace_rate == 0`), so opening the log at
+/// Tracing is OFF by default (`cql_trace_rate == 0`, and no op with
+/// `cql_trace: true`), so opening the log at
 /// adapter connect touched the cluster (preparing `system_traces` queries)
 /// and the filesystem (creating the JSONL artifact) for a feature nobody had
 /// asked for — and that prepare, issued over the just-connected main session
@@ -199,7 +205,10 @@ struct TraceLogInner {
 /// tracing off nothing is opened, spawned, or prepared; when it is turned on,
 /// init happens against a warmed-up session at the moment traces are wanted.
 pub(super) struct LazyTraceLog {
-    path: PathBuf,
+    /// Where the log is written
+    /// ([`super::trace_policy::trace_log_path`]). `None` in a process
+    /// with no session directory, which has nowhere to keep a trace.
+    path: Option<PathBuf>,
     session: cass::Session,
     /// `None` inside the cell = init ran but failed (logged once); the outer
     /// `OnceCell` distinguishes "not yet initialised" from "initialised".
@@ -209,7 +218,7 @@ pub(super) struct LazyTraceLog {
 impl LazyTraceLog {
     /// Record the inputs; do NOT touch the cluster or filesystem. Cheap and
     /// side-effect-free — safe to build at connect regardless of trace rate.
-    pub(super) fn new(path: PathBuf, session: cass::Session) -> Self {
+    pub(super) fn new(path: Option<PathBuf>, session: cass::Session) -> Self {
         Self {
             path,
             session,
@@ -220,12 +229,21 @@ impl LazyTraceLog {
     /// The initialised [`TraceLog`], creating it on first call: open the
     /// append file and spawn the retirement worker (which prepares the
     /// `system_traces` queries in the background). Returns `None` when init
-    /// failed — the file couldn't be opened — after logging once. The
-    /// per-op hot path is one `OnceCell` load once initialised.
+    /// failed — the file couldn't be opened, or the process has no session
+    /// directory to keep it in — after logging once. The per-op hot path is
+    /// one `OnceCell` load once initialised.
     pub(super) async fn get(&self) -> Option<&TraceLog> {
         self.cell
             .get_or_init(|| async {
-                match TraceLog::open(self.path.clone(), self.session.clone()) {
+                let Some(path) = self.path.clone() else {
+                    nmbrs_runtime::observer::log(
+                        nmbrs_runtime::observer::LogLevel::Warn,
+                        "cql tracing log unavailable: this process has no session \
+                         directory to keep it in — traces will be dropped",
+                    );
+                    return None;
+                };
+                match TraceLog::open(path.clone(), self.session.clone()) {
                     Ok(log) => Some(log),
                     Err(e) => {
                         nmbrs_runtime::observer::log(
@@ -233,7 +251,7 @@ impl LazyTraceLog {
                             &format!(
                                 "cql tracing log unavailable at {}: {} \
                                  — traces for this run will be dropped",
-                                self.path.display(),
+                                path.display(),
                                 e,
                             ),
                         );
@@ -259,9 +277,9 @@ impl TraceLog {
     /// `…` marker.
     pub const QUERY_TEXT_CAP: usize = 4096;
 
-    /// Build a trace log writer. `path` is the absolute path
-    /// the worker appends to (caller resolves the default vs
-    /// `trace_log=` workload param). `session` is the live
+    /// Build a trace log writer. `path` is the file the worker
+    /// appends to, in the session's directory
+    /// ([`super::trace_policy::trace_log_path`]). `session` is the live
     /// cpp-driver session — the worker uses it to issue the
     /// follow-up `system_traces.sessions` / `system_traces.events`
     /// queries that turn each `trace_id` into the inlined server-
@@ -271,9 +289,9 @@ impl TraceLog {
     /// current runtime, so this must be called inside one
     /// (e.g. from `CqlAdapter::connect`).
     pub fn open(path: PathBuf, session: cass::Session) -> std::io::Result<Self> {
-        // Pre-create the parent dir; many session paths nest
-        // under `logs/<sid>/` which the runner has already made,
-        // but a workload-supplied absolute path may not.
+        // Pre-create the parent dir. The runner has made the
+        // session's directory; a `trace_log=` name may put the file
+        // in a directory below it that does not exist yet.
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -371,20 +389,11 @@ struct EventRow {
 /// Maximum retries for the events query. Cassandra flushes
 /// events asynchronously after the response is returned, so on
 /// a fast worker we can race the flush. With 50ms sleeps we
-/// give up to ~250ms total before giving up and writing
+/// give up to ~500ms total before giving up and writing
 /// whatever we have. See module docs.
-const EVENTS_MAX_RETRIES: u32 = 5;
+const EVENTS_MAX_RETRIES: u32 = 10;
 /// Sleep between events-query retries.
 const EVENTS_RETRY_SLEEP: Duration = Duration::from_millis(50);
-
-/// True if `activity` looks like a request-complete marker — at
-/// which point we know Cassandra has flushed all events for
-/// this trace. Match is case-insensitive on either of the two
-/// known shapes (`"complete"` substring covers both
-/// `"Request complete"` and the older `"Request is complete"`).
-fn is_complete_marker(activity: &str) -> bool {
-    activity.to_ascii_lowercase().contains("complete")
-}
 
 /// Fetch the single `system_traces.sessions` row. Returns
 /// `None` only when the row genuinely doesn't exist (transient
@@ -445,15 +454,16 @@ async fn fetch_session_meta(
     Ok(Some(meta))
 }
 
-/// Fetch all `system_traces.events` rows for a trace, retrying
-/// when the result looks incomplete (zero rows or last row's
-/// `activity` doesn't end with a complete-marker). Returns
-/// whatever was last seen, even if incomplete after the budget.
+/// Fetch all `system_traces.events` rows for a trace, reading again
+/// until the trace is whole ([`super::trace_policy::trace_is_whole`]).
+/// Returns whatever was last seen, even if incomplete after the
+/// budget.
 async fn fetch_events(
     stmt: &cass::PreparedStatement,
     trace_uuid: cass::Uuid,
 ) -> Result<(Vec<EventRow>, u32), cass::Error> {
     let mut last: Vec<EventRow> = Vec::new();
+    let mut seen_before: Option<usize> = None;
     let mut retries = 0u32;
     for attempt in 0..=EVENTS_MAX_RETRIES {
         let mut s = stmt.bind();
@@ -484,13 +494,14 @@ async fn fetch_events(
                 thread,
             });
         }
-        let complete = events
-            .last()
-            .and_then(|e| e.activity.as_deref())
-            .map(is_complete_marker)
-            .unwrap_or(false);
+        let marker_seen = events
+            .iter()
+            .filter_map(|e| e.activity.as_deref())
+            .any(super::trace_policy::is_complete_marker);
+        let whole = super::trace_policy::trace_is_whole(seen_before, events.len(), marker_seen);
+        seen_before = Some(events.len());
         last = events;
-        if complete {
+        if whole {
             return Ok((last, retries));
         }
         if attempt < EVENTS_MAX_RETRIES {

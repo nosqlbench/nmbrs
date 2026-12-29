@@ -28,6 +28,7 @@ mod fragments;
 mod fragments_live;
 mod op_modifier;
 mod settings;
+mod trace_policy;
 mod tracing;
 use tracing::{LazyTraceLog, TraceRecord};
 
@@ -572,17 +573,20 @@ impl CqlAdapter {
         let initial_trace_rate: f64 = config.trace_rate.unwrap_or(0.0);
         let trace_rate_bits = Arc::new(AtomicU64::new(initial_trace_rate.to_bits()));
 
-        // Trace log: per-process file the retirement worker
-        // appends to. Default lives under the active session
-        // dir so traces ride along with the rest of the run's
-        // artifacts; explicit override via `trace_log=` lets
-        // operators redirect to a known stable path.
-        let trace_log_path = resolve_trace_log_path(config)?;
+        // Trace log: the file the retirement worker appends to. It is
+        // in the session's own directory, so a run's traces are kept
+        // with the rest of what the run wrote; `trace_log=` names
+        // another file there.
+        let trace_log_path = trace_policy::trace_log_path(
+            nmbrs_runtime::session::active_dir().as_deref(),
+            config.trace_log_path.as_deref(),
+        )?;
         // Lazy: resolve the path but open NOTHING here. The file, the
         // retirement worker, and the `system_traces` prepare are all deferred
-        // to the first op that is actually traced (`cql_trace_rate > 0`). With
-        // tracing off — the default — the cluster is never touched for tracing
-        // and no artifact file is created. See [`LazyTraceLog`].
+        // to the first execution that is actually traced (an op with
+        // `cql_trace: true`, or `cql_trace_rate > 0`). With tracing off — the
+        // default — the cluster is never touched for tracing and no artifact
+        // file is created. See [`LazyTraceLog`].
         let trace_log = std::sync::Arc::new(LazyTraceLog::new(trace_log_path, session.clone()));
 
         Ok(Self {
@@ -600,23 +604,6 @@ impl CqlAdapter {
     // getter wrappers (`trace_rate_handle` / `trace_log_handle`)
     // were removed as dead code — the field-direct path is the
     // canonical one.
-}
-
-/// Resolve where the trace log gets written. Operator override
-/// via the `trace_log=` workload param wins; otherwise the
-/// `logs/latest/cql_traces.jsonl` path that the runner's
-/// `logs/latest -> logs/<session_id>` symlink keeps current.
-/// The symlink is created by `Session::new` before adapters
-/// connect, so this resolves consistently across the run.
-fn resolve_trace_log_path(config: &CqlConfig) -> Result<std::path::PathBuf, String> {
-    let session_logs = std::path::Path::new("logs/latest");
-    match config.trace_log_path {
-        // A workload param can name the file, so it is confined to
-        // the session's log directory: no absolute paths, no `..`.
-        Some(ref explicit) => nmbrs_runtime::session::confine_to_dir(session_logs, explicit)
-            .map_err(|e| format!("trace_log: {e}")),
-        None => Ok(session_logs.join("cql_traces.jsonl")),
-    }
 }
 
 // =========================================================================
@@ -885,6 +872,11 @@ impl DriverAdapter for CqlAdapter {
             } else {
                 None
             };
+            // What the op itself says about tracing. The chain above sets
+            // the statement's tracing flag from the same field; this is
+            // what makes a traced execution's trace collected too
+            // (`trace_policy::trace_this_op`).
+            let op_trace = crate::common::op_modifier::resolve_cql_trace(template, &*parent)?;
             if has_batch && !matches!(mode, "raw" | "simple") {
                 crate::common::batch_rows::require_rows_follow_the_cursor(
                     &template.name,
@@ -977,6 +969,7 @@ impl DriverAdapter for CqlAdapter {
                         batch_writes: std::sync::atomic::AtomicU64::new(0),
                         trace_rate_bits: self.trace_rate_bits.clone(),
                         trace_log: self.trace_log.clone(),
+                        op_trace,
                         modifiers: batch_modifiers
                             .expect("batch modifier chain is built when has_batch"),
                     }) as Box<dyn OpDispenser>);
@@ -991,6 +984,7 @@ impl DriverAdapter for CqlAdapter {
                     fragments: Some(statements),
                     trace_rate_bits: self.trace_rate_bits.clone(),
                     trace_log: self.trace_log.clone(),
+                    op_trace,
                     modifiers,
                 }) as Box<dyn OpDispenser>);
             }
@@ -1001,6 +995,7 @@ impl DriverAdapter for CqlAdapter {
                     stmt_template: stmt_text.clone(),
                     trace_rate_bits: self.trace_rate_bits.clone(),
                     trace_log: self.trace_log.clone(),
+                    op_trace,
                     modifiers,
                 }) as Box<dyn OpDispenser>),
                 "simple" => Ok(Box::new(CqlRawDispenser {
@@ -1008,6 +1003,7 @@ impl DriverAdapter for CqlAdapter {
                     stmt_template: stmt_text.clone(),
                     trace_rate_bits: self.trace_rate_bits.clone(),
                     trace_log: self.trace_log.clone(),
+                    op_trace,
                     modifiers,
                 }) as Box<dyn OpDispenser>),
                 _ => {
@@ -1019,6 +1015,7 @@ impl DriverAdapter for CqlAdapter {
                             stmt_template: stmt_text.clone(),
                             trace_rate_bits: self.trace_rate_bits.clone(),
                             trace_log: self.trace_log.clone(),
+                            op_trace,
                             modifiers,
                         }) as Box<dyn OpDispenser>)
                     } else {
@@ -1176,6 +1173,7 @@ impl DriverAdapter for CqlAdapter {
                                 batch_writes: std::sync::atomic::AtomicU64::new(0),
                                 trace_rate_bits: self.trace_rate_bits.clone(),
                                 trace_log: self.trace_log.clone(),
+                                op_trace,
                                 // The batch-targeted chain — applied to the batch
                                 // itself, not its member statements.
                                 modifiers: batch_modifiers
@@ -1192,6 +1190,7 @@ impl DriverAdapter for CqlAdapter {
                                 fragments: None,
                                 trace_rate_bits: self.trace_rate_bits.clone(),
                                 trace_log: self.trace_log.clone(),
+                                op_trace,
                                 modifiers,
                             }) as Box<dyn OpDispenser>)
                         }
@@ -1295,6 +1294,9 @@ struct CqlRawDispenser {
     /// (sets the tracing flag on the statement) but skips the
     /// post-execute submit.
     trace_log: std::sync::Arc<LazyTraceLog>,
+    /// The op's own `cql_trace` field: `Some(true)` traces every
+    /// execution, `Some(false)` none, `None` leaves it to the rate.
+    op_trace: Option<bool>,
     /// SRD 73 universal per-op field overrides applied per
     /// execute. Empty chain → execute() takes the existing
     /// string fast-path. Non-empty chain → execute() builds
@@ -1361,8 +1363,7 @@ impl OpDispenser for CqlRawDispenser {
             // cheap (single 64-bit read); the RNG roll only fires
             // when the rate is non-zero, so the no-tracing hot
             // path stays effectively free.
-            let trace_rate = f64::from_bits(self.trace_rate_bits.load(Ordering::Acquire));
-            let trace_this = trace_rate > 0.0 && rand::random::<f64>() < trace_rate;
+            let trace_this = trace_policy::trace_this_op(&self.trace_rate_bits, self.op_trace);
 
             // Capture metadata for the trace log before running.
             // `started_at` is the wall-clock for the
@@ -1502,6 +1503,9 @@ struct CqlPreparedDispenser {
     /// (sets the tracing flag on the statement) but skips the
     /// post-execute submit.
     trace_log: std::sync::Arc<LazyTraceLog>,
+    /// The op's own `cql_trace` field: `Some(true)` traces every
+    /// execution, `Some(false)` none, `None` leaves it to the rate.
+    op_trace: Option<bool>,
     /// SRD 73 universal per-op field overrides applied per
     /// execute after the session-level consistency is set.
     /// Empty chain is a hot-path no-op.
@@ -1611,8 +1615,7 @@ impl OpDispenser for CqlPreparedDispenser {
             // cheap (single 64-bit read); the RNG roll only fires
             // when the rate is non-zero, so the no-tracing hot
             // path stays effectively free.
-            let trace_rate = f64::from_bits(self.trace_rate_bits.load(Ordering::Acquire));
-            let trace_this = trace_rate > 0.0 && rand::random::<f64>() < trace_rate;
+            let trace_this = trace_policy::trace_this_op(&self.trace_rate_bits, self.op_trace);
             if trace_this {
                 let _ = stmt.set_tracing(true);
             }
@@ -1799,6 +1802,9 @@ struct CqlBatchDispenser {
     /// (sets the tracing flag on each statement) but skips
     /// the post-execute submit.
     trace_log: std::sync::Arc<LazyTraceLog>,
+    /// The op's own `cql_trace` field: `Some(true)` traces every
+    /// execution, `Some(false)` none, `None` leaves it to the rate.
+    op_trace: Option<bool>,
     /// SRD 73 universal per-op field overrides. A batch is a statement too,
     /// so these target the `cass::Batch` itself — the driver reads the batch's
     /// own aspects (consistency, request timeout, tracing), NOT those of the
@@ -1921,8 +1927,7 @@ impl OpDispenser for CqlBatchDispenser {
             // (not per row / per sub-batch). Atomic load is cheap;
             // the RNG roll only fires when the rate is non-zero, so
             // the no-tracing hot path stays effectively free.
-            let trace_rate = f64::from_bits(self.trace_rate_bits.load(Ordering::Acquire));
-            let trace_this = trace_rate > 0.0 && rand::random::<f64>() < trace_rate;
+            let trace_this = trace_policy::trace_this_op(&self.trace_rate_bits, self.op_trace);
 
             // SRD-68 Push 5b' batch contract: "each iteration of the
             // batch is considered another pull … an iteration

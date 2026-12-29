@@ -528,6 +528,30 @@ pub(crate) fn symlink_any(target: &Path, link: &Path) -> std::io::Result<()> {
     }
 }
 
+/// The directory of the session this process is running: see
+/// [`announce_active_dir`].
+static ACTIVE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Record `dir` as the directory of the session this process is
+/// running. The runner calls this once the directory exists, before
+/// any adapter connects.
+///
+/// It is for a part of a run that writes a file of its own and is
+/// built from params alone, as a driver is: it asks [`active_dir`]
+/// where the session is, wherever `--session-path` put it. A later
+/// call replaces the earlier one, so a process that runs sessions one
+/// after another always names the current one.
+pub fn announce_active_dir(dir: &Path) {
+    *ACTIVE_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_path_buf());
+}
+
+/// The directory of the session this process is running, or `None` in
+/// a process that runs none (a tool, or a test that builds an adapter
+/// directly).
+pub fn active_dir() -> Option<PathBuf> {
+    ACTIVE_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Point `<sessions-root>/latest` at `session_dir`, but only when
 /// the dir lives under the sessions root — a path the user
 /// redirected elsewhere (`--session-path /tmp/x`) is left alone,
