@@ -47,9 +47,12 @@ params:
   # throughput — which is the demonstration.
   result_failure_window_floor: "100"
   # The windowed ATTEMPT-level guard. The floor only keeps a cold-start blip from
-  # tripping it; the RATE does the discriminating.
+  # tripping it; the RATE does the discriminating. So the floor is HALF of what a
+  # 1s window holds at `rate`, not all of it: a floor equal to the window's
+  # nominal volume is reached only while the full rate is delivered, and a
+  # loader that runs 10% slow on a busy host then never trips the guard at all.
   attempt_saturation_rate: "0.90"
-  attempt_window_floor: "20"
+  attempt_window_floor: "10"
   errors: ".*:warn,counter"
   # Sub-second cadence so a 1s window settles inside a short example.
   metrics_cadence: 50ms
@@ -124,7 +127,8 @@ phases:
   # ── saturated: every attempt fails ───────────────────────────────────────
   # At rate 20 a 1s window holds ~20 attempts, so the RESULT-level guard's floor
   # of 100 terminal failures is unreachable no matter how long this runs. The
-  # ATTEMPT-level guard divides by the same window it measures and fires.
+  # ATTEMPT-level guard divides by the same window it measures and fires once
+  # the window holds its floor of 10 attempts, half a second into the phase.
   saturated_load:
     cycles: "{cycles}"
     rate: "{rate}"
