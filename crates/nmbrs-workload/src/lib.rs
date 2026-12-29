@@ -82,8 +82,6 @@ pub mod bindpoints;
 /// The one boolean spelling (`true` / `false`) for params, fields
 /// and env flags.
 pub mod boolean;
-/// SRD-85 bundled-workload catalog (embedded workloads,
-/// tiers, exact-name lookup).
 pub mod catalog;
 pub mod construction;
 /// SRD-109 driver manifests (`driver=<name>` → adapter + library
@@ -102,7 +100,6 @@ pub mod op_text;
 pub mod op_verify;
 pub mod parse;
 pub mod polydat_matter;
-/// Type names a workload writes, resolved to polydat `PortType`s.
 pub mod port_types;
 pub mod report;
 pub mod report_synth;
@@ -110,9 +107,6 @@ pub mod report_synth;
 /// overrides.
 mod set_sugar;
 pub mod spectest;
-/// SRD-85 deep workload suggestions — the shared "did you mean"
-/// set over the local file hierarchy and the bundled catalog,
-/// used by completion and the resolver not-found paths.
 pub mod suggest;
 pub mod tags;
 pub mod template;

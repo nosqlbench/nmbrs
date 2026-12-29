@@ -96,27 +96,15 @@ pub mod fiber_engine;
 pub(crate) mod fiber_pool;
 pub mod fixture;
 mod inferred_inputs;
-/// Lifecycle event vocabulary: the kind-tag [`lifecycle::EventType`]
-/// and its [`lifecycle::SubjectKind`], shared by the readout
-/// binder and the checkpoint log.
 pub mod lifecycle;
 pub mod log_sink;
 pub mod observer;
 pub mod op_cells;
 pub mod op_modifier;
 pub mod opseq;
-/// SRD-86 — the optimizer service boundary: the `Optimizer`/`Objective`
-/// contract + registry the phase-execution driver uses, defined here in the
-/// core with no dependency on any algorithm crate. Public so algorithm crates
-/// (e.g. `nmbrs-optimizers`) can register against it and the CLI can discover.
 pub mod optimize;
 pub mod output_channel;
 pub(crate) mod params;
-/// Phase-end trigger registry — content-agnostic callbacks
-/// that fire after every phase completion or failure. Used by
-/// the `watch=plots` / `watch=report` CLI flags to keep an
-/// external view (plot image, report html) up-to-date as the
-/// run progresses.
 pub mod phase_end_triggers;
 /// The error spec a phase runs under (SRD-03 §"A phase's `errors:`").
 pub mod phase_errors;
@@ -133,11 +121,6 @@ pub mod polydat_nodes;
 pub(crate) mod profiler;
 pub(crate) mod readout_context;
 pub mod readouts;
-/// SRD-77 refine plan — pre-computed skip set + next-execution
-/// id, derived from a session's prior `phase_outcomes` rows.
-/// The runner builds one when `nmbrs refine` re-attaches to an
-/// existing session; the executor's phase-walk gate checks it
-/// before dispatching each phase's per-cycle work.
 pub mod refine_plan;
 pub(crate) mod relevancy;
 pub mod resource_pool;

@@ -1,7 +1,7 @@
 // Copyright 2024-2026 Jonathan Shook
 // SPDX-License-Identifier: Apache-2.0
 
-//! Type names a workload writes, resolved to polydat [`PortType`](crate::port_types::PortType)s.
+//! Type names a workload writes, resolved to polydat [`PortType`]s.
 //!
 //! A workload names polydat types outside polydat source: an
 //! `abstract:` interface's `needs:` / `yields:` / `results:` maps
@@ -11,7 +11,7 @@
 //! workload parse, with polydat's own diagnostic for a spelling it
 //! retired. Everything downstream reads the resolved type, and a
 //! crate that synthesizes workload text writes a type by printing
-//! the [`PortType`](crate::port_types::PortType), never by spelling a keyword itself.
+//! the [`PortType`], never by spelling a keyword itself.
 
 pub use polydat::ast::PortType;
 
