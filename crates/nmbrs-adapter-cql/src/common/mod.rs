@@ -56,6 +56,7 @@ mod fragment_points;
 pub mod fragment_sources;
 pub mod fragment_syntax;
 pub mod nodes;
+pub mod op_field;
 pub mod op_modifier;
 pub mod opmode;
 pub mod resolver;

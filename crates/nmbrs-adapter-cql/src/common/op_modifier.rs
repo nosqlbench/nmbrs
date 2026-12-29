@@ -13,17 +13,19 @@
 //! §"CQL universal field superset" for naming rationale.
 
 use nmbrs_runtime::op_modifier::{ModifierChain, OpFieldModifier};
+use nmbrs_workload::model::ParsedOp;
 use polydat::Kernel;
 use polydat::ast::Value;
-use polydat::kernel::interp::{KernelLookup, Lookup};
+
+use crate::common::op_field::op_field_value;
 
 /// Universal per-op field names supported by every CQL engine.
 ///
-/// Each name is resolvable from any Polydat scope by calling
-/// `kernel.lookup(name)`. The dispenser-initializer walks this
-/// list once per op-template at `map_op` time, asking the
-/// parent kernel for each name. Names that resolve become
-/// modifiers; names that don't are simply absent from the
+/// Each is written on the op, beside its statement. The
+/// dispenser-initializer walks this list once per op-template at
+/// `map_op` time and reads each field the op sets
+/// ([`crate::common::op_field::op_field_value`]): a field the op sets
+/// becomes a modifier, and one it does not set is absent from the
 /// resulting chain.
 ///
 /// Naming conventions documented in SRD 73 §"CQL universal
@@ -79,8 +81,10 @@ pub trait CqlModifierFactory {
     ) -> Result<Option<Box<dyn OpFieldModifier<Self::Statement>>>, String>;
 }
 
-/// Walk [`CQL_UNIVERSAL_FIELDS`], ask the Polydat scope for each name
-/// via `parent.lookup`, and build a typed `ModifierChain`.
+/// Walk [`CQL_UNIVERSAL_FIELDS`], read each one the op sets from the
+/// op's own fields (its `{name}` placeholders resolved through
+/// `parent`, the kernel the op is bound against), and build a typed
+/// `ModifierChain`.
 ///
 /// Two-phase contract per SRD 73:
 ///
@@ -95,8 +99,8 @@ pub trait CqlModifierFactory {
 /// the chain. Sessions with no sink installed produce chains
 /// that fall through the no-observer hot path.
 pub fn build_cql_modifier_chain<F>(
+    template: &ParsedOp,
     parent: &dyn Kernel,
-    op_label: impl Into<String>,
 ) -> Result<ModifierChain<F::Statement>, String>
 where
     F: CqlModifierFactory,
@@ -109,20 +113,29 @@ where
     // cassandra-cpp and scylla behave identically with no per-engine parsing.
     // The SAME resolver drives the batch path (which sets the timeout on the
     // batch, not its member statements), so statement and batch never diverge.
-    let timeout_ms: Option<u64> = resolve_cql_request_timeout_ms(parent)?;
+    let timeout_ms: Option<u64> = resolve_cql_request_timeout_ms(template, parent)?;
 
     for &field in CQL_UNIVERSAL_FIELDS {
         // Both timeout knobs are normalised into one modifier below.
         if field == "timeout" || field == "request_timeout_ms" {
             continue;
         }
-        let Some(value) = KernelLookup::new(parent).lookup(field) else {
-            continue; // user did not bind this field — driver default in force
+        let Some(value) = op_field_value(&template.op, parent, field)? else {
+            continue; // the op does not set this field — session default in force
         };
-        if let Some(m) = F::modifier_for(field, value)
+        match F::modifier_for(field, value)
             .map_err(|e| format!("CQL universal field '{field}': {e}"))?
         {
-            active.push(m);
+            Some(m) => active.push(m),
+            // The op set a field this engine has no setter for. Said
+            // once, when the op is built, rather than passed over.
+            None => nmbrs_runtime::observer::log(
+                nmbrs_runtime::observer::LogLevel::Warn,
+                &format!(
+                    "op '{}': CQL field '{field}' is not supported by this engine and is not applied",
+                    template.name
+                ),
+            ),
         }
     }
 
@@ -136,7 +149,7 @@ where
     }
 
     Ok(ModifierChain::new(
-        op_label,
+        template.name.clone(),
         active,
         nmbrs_runtime::op_modifier::session_sink(),
     ))
@@ -151,13 +164,16 @@ where
 /// [`build_cql_modifier_chain`] and any caller that needs the resolved value
 /// directly — a batch is a statement too, so the batch path builds its chain
 /// through the very same builder and never re-derives this independently.
-pub fn resolve_cql_request_timeout_ms(parent: &dyn Kernel) -> Result<Option<u64>, String> {
-    if let Some(v) = KernelLookup::new(parent).lookup("timeout") {
+pub fn resolve_cql_request_timeout_ms(
+    template: &ParsedOp,
+    parent: &dyn Kernel,
+) -> Result<Option<u64>, String> {
+    if let Some(v) = op_field_value(&template.op, parent, "timeout")? {
         return cql_timeout_value_to_ms(&v)
             .map(Some)
             .map_err(|e| format!("CQL universal field 'timeout': {e}"));
     }
-    if let Some(v) = KernelLookup::new(parent).lookup("request_timeout_ms") {
+    if let Some(v) = op_field_value(&template.op, parent, "request_timeout_ms")? {
         return match &v {
             Value::U64(ms) => Ok(Some(*ms)),
             other => Err(format!(

@@ -280,13 +280,12 @@ impl DriverAdapter for ScyllaCqlAdapter {
             // the scope doesn't bind contribute nothing. Critical-path
             // execute() just calls `chain.apply(&mut stmt)` — no
             // re-evaluation.
-            let op_label = template.name.clone();
             let modifiers_for_raw = crate::common::op_modifier::build_cql_modifier_chain::<
                 op_modifier::ScyllaModifierFactory<scylla::statement::Statement>,
-            >(&*parent, op_label.clone())?;
+            >(template, &*parent)?;
             let modifiers_for_prepared = crate::common::op_modifier::build_cql_modifier_chain::<
                 op_modifier::ScyllaModifierFactory<scylla::statement::prepared::PreparedStatement>,
-            >(&*parent, op_label)?;
+            >(template, &*parent)?;
 
             if mode == OpMode::Batch {
                 crate::common::batch_rows::require_rows_follow_the_cursor(
@@ -589,7 +588,7 @@ impl DriverAdapter for ScyllaCqlAdapter {
                                     op_modifier::ScyllaModifierFactory<
                                         scylla::statement::batch::Batch,
                                     >,
-                                >(&*parent, template.name.clone())?;
+                                >(template, &*parent)?;
                             Ok(Box::new(batch::ScyllaBatchDispenser::new(
                                 self.session.clone(),
                                 prepared_arc,

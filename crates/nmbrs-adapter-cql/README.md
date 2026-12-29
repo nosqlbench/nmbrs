@@ -124,6 +124,14 @@ These optional fields change how a statement runs:
 Either `batch` or `max_batch_size` turns the op into a batch. `raw`/`simple`
 ops are never batched.
 
+The first six are read once, when the op is built, so a `{name}` in one must
+have a value that is fixed for the phase: a workload param, an iteration
+variable or a `const`. A value the field cannot take (`consistency: SOMETIMES`)
+or a name that varies by cycle stops the phase before its first op. An op that
+does not set one of them takes the value its scope has for the field's name, if
+any (a workload param named `page_size` is the page size of every op that says
+nothing else), and otherwise the session's setting.
+
 An excerpt from [`crates/nmbrs/workloads/cql/baselinesv3/keyvalue.yaml`](https://github.com/nosqlbench/nmbrs/blob/main/crates/nmbrs/workloads/cql/baselinesv3/keyvalue.yaml),
 with its rampup phase and scenarios left out:
 

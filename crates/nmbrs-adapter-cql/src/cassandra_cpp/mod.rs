@@ -872,7 +872,7 @@ impl DriverAdapter for CqlAdapter {
             // into its dispenser.
             let modifiers = crate::common::op_modifier::build_cql_modifier_chain::<
                 op_modifier::CassModifierFactory<cass::Statement>,
-            >(&*parent, template.name.clone())?;
+            >(template, &*parent)?;
             // A batch is a statement too — resolve the SAME universal fields into a
             // batch-targeted chain so consistency / serial / request timeout /
             // tracing all reach the batch itself (the driver ignores member-
@@ -881,7 +881,7 @@ impl DriverAdapter for CqlAdapter {
             let batch_modifiers = if has_batch {
                 Some(crate::common::op_modifier::build_cql_modifier_chain::<
                     op_modifier::CassModifierFactory<cass::Batch>,
-                >(&*parent, template.name.clone())?)
+                >(template, &*parent)?)
             } else {
                 None
             };

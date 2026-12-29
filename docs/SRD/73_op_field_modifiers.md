@@ -1,6 +1,8 @@
 # SRD 73: Op Field Modifiers — Monadic Compose for Per-Op Adapter Settings
 
-*(DRAFT — not yet implemented)*
+*(P1 and P2 implemented: the trait, the chain and the sink are in
+`nmbrs-runtime`, and the CQL adapter builds a chain per op on both
+engines. P3 is not.)*
 
 ## Motivation
 
@@ -396,16 +398,45 @@ specific setter calls.
 
 ### Op-template field plumbing
 
-For the per-op fields to reach the Polydat scope, the workload parser
-must route them as op-template matter, not adapter sidecar. SRD 13d
-already specifies the op-template scope synthesis path — universal
-fields fall under that umbrella naturally. The workload-parser
-change is to add the universal field names to the allow-list for
-op-template fields (so they're not rejected as unknown).
+A universal field is written on the op, beside its statement:
 
-Each adapter's `known_op_fields()` declaration is extended with its
-own universal field names. The CQL adapter declares the five from
-the table above.
+```yaml
+select:
+  prepared: "SELECT ... FROM {keyspace}.{table} ..."
+  consistency: "{read_consistency}"
+  cql_trace: true
+```
+
+The workload parser keeps every key of an op that is not one of the
+core op keys as one of the op's own fields (`ParsedOp::op`), and that
+is where the dispenser initializer reads a universal field from. The
+CQL adapter has one reader, `common::op_field::op_field_value`, and
+the modifier chain, the request-timeout resolver and the trace policy
+all go through it:
+
+1. **The op states the field.** A YAML bool or number is that value.
+   A string is op text: a string that is one `{name}` and nothing
+   else is the value the op's kernel holds for the name, with its
+   type; any other string has its `{name}` placeholders filled in
+   through the same kernel, as a statement's are. A per-op field is
+   read once, when the op is built, so every name in it must have a
+   value that is fixed for the phase activation (a workload param, an
+   iteration variable, a `const`); a name that varies by cycle is
+   refused, and so is a value the field cannot take.
+2. **The op does not state it.** The value is what the op's scope
+   holds for the field's own name, if anything: a workload param or a
+   binding named `consistency` is the consistency of every op beneath
+   it that says nothing else.
+3. **Neither.** No modifier; the session's setting is in force.
+
+Names are resolved through the kernel in every case; there is no
+second resolution path. A field the op states is never passed over:
+it is applied, or the op is refused when it is built. A field the op
+states that the engine has no setter for is logged as a warning when
+the op is built.
+
+The CQL adapter's op vocabulary is open (`known_op_fields()` returns
+`None`), so the universal fields need no allow-list entry.
 
 ### Precedence — single chain through GK
 
@@ -413,14 +444,13 @@ the table above.
 |-----------------------------------------------------|------------------------------|---------------------|
 | Driver native default                               | session connect              | (loser)             |
 | Workload `params: { request_timeout_ms: 60000 }`   | session connect             | overrides default   |
-| Per-op field on op template                         | per-statement                | wins over both      |
+| A name in the op's scope (`params:`, a binding)     | per-statement                | wins over the two above |
+| Per-op field on op template                         | per-statement                | wins over all       |
 
-This is NOT a new precedence machine. It's the existing Polydat scope-
-chain `lookup` resolution order (folded outputs → extern auto-
-passthrough → shared cells; SRD 13c §"Visibility Rules"). Per-op
-fields land deepest in the scope chain because the op-template is
-the innermost scope; they shadow workload-level bindings via the
-standard SRD-16 walk-up.
+A name in scope is found by the existing Polydat scope-chain `lookup`
+resolution order (folded outputs → extern auto-passthrough → shared
+cells; SRD 13c §"Visibility Rules"). What the op itself states is
+read from the op and outranks it (§"Op-template field plumbing").
 
 ### Cost model
 
@@ -446,9 +476,9 @@ No adapter changes.
 **P2 — CQL universal field surface + per-engine wiring**.
 `CQL_UNIVERSAL_FIELDS` selector list in `crates/nmbrs-adapter-cql/src/common/
 op_modifier.rs`. Per-engine modifier impls. Dispenser-initializer
-wiring (`map_op` builds the chain via `parent.lookup`). Op-template
-field plumbing so per-op fields reach Polydat scope. `known_op_fields()`
-extension.
+wiring (`map_op` builds the chain). Op-template field plumbing: a
+field the op states is read from the op, its names resolved through
+the op's kernel (§"Op-template field plumbing").
 
 **P3 — Workload migration**. `idx_sweep` cleanup ops switch to per-
 op `request_timeout_ms: 300000`. SRD-44a JSON event-log sink
