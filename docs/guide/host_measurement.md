@@ -386,8 +386,9 @@ report:
     table load_totals:
       group_by: device
       label "load — what it wrote, by device"
-      query: written: host_cgroup_io_write_bytes_total{phase="host_after",cgroup="node"} - ignoring(phase) host_cgroup_io_write_bytes_total{phase="host_before",cgroup="node"}
-      header written: bytes the node wrote
+      column written:
+        query: host_cgroup_io_write_bytes_total{phase="host_after",cgroup="node"} - ignoring(phase) host_cgroup_io_write_bytes_total{phase="host_before",cgroup="node"}
+        note: bytes the node wrote
 ```
 
 A workload with a `report:` block renders that block and not the
