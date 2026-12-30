@@ -2001,6 +2001,30 @@
     {
       "input": "rate(m[$__interval:5m])",
       "expected": "rate(m[:5m])"
+    },
+    {
+      "input": "label_set(m, \"source\", \"measured\")",
+      "expected": "label_set(m, \"source\", \"measured\")"
+    },
+    {
+      "input": "label_del(m, \"a\", \"b\")",
+      "expected": "label_del(m, \"a\", \"b\")"
+    },
+    {
+      "input": "label_keep(m, \"a\")",
+      "expected": "label_keep(m, \"a\")"
+    },
+    {
+      "input": "label_copy(m, \"src\", \"dst\")",
+      "expected": "label_copy(m, \"src\", \"dst\")"
+    },
+    {
+      "input": "label_move(m, \"src\", \"dst\")",
+      "expected": "label_move(m, \"src\", \"dst\")"
+    },
+    {
+      "input": "label_value(topk(1, m) by (state), \"in_flight\")",
+      "expected": "label_value(topk(1, m) by (state), \"in_flight\")"
     }
   ]
 }

@@ -1067,10 +1067,11 @@ fn evaluate_transform(
     Ok(series)
 }
 
-/// Dispatch [`FuncExpr`] by name. Aggregate functions
-/// (sum/avg/min/max/count and friends) handle their `by` /
-/// `without` modifiers here; transform / rollup functions
-/// will land in subsequent passes.
+/// Dispatch [`FuncExpr`] by name: aggregates (which handle their
+/// `by` / `without` modifiers here), rollups, the element-wise
+/// transforms of [`TransformFn`], and the label functions of
+/// `label_fns`. Any other name parses and is reported as not yet
+/// implemented.
 fn evaluate_func(ctx: &EvalContext<'_>, f: &FuncExpr) -> Result<Vec<Series>, EvalError> {
     if f.name.is_empty() {
         return Err(EvalError::NotYetImplemented(
@@ -1094,8 +1095,12 @@ fn evaluate_func(ctx: &EvalContext<'_>, f: &FuncExpr) -> Result<Vec<Series>, Eva
     if let Some(t) = TransformFn::from_name(&f.name) {
         return evaluate_transform(ctx, f, t);
     }
+    if let Some(op) = crate::label_fns::LabelFn::from_name(&f.name) {
+        return crate::label_fns::evaluate_label_fn(ctx, f, op);
+    }
     Err(EvalError::NotYetImplemented(
-        "non-aggregate / non-rollup function calls",
+        "this function (it parses; the evaluator runs aggregates, rollups, \
+         abs/ceil/floor/round and label_set/del/keep/copy/move/value)",
     ))
 }
 

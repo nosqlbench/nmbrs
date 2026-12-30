@@ -820,6 +820,23 @@ pub fn rollup_function_names_starting_with(
         .collect()
 }
 
+/// The transform functions the evaluator runs. Every other name of
+/// [`TRANSFORM_FUNCTIONS_SPEC`] parses and is not yet evaluated.
+pub const TRANSFORM_FUNCTIONS_EVALUATED: &[&str] = &["abs", "ceil", "floor", "round"];
+
+/// The label functions the evaluator runs. Every other name of
+/// [`LABEL_FUNCTIONS_SPEC`] parses and is not yet evaluated.
+/// `alias` is here because the parser writes it as a `label_set`.
+pub const LABEL_FUNCTIONS_EVALUATED: &[&str] = &[
+    "alias",
+    "label_copy",
+    "label_del",
+    "label_keep",
+    "label_move",
+    "label_set",
+    "label_value",
+];
+
 /// All callable names (aggregate + rollup + transform +
 /// label) starting with `prefix`. The metricsql expression-
 /// completer's main entry point: at any position where a
@@ -827,10 +844,20 @@ pub fn rollup_function_names_starting_with(
 ///
 /// `evaluable_only=true` filters the bulk parser-only lists
 /// (transforms, labels, extra rollups) out — leaving only
-/// names with [`EvalSupport::ParserAndEval`] coverage.
+/// names the evaluator runs: those with
+/// [`EvalSupport::ParserAndEval`] coverage, and
+/// [`TRANSFORM_FUNCTIONS_EVALUATED`] and
+/// [`LABEL_FUNCTIONS_EVALUATED`].
 pub fn callable_names_starting_with(prefix: &str, evaluable_only: bool) -> Vec<&'static str> {
     let mut out = aggregate_op_names_starting_with(prefix, evaluable_only);
     out.extend(rollup_function_names_starting_with(prefix, evaluable_only));
+    out.extend(
+        TRANSFORM_FUNCTIONS_EVALUATED
+            .iter()
+            .chain(LABEL_FUNCTIONS_EVALUATED)
+            .filter(|n| n.starts_with(prefix))
+            .copied(),
+    );
     if !evaluable_only {
         out.extend(
             EXTRA_ROLLUP_FUNCTIONS_SPEC
@@ -1191,6 +1218,71 @@ mod tests {
             filtered.is_empty(),
             "evaluable_only should drop all parser-only entries: {filtered:?}"
         );
+    }
+
+    /// Pin: the transform and label functions the registry says are
+    /// evaluated are the ones the evaluator dispatches, and no
+    /// others. A name the evaluator does not know is answered
+    /// `NotYetImplemented`; any other answer means it was dispatched.
+    #[test]
+    fn evaluated_transform_and_label_marks_track_evaluator_dispatch() {
+        use crate::eval::{
+            DataSourceError, EvalContext, EvalError, Matcher, MetricAccess, Vector, evaluate,
+        };
+        struct Empty;
+        impl MetricAccess for Empty {
+            fn select_range(
+                &self,
+                _matchers: &[Matcher],
+                _start: i64,
+                _end: i64,
+            ) -> Result<Vector, DataSourceError> {
+                Ok(Vector::default())
+            }
+        }
+        // A few names are templates of a fixed arity, so a call is
+        // tried in each shape until one parses.
+        let dispatched = |name: &str, shapes: &[&str]| -> bool {
+            let ctx = EvalContext {
+                data: &Empty,
+                start_ms: 0,
+                end_ms: 0,
+                step_ms: 1,
+                lookback_ms: None,
+                query_start_ms: None,
+                query_end_ms: None,
+            };
+            let ast = shapes
+                .iter()
+                .find_map(|args| crate::parser::parse(&format!("{name}{args}")).ok())
+                .unwrap_or_else(|| panic!("'{name}' parses in none of {shapes:?}"));
+            !matches!(evaluate(&ctx, &ast), Err(EvalError::NotYetImplemented(_)))
+        };
+        let transform_shapes: &[&str] = &["(x)", "(x, x)", "(x, x, x)", "()"];
+        let label_shapes: &[&str] = &["(x, \"a\", \"b\")", "(x, \"a\")", "(x, 1)", "(x)"];
+        for (spec, evaluated, shapes) in [
+            (
+                TRANSFORM_FUNCTIONS_SPEC,
+                TRANSFORM_FUNCTIONS_EVALUATED,
+                transform_shapes,
+            ),
+            (
+                LABEL_FUNCTIONS_SPEC,
+                LABEL_FUNCTIONS_EVALUATED,
+                label_shapes,
+            ),
+        ] {
+            for name in evaluated {
+                assert!(spec.contains(name), "'{name}' is not a name of the spec");
+            }
+            for name in spec {
+                assert_eq!(
+                    dispatched(name, shapes),
+                    evaluated.contains(name),
+                    "'{name}': the registry and the evaluator disagree about whether it runs"
+                );
+            }
+        }
     }
 
     #[test]

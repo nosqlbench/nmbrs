@@ -56,6 +56,7 @@
 pub mod ast;
 pub mod eval;
 pub mod grammar;
+mod label_fns;
 pub mod lexer;
 pub mod parser;
 pub mod prettifier;

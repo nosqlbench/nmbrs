@@ -69,6 +69,8 @@ Editing this list edits the language surface.
 | `AggregateOp::from_name`        | `sum avg min max count group stddev stdvar` |
 | `ParameterizedAggregateOp::from_name` | `topk bottomk quantile`                |
 | `RollupFn::from_name`           | `rate increase delta sum_over_time avg_over_time min_over_time max_over_time count_over_time last_over_time first_over_time stddev_over_time stdvar_over_time` (plus `quantile_over_time` which is dispatched separately because it takes a leading scalar) |
+| `TransformFn::from_name`        | `abs ceil floor round` |
+| `LabelFn::from_name` (`label_fns.rs`) | `label_set label_del label_keep label_copy label_move label_value`; `alias` runs through `label_set`, which is how the parser writes it |
 
 Names not in any of these tables parse fine but the
 evaluator returns `EvalError::NotYetImplemented` at run
@@ -115,6 +117,14 @@ sources:
    `EvalSupport::ParserAndEval`. Drift in either direction
    (an entry's support flag flips, or the eval subset
    widens without a registry update) fails here.
+
+4. **`grammar::tests::evaluated_transform_and_label_marks_track_evaluator_dispatch`**
+   evaluates a call of every name in the transform and label
+   lists of the spec against an empty source, and asserts that
+   the names answered with anything but "not yet implemented"
+   are exactly `TRANSFORM_FUNCTIONS_EVALUATED` and
+   `LABEL_FUNCTIONS_EVALUATED`. Those two lists are what
+   completion offers under `evaluable_only`.
 
 The fixture harnesses
 (`crates/nmbrs-metricsql/tests/parity.rs`) close the loop on the
@@ -176,13 +186,18 @@ The crate's mission is a **subset evaluator** (per
 the parser accepts but the evaluator deliberately doesn't
 implement:
 
-- **Transform functions** (`abs`, `ceil`, `clamp`,
-  `histogram_quantile`, `round`, `scalar`, `sqrt`,
-  `vector`, …) — the evaluator returns NYI; these
-  intentionally don't have registry entries until an
-  evaluator-side implementation lands.
-- **Label-rewriting functions** (`label_join`,
-  `label_replace`) — same status.
+- **Transform functions** other than `abs`, `ceil`, `floor`
+  and `round` (`clamp`, `histogram_quantile`, `scalar`,
+  `sqrt`, `vector`, …) — the evaluator returns NYI.
+- **Label functions that rewrite a label's text by a
+  pattern** (`label_replace`, `label_join`,
+  `label_transform`, `label_map`, and the rest of the
+  upstream list) — same status. The six that set, remove,
+  copy and read labels are evaluated (§1.2): a report reads
+  a label as a figure with `label_value`, as in "the step
+  at which throughput peaked", and tells a measured value
+  from a reference beside it with `label_set`
+  ([SRD-116](116_report_presentation.md) §12).
 - **`@<modifier>`** subquery anchors — parses, no eval.
 - **`with` expressions** — parser handles them; evaluator
   does not.
