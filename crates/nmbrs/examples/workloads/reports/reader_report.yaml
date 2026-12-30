@@ -1,0 +1,176 @@
+#!/usr/bin/env nmbrs
+# reader_report.yaml — a report written for a reader (SRD-116).
+#
+# Everything on the page it renders is declared here: the title, the
+# prose and the figures quoted in it, what each column is called and
+# the unit it is shown in, the order and the names of the rows, and
+# the published figures the run is set beside. Nothing is arranged
+# after the run by another tool.
+#
+#   nmbrs run workload=reader_report.yaml
+#
+# The report is `summary.md` in the session directory. It can be
+# rendered again from the session at any time, to the same page:
+#
+#   nmbrs report all
+#
+# Run it for a second dataset and render the two sessions as ONE
+# report. The same tables then hold a row for each dataset:
+#
+#   nmbrs run workload=reader_report.yaml --session-path runs/small
+#   nmbrs run workload=reader_report.yaml dataset_name=large --session-path runs/large
+#   nmbrs report all --session-path runs/small --session-path runs/large --out rendered
+#
+# `--out` is where that page is written. Neither session is written
+# into, and neither is opened where it is: the render reads copies.
+#
+# What to read here:
+#
+#   document:    the title block, where Run Details goes, and plain
+#                headings (`## Recall`, not `## 2. Recall (table)`).
+#   reference:   figures the run did not measure, as series. Any
+#                expression of the report reads them by name.
+#   text         a body indented under its `text` line and kept as
+#                written. `[[ <metricsql> | fields ]]` is one value
+#                computed from the session; `{param}` is a param.
+#   column       a column with its presentation: title, unit,
+#                precision, scale, note.
+#   key          how a label's values are named and ordered.
+#   pivot:       a label laid across the table instead of down it.
+#   transpose:   measures down the side, for a summary.
+#   query: >-    a long expression, on the lines indented under it.
+#
+#   nmbrs report table --help      lists every one of these.
+
+#@ case the_report_is_rendered_from_the_run
+#@   run
+#@   expect 4 completed, 0 failed
+#@   expect rendered 3 item\(s\); 0 failure\(s\)
+#@   metric sum(max_over_time(cycles_total[30d])) by (dataset)
+#@     series one
+#@     at-least 400
+#@ case a_second_dataset_is_another_run_of_the_same_file
+#@   run dataset_name=large
+#@   expect rendered 3 item\(s\); 0 failure\(s\)
+
+description: |
+  A two-stage sweep whose report is a finished page: a title, a
+  computed summary, and tables with named rows, units, a pivot and a
+  published reference beside the measured values.
+
+params:
+  # Names the run. It becomes the `dataset` label of every series the
+  # run records, which is what tells two runs apart when their
+  # sessions are rendered together.
+  dataset_name: "small"
+  probe_cycles: "100"
+
+scenarios:
+  default:
+    - for: "dataset in {dataset_name}"
+      phases:
+        - for: "stage in before, after"
+          phases:
+            - for: "depth in 10, 100"
+              phases:
+                - probe
+
+phases:
+
+  probe:
+    adapter: stdout
+    cycles: "{probe_cycles}"
+    rate: 100
+    ops:
+      one:
+        stmt: "probe"
+
+report:
+
+  # The title names nothing that differs from one run to the next.
+  # What differs is a label, and so a row: rendered over two
+  # sessions, a `{dataset_name}` here would have two values, and the
+  # render says so and stops short of choosing one.
+  document:
+    title: "Probe throughput"
+    subtitle: "{probe_cycles} probes a step, [[ sum(max_over_time(cycles_total[30d])) | precision=0 unit=probes ]] in all"
+    frame: minimal
+    headings: plain
+
+  # Published figures for the same sweep. The labels are chosen to
+  # line up with the run's own, which is how each lands in its row.
+  reference: |
+    published_rate{dataset="small",depth="10"} 180
+    published_rate{dataset="small",depth="100"} 190
+    published_rate{dataset="large",depth="10"} 150
+    published_rate{dataset="large",depth="100"} 160
+
+  page: |
+    text summary as "Summary":
+      Each stage ran the probe at two depths.
+
+      - The fastest step ran at
+        [[ max(max_over_time(cycles_total_rate[30d])) | precision=0 unit=probes/s ]].
+      - The slowest mean service time of any step was
+        [[ max(max_over_time(cycles_servicetime_mean[30d])) | unit=ms precision=3 ]].
+
+    table by_depth:
+      label "Throughput by depth"
+      group_by: dataset, depth
+      pivot: stage
+      key dataset:
+        title: Dataset
+      key depth:
+        title: Depth
+        unit: rows
+      key stage:
+        value before: Before
+        value after: After
+      column rate:
+        query: max(max_over_time(cycles_total_rate[30d])) by (dataset, stage, depth)
+        title: "[stage]: throughput"
+        unit: probes/s
+        precision: 0
+      # `and on (...)` keeps the published figures of the rows that
+      # were measured, so a run of one dataset does not draw a row for
+      # each dataset the reference block happens to hold.
+      column published:
+        query: >-
+          max(published_rate) by (dataset, depth)
+          and on (dataset, depth)
+          max(max_over_time(cycles_total_rate[30d])) by (dataset, depth)
+        title: Published throughput
+        unit: probes/s
+        precision: 0
+        note: from the reference block
+
+    table at_a_glance:
+      label "At a glance"
+      group_by: stage
+      transpose: true
+      measure_title: Measure
+      key stage:
+        value before: Before
+        value after: After
+      column probes:
+        query: sum(max_over_time(cycles_total[30d])) by (stage)
+        title: Probes run
+        scale: none
+        precision: 0
+      column service:
+        query: max(max_over_time(cycles_servicetime_mean[30d])) by (stage)
+        title: Slowest mean service time
+        unit: ms
+        precision: 3
+      # `topk` keeps the series it picks, labels and all, and
+      # `label_value` reads one of those labels as the figure: not how
+      # fast the fastest step was, but which step it was.
+      column fastest_depth:
+        query: >-
+          max(label_value(
+            topk(1, max(max_over_time(cycles_total_rate[30d])) by (stage, depth)) by (stage),
+            "depth")) by (stage)
+        title: Depth of the fastest step
+        unit: rows
+        scale: none
+        precision: 0

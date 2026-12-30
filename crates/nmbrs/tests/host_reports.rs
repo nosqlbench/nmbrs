@@ -90,9 +90,8 @@ fn example(name: &str) -> String {
 }
 
 /// A rendered report table: its column names and its rows by their
-/// first cell. A header cell is `name<br>definition…`, with `<br>` in
-/// place of each `_` and space, so a column is found by the words of
-/// its name.
+/// first cell. A header cell is the column's name, its unit when it
+/// has one, and under them its definition: `name (unit)<br>definition`.
 struct Table {
     headers: Vec<String>,
     rows: Vec<Vec<String>>,
@@ -115,14 +114,19 @@ impl Table {
         Self { headers, rows }
     }
 
-    /// The cell of the row named `row` in the column whose header
-    /// begins with the words of `column`.
+    /// The cell of the row named `row` in the column named `column`.
     fn cell(&self, row: &str, column: &str) -> &str {
-        let begins = format!("{}<br>", column.replace('_', "<br>"));
+        let name_of = |header: &str| -> String {
+            let first_line = header.split("<br>").next().unwrap_or(header);
+            match first_line.rsplit_once(" (") {
+                Some((name, unit)) if unit.ends_with(')') => name.to_string(),
+                _ => first_line.to_string(),
+            }
+        };
         let at = self
             .headers
             .iter()
-            .position(|h| h.starts_with(&begins))
+            .position(|h| name_of(h) == column)
             .unwrap_or_else(|| panic!("no column {column} in {:?}", self.headers));
         let found = self
             .rows

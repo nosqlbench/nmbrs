@@ -56,14 +56,18 @@ fn a_plain_phases_designations_are_columns_of_the_phases_table() {
     let spine = spine();
     assert!(
         spine.contains(
-            r#"query: cpu: avg(avg_over_time(sysmon_cpu_util_mean{phase=~"load|settle",phase_samples="overlapping"}[30d])) by (phase)"#
+            concat!(
+                "column cpu:\n    ",
+                r#"query: avg(avg_over_time(sysmon_cpu_util_mean{phase=~"load|settle",phase_samples="overlapping"}[30d])) by (phase)"#
+            )
         ),
         "{spine}"
     );
     assert!(
-        spine.contains(
-            r#"query: rows: max(last_over_time(result_success{phase=~"load"}[30d])) by (phase)"#
-        ),
+        spine.contains(concat!(
+            "column rows:\n    ",
+            r#"query: max(last_over_time(result_success{phase=~"load"}[30d])) by (phase)"#
+        )),
         "{spine}"
     );
     // The contract's columns still cover every phase, designated or not.
@@ -85,7 +89,7 @@ fn a_sampler_designation_carries_its_matchers_and_mode() {
         "{spine}"
     );
     assert!(
-        spine.contains(r#"header node: avg(sysmon_cgroup_cpu_cores{cgroup="node"})"#),
+        spine.contains(r#"note: avg(sysmon_cgroup_cpu_cores{cgroup="node"})"#),
         "{spine}"
     );
     assert!(
@@ -95,7 +99,7 @@ fn a_sampler_designation_carries_its_matchers_and_mode() {
         "{spine}"
     );
     assert!(
-        spine.contains("header settle_rows: max(sysmon_ram_util, closing)"),
+        spine.contains("note: max(sysmon_ram_util, closing)"),
         "{spine}"
     );
 }
@@ -138,9 +142,10 @@ fn a_phases_own_host_family_is_selected_plainly() {
     let v = synthesize(&wl(&yaml)).unwrap().unwrap();
     let spine = v["phases"].as_str().unwrap();
     assert!(
-        spine.contains(
-            r#"query: own: max(max_over_time(phase_sysmon_cpu_util_max{phase=~"load"}[30d])) by (phase)"#
-        ),
+        spine.contains(concat!(
+            "column own:\n    ",
+            r#"query: max(max_over_time(phase_sysmon_cpu_util_max{phase=~"load"}[30d])) by (phase)"#
+        )),
         "{spine}"
     );
     let err = parse_error("avg(phase_sysmon_cpu_util, within)");
@@ -154,8 +159,8 @@ fn a_phases_own_host_family_is_selected_plainly() {
 #[test]
 fn a_taken_column_name_is_qualified_by_its_phase() {
     let spine = spine();
-    assert!(spine.contains("query: settle_rows:"), "{spine}");
-    assert!(spine.contains("query: load_count:"), "{spine}");
+    assert!(spine.contains("column settle_rows:"), "{spine}");
+    assert!(spine.contains("column load_count:"), "{spine}");
 }
 
 /// A sampler designation under an anchored sweep is read over each
@@ -179,7 +184,10 @@ phases:
     let view = v["view_sweep"].as_str().unwrap();
     assert!(
         view.contains(
-            r#"query: cpu: max(max_over_time(sysmon_cpu_util_max{phase="tick",phase_samples="within"}[30d])) by (k)"#
+            concat!(
+                "column cpu:\n    ",
+                r#"query: max(max_over_time(sysmon_cpu_util_max{phase="tick",phase_samples="within"}[30d])) by (k)"#
+            )
         ),
         "{view}"
     );

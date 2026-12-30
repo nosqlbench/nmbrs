@@ -72,6 +72,13 @@ pub(super) fn family_known(phase: &WorkloadPhase, family: &str) -> bool {
 
 /// Human form of a designation's aggregate — the legend spelling
 /// (`avg(load_weight)`, `rate(result_success)`, `span()`).
+/// One synthesized column, as a `column` block (SRD-116 §2): its
+/// expression, and its definition as the note under its heading, so
+/// that the rendered table explains its own values.
+pub(super) fn column_block(name: &str, query: &str, note: &str) -> String {
+    format!("  column {name}:\n    query: {query}\n    note: {note}\n")
+}
+
 pub(super) fn agg_desc(km: &KeyMetric) -> String {
     if km.agg == KeyAgg::Span {
         return "span()".to_string();

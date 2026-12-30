@@ -99,17 +99,22 @@ report:
     table load_totals:
       group_by: proc
       label "load — totals by process"
-      query: cpu_seconds: host_proc_cpu_seconds_total{phase="host_after"} - ignoring(phase) host_proc_cpu_seconds_total{phase="host_before"}
-      header cpu_seconds: CPU time, after less before
-      query: bytes_written: host_proc_write_bytes_total{phase="host_after"} - ignoring(phase) host_proc_write_bytes_total{phase="host_before"}
-      header bytes_written: sent to storage, after less before
-      query: rss_after: host_proc_rss_bytes{phase="host_after"}
-      header rss_after: resident memory at the second reading
+      column cpu_seconds:
+        query: host_proc_cpu_seconds_total{phase="host_after"} - ignoring(phase) host_proc_cpu_seconds_total{phase="host_before"}
+        note: CPU time, after less before
+      column bytes_written:
+        query: host_proc_write_bytes_total{phase="host_after"} - ignoring(phase) host_proc_write_bytes_total{phase="host_before"}
+        note: sent to storage, after less before
+      column rss_after:
+        query: host_proc_rss_bytes{phase="host_after"}
+        note: resident memory at the second reading
   dir_growth: |
     table dir_growth:
       group_by: dir
       label "load — what it added to the directory"
-      query: bytes_added: host_dir_apparent_bytes{phase="host_after"} - ignoring(phase) host_dir_apparent_bytes{phase="host_before"}
-      header bytes_added: sum of file lengths, after less before
-      query: disk_added: host_dir_bytes{phase="host_after"} - ignoring(phase) host_dir_bytes{phase="host_before"}
-      header disk_added: space allocated, after less before
+      column bytes_added:
+        query: host_dir_apparent_bytes{phase="host_after"} - ignoring(phase) host_dir_apparent_bytes{phase="host_before"}
+        note: sum of file lengths, after less before
+      column disk_added:
+        query: host_dir_bytes{phase="host_after"} - ignoring(phase) host_dir_bytes{phase="host_before"}
+        note: space allocated, after less before

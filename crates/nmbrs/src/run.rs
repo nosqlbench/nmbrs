@@ -679,7 +679,7 @@ fn print_post_run_reports(
     // (`args_request_dryrun` / SRD-44), so `latest` still points at the previous
     // REAL session. Falling back to it here made every post-run artifact of a
     // dry-run land in that unrelated session — scenario_tree.txt written into it,
-    // its summary.md rewritten, and `render_session_reports` / `auto_inject_details`
+    // its summary.md rewritten, and `render_session_reports` / `frame_session_reports`
     // reading ITS metrics.db. Verified by running a dry-run and watching a
     // finished session's files change. The CLI never learns the dry-run's own
     // directory (the runner does not report it back), so the honest answer is
@@ -714,7 +714,7 @@ fn print_post_run_reports(
                 }
             }
         }
-        auto_inject_details(dir);
+        crate::report_frame::frame_session_reports(dir);
     }
 
     // Same rule as above: with no directory this run owns, there are no summaries
@@ -773,162 +773,6 @@ fn print_post_run_reports(
     if !silent_console {
         print_post_run_summary(run_state, run_result, session_dir.as_deref());
     }
-}
-
-/// SRD-46 Details auto-injection: walk every output markdown
-/// file in the session directory (default `summary.md` plus
-/// every named file referenced by `report.<name>` items'
-/// `target` line) and prepend a session-context section.
-///
-/// Source data: `session_metadata` rows the runner persists at
-/// end-of-run (`session`, `start_time`, `end_time`,
-/// `phase_count`, `scenario_count`, `workload_file`,
-/// `adapter`).
-fn auto_inject_details(session_dir: &std::path::Path) {
-    inject_run_details(&session_dir.join("metrics.db"), session_dir, &[], true);
-}
-
-/// Write the Run Details section, from the facts the session stored,
-/// as the first section of every report file under `out_dir`: the
-/// default `summary.md`, each file a persisted report item targets,
-/// and each of `also_files` (the targets of a report being rendered
-/// now, which the persisted items may not name).
-///
-/// A re-render calls this as the run does, so a re-rendered file
-/// carries the same block. A file that does not exist is not created,
-/// except `summary.md` when `create_summary` is set, which the run's
-/// own render does: every session has one.
-pub(crate) fn inject_run_details(
-    db_path: &std::path::Path,
-    out_dir: &std::path::Path,
-    also_files: &[String],
-    create_summary: bool,
-) {
-    let session_dir = out_dir;
-    if !db_path.exists() {
-        return;
-    }
-    let conn = match rusqlite::Connection::open(db_path) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-
-    // Per-execution metadata for the latest execution (falls back to
-    // legacy session_metadata, which still holds the invariant
-    // `session` key).
-    let read_meta = |key: &str| -> Option<String> {
-        nmbrs_metrics::reporters::sqlite::latest_execution_metadata_value(&conn, key)
-    };
-
-    let session_id = read_meta("session").unwrap_or_else(|| "?".into());
-    let workload = read_meta("workload_file")
-        .or_else(|| read_meta("workload"))
-        .unwrap_or_else(|| "(inline)".into());
-    let scenario = read_meta("scenario").unwrap_or_else(|| "?".into());
-    let adapter = read_meta("adapter").unwrap_or_else(|| "?".into());
-    let phase_count = read_meta("phase_count").unwrap_or_else(|| "?".into());
-    let scenario_count = read_meta("scenario_count").unwrap_or_else(|| "?".into());
-    let start_time = read_meta("start_time").and_then(|s| s.parse::<u64>().ok());
-    let end_time = read_meta("end_time").and_then(|s| s.parse::<u64>().ok());
-    let duration = match (start_time, end_time) {
-        (Some(s), Some(e)) if e >= s => format_duration(e - s),
-        _ => "?".to_string(),
-    };
-    let started = start_time
-        .map(format_unix_seconds)
-        .unwrap_or_else(|| "?".to_string());
-    let ended = end_time
-        .map(format_unix_seconds)
-        .unwrap_or_else(|| "?".to_string());
-
-    let body = format!(
-        "| Field | Value |\n\
-         | --- | --- |\n\
-         | Session | `{session_id}` |\n\
-         | Workload | `{workload}` |\n\
-         | Scenario | `{scenario}` |\n\
-         | Adapter | `{adapter}` |\n\
-         | Started | {started} |\n\
-         | Ended | {ended} |\n\
-         | Duration | {duration} |\n\
-         | Phases | {phase_count} |\n\
-         | Scenarios | {scenario_count} |\n",
-    );
-
-    // Collect every distinct target file referenced by any
-    // persisted report item, plus the default summary.md.
-    let mut files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    files.insert("summary.md".into());
-    for (_k, value) in
-        nmbrs_metrics::reporters::sqlite::latest_execution_metadata_like(&conn, "report.%")
-    {
-        for line in value.lines() {
-            if let Some(rest) = line.strip_prefix("target ") {
-                files.insert(rest.trim().to_string());
-            }
-        }
-    }
-
-    files.extend(also_files.iter().cloned());
-
-    for f in &files {
-        let path = session_dir.join(f);
-        // A target that no item rendered into is not a report file.
-        if !path.exists() && !(create_summary && f == "summary.md") {
-            continue;
-        }
-        if let Err(e) =
-            crate::report::write_named_section_first(&path, "run_details", "Run Details", &body)
-        {
-            nmbrs_runtime::diag!(
-                nmbrs_runtime::observer::LogLevel::Warn,
-                "details auto-inject failed on '{}': {e}",
-                path.display()
-            );
-        }
-    }
-}
-
-/// `123` → `2m 3s` / `7261` → `2h 1m 1s`.
-fn format_duration(seconds: u64) -> String {
-    let h = seconds / 3600;
-    let m = (seconds % 3600) / 60;
-    let s = seconds % 60;
-    if h > 0 {
-        format!("{h}h {m}m {s}s")
-    } else if m > 0 {
-        format!("{m}m {s}s")
-    } else {
-        format!("{s}s")
-    }
-}
-
-/// UNIX seconds → ISO-ish `YYYY-MM-DD HH:MM:SS UTC`.
-fn format_unix_seconds(secs: u64) -> String {
-    // Cheap formatter — avoids pulling in chrono just for this.
-    // Days since 1970-01-01 → calendar (proleptic Gregorian).
-    let days = secs / 86400;
-    let rem = secs % 86400;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-    let (year, month, day) = days_to_ymd(days as i64);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} UTC")
-}
-
-fn days_to_ymd(mut days: i64) -> (i32, u32, u32) {
-    // Howard Hinnant's algorithm.
-    days += 719468;
-    let era = if days >= 0 { days } else { days - 146096 } / 146097;
-    let doe = (days - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
-    (year, m as u32, d as u32)
 }
 
 // ── cli_spec entry ─────────────────────────────────────────

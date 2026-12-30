@@ -58,11 +58,11 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::time_unit::{TimeUnit, duration_nanos_per_unit};
-
 use nmbrs_metrics::reporters::sqlite::{SqliteReporter, derive_name_and_format};
 use nmbrs_runtime::runner::report_config_from_summary;
 use nmbrs_workload::model::SummaryConfig;
+
+use crate::table_render::TableRendering;
 
 /// Best-effort lookup of stored summary names from a metrics
 /// db. Returns an empty Vec when the path doesn't exist or the
@@ -115,110 +115,21 @@ fn load_workload_summaries(path: &Path) -> Result<Vec<(String, String)>, String>
     Ok(entries)
 }
 
-/// Render a SRD-46 v2 metricsql-driven table. Each entry in
-/// `cfg.metricsql_columns` is a `(column_name, expression)`
-/// pair; each is evaluated independently against the session
-/// db's `SqliteDataSource`, then the results are joined on the
-/// `cfg.group_by` label to produce a row per distinct group.
+/// Render a table of MetricsQL columns (SRD-46 v2) over one session.
 ///
-/// `format` is `md` (markdown table) or `csv`. Other formats
-/// fall back to markdown — same convention as the legacy path.
-/// Compare two `|`-joined composite group keys position by
-/// position. Each segment uses [`natural_cmp_one`] so numeric
-/// components order by magnitude (`2 < 10`) while non-numeric
-/// stay lexicographic.
-fn natural_cmp_pipe_tuple(a: &str, b: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let mut ai = a.split('|');
-    let mut bi = b.split('|');
-    loop {
-        match (ai.next(), bi.next()) {
-            (Some(x), Some(y)) => match natural_cmp_one(x, y) {
-                Ordering::Equal => continue,
-                non_eq => return non_eq,
-            },
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-        }
-    }
-}
-
-/// Compare two single tokens with natural (human) ordering: digit runs compare by
-/// magnitude, everything else lexicographically.
-///
-/// Previously this only compared numerically when the token was WHOLLY numeric
-/// and fell back to plain `str::cmp` otherwise — so any label with a number
-/// embedded in text sorted lexically, and rows came out
-/// `0, 1, 10, 11, … 2, 20`. That is the common case, not the exception: phase
-/// coordinates (`Partition(10/36 …)`), sweep labels (`k=10` vs `k=2`) and tier
-/// names all embed their number. The doc claimed magnitude ordering; now the code
-/// does it.
-///
-/// Digit runs are compared by significant length then bytes rather than by
-/// parsing, so arbitrarily long numeric runs cannot overflow or lose precision,
-/// and leading zeros do not change the order (`007` == `7`).
-fn natural_cmp_one(a: &str, b: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    // Wholly-numeric fast path first, so decimals keep float semantics
-    // (`1.5` < `10`, which segment-wise comparison alone would get wrong).
-    if let (Ok(x), Ok(y)) = (a.parse::<f64>(), b.parse::<f64>()) {
-        return x.partial_cmp(&y).unwrap_or(Ordering::Equal);
-    }
-    let (mut ar, mut br) = (a, b);
-    loop {
-        if ar.is_empty() || br.is_empty() {
-            // The shorter prefix sorts first (`tier2` before `tier2a`).
-            return ar.len().cmp(&br.len());
-        }
-        let a_digit = ar.starts_with(|c: char| c.is_ascii_digit());
-        let b_digit = br.starts_with(|c: char| c.is_ascii_digit());
-        if a_digit && b_digit {
-            let an = ar.find(|c: char| !c.is_ascii_digit()).unwrap_or(ar.len());
-            let bn = br.find(|c: char| !c.is_ascii_digit()).unwrap_or(br.len());
-            let (ad, bd) = (&ar[..an], &br[..bn]);
-            let (at, bt) = (ad.trim_start_matches('0'), bd.trim_start_matches('0'));
-            match at.len().cmp(&bt.len()).then_with(|| at.cmp(bt)) {
-                Ordering::Equal => {}
-                non_eq => return non_eq,
-            }
-            ar = &ar[an..];
-            br = &br[bn..];
-        } else {
-            let (ac, bc) = (ar.chars().next().unwrap(), br.chars().next().unwrap());
-            match ac.cmp(&bc) {
-                Ordering::Equal => {}
-                non_eq => return non_eq,
-            }
-            ar = &ar[ac.len_utf8()..];
-            br = &br[bc.len_utf8()..];
-        }
-    }
-}
-
-/// A table rendered for both destinations it has.
-pub(crate) struct TableRendering {
-    /// Plain-text form for the terminal: heading words stacked one per line.
-    pub console: String,
-    /// Valid GFM for the `.md` artifact: one header row, `<br>`-wrapped headings.
-    pub markdown: String,
-}
-
-fn render_metricsql_table(
+/// `format` is `md` or `csv`; anything else renders as markdown, the
+/// convention of the older summary path.
+fn render_declared_table(
     db_path: &Path,
     cfg: &SummaryConfig,
+    reference: &[nmbrs_workload::report::ReferenceSeries],
     format: &str,
-    // Table name, for diagnostics only — a `group_by` that matches nothing is
-    // reported against the table the operator named.
     table_name: &str,
 ) -> Result<TableRendering, String> {
-    use nmbrs_metrics::queryapi::sqlite::SqliteDataSource;
-    use nmbrs_metricsql::eval::{EvalContext, evaluate};
-    use std::collections::BTreeMap;
-
-    // SRD-77 — execution selection from the table's `executions:`
-    // directive (default per-instance-latest); the DataSource applies
-    // it, so no single-`exec_id` injection.
+    // SRD-77: the executions a table reads are its `executions:`
+    // directive's, and the latest of each instance when it has none.
+    // The data source applies the selection, so nothing here names
+    // an `exec_id`.
     let selection = cfg
         .raw
         .lines()
@@ -226,707 +137,20 @@ fn render_metricsql_table(
         .map(|v| crate::plot_metrics::parse_execution_selection(v.trim()))
         .transpose()?
         .unwrap_or(nmbrs_metrics::queryapi::sqlite::ExecutionSelection::LatestPerInstance);
-    let ds = SqliteDataSource::open(db_path)
-        .map_err(|e| format!("open metricsql sqlite adapter: {e}"))?
-        .with_execution_selection(selection);
-    // Anchor the instant query at the latest sample in the db
-    // with a wide lookback so cadence-skewed gauge writes still
-    // resolve. Same anchor logic as `plot_metrics::rows_via_metricsql`.
-    let conn = rusqlite::Connection::open(db_path).map_err(|e| format!("open db: {e}"))?;
-    let (min_ts, max_ts): (i64, i64) = conn
-        .query_row(
-            "SELECT COALESCE(MIN(timestamp_ms), 0), COALESCE(MAX(timestamp_ms), 0) \
-         FROM sample_value",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(|e| format!("read time bounds: {e}"))?;
-    if max_ts == 0 {
-        return Ok(TableRendering {
-            console: String::new(),
-            markdown: String::new(),
-        });
+    match crate::report_source::ReportSource::open(db_path, selection, reference)? {
+        Some(source) => crate::table_render::render(&source, &cfg.table, format, table_name),
+        // A session with no samples yet has no rows for any table.
+        None => Ok(TableRendering::empty()),
     }
-    let ctx = EvalContext {
-        data: &ds,
-        start_ms: min_ts,
-        end_ms: max_ts,
-        step_ms: 60_000,
-        lookback_ms: Some(300_000),
-        query_start_ms: Some(min_ts),
-        query_end_ms: Some(max_ts),
-    };
-
-    // Evaluate each column expression. For each query, build a
-    // `group_value -> column_value` map. When `group_by` is
-    // empty, every row collapses into a single un-named row;
-    // we put it under the empty string for stable iteration.
-    // Multi-key `group_by` produces a tuple key (the row's
-    // label values joined by `|`) so the table breaks down
-    // along the same dimensions the plot's series do.
-    let group_keys: &[String] = cfg.group_by.as_slice();
-    let mut by_group: BTreeMap<String, Vec<Option<f64>>> = BTreeMap::new();
-    // Label keys the results actually carry, and how many series carried each
-    // `group_by` key. Collected during the fold that already walks every
-    // series, so the check below costs a set insert per label.
-    let mut labels_present: std::collections::BTreeSet<String> = Default::default();
-    let mut group_key_hits: BTreeMap<String, usize> = BTreeMap::new();
-    let mut series_seen: usize = 0;
-    let n_cols = cfg.metricsql_columns.len();
-    for (col_idx, (_col_name, expr)) in cfg.metricsql_columns.iter().enumerate() {
-        let parsed = nmbrs_metricsql::parse(expr).map_err(|e| format!("parse '{expr}': {e}"))?;
-        let series = evaluate(&ctx, &parsed).map_err(|e| format!("evaluate '{expr}': {e}"))?;
-        for s in series {
-            series_seen += 1;
-            for (k, _) in &s.labels {
-                labels_present.insert(k.clone());
-            }
-            for key in group_keys {
-                if s.labels.iter().any(|(k, _)| k == key) {
-                    *group_key_hits.entry(key.clone()).or_insert(0) += 1;
-                }
-            }
-            let group_val: String = if group_keys.is_empty() {
-                String::new()
-            } else {
-                group_keys
-                    .iter()
-                    .map(|polydat| {
-                        s.labels
-                            .iter()
-                            .find(|(k, _)| k == polydat)
-                            .map(|(_, v)| v.as_str())
-                            .unwrap_or("")
-                            .to_string()
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            };
-            // The cell is the value the COLUMN'S EXPRESSION computed — the
-            // last sample it produced. The renderer does not reduce.
-            //
-            // It used to take the mean of every sample in the window, to make
-            // a table cell match the curve of a companion plot. That silently
-            // overrode what each column asked for: `max(compaction_completion_ratio)
-            // by (p)` evaluates to 1.0 for a finished tier and the table
-            // rendered 99.96, because the mean folded in the samples from
-            // while it was still running. No expression could win, since the
-            // averaging happened after evaluation.
-            //
-            // There is no need for a per-column aggregate setting either: the
-            // MetricsQL engine already spells all of them —
-            // `avg_over_time(x[5m])`, `min_over_time`, `max_over_time`,
-            // `last_over_time`. A column that wants the plot's mean asks for
-            // it; a column that wants the current value says nothing and gets
-            // the last sample, which is what an instant query returns anyway.
-            let value = s
-                .samples
-                .iter()
-                .rev()
-                .map(|s| s.value)
-                .find(|v| v.is_finite());
-            let row = by_group
-                .entry(group_val)
-                .or_insert_with(|| vec![None; n_cols]);
-            row[col_idx] = value;
-        }
-    }
-
-    // Completion state per row (`state: <expr>`). Evaluated like a value column
-    // but never displayed as one: presence of a value means the row finished,
-    // absence means it is still going. Presence is the test rather than a
-    // threshold on progress, because a progress gauge keeps its last polled value
-    // after the work ends and can sit below 100 on a row that completed.
-    // A `group_by` key that no result carries is almost always a rename or a
-    // typo, and it fails SILENTLY: the fold above resolves a missing label to
-    // "" (`unwrap_or("")`), so every series lands under one key and the table
-    // renders a single row that LOOKS like data. That is how a tier label
-    // renamed `p` -> `part` turned 20 tiers into one blank-keyed row with no
-    // indication anything was wrong.
-    //
-    // Listing the labels that ARE present is the load-bearing half — seeing
-    // `p` sitting next to a `group_by: part` is the whole diagnosis.
-    //
-    // A warning, not an error: mid-run a metric may not have been emitted
-    // yet, and a table that renders with a caveat beats one that refuses.
-    for key in group_keys {
-        match group_key_hits.get(key).copied().unwrap_or(0) {
-            0 => {
-                // The evaluated series are no help here: `… by (part)` strips
-                // every label the aggregation did not group on, so a result
-                // that failed to group carries no labels at all. Ask the
-                // session what labels its instances actually have — that is
-                // the list with `p` in it, which is the answer.
-                let available: Vec<String> = conn
-                    .prepare("SELECT DISTINCT key FROM instance_label ORDER BY key")
-                    .and_then(|mut st| {
-                        st.query_map([], |r| r.get::<_, String>(0))?
-                            .collect::<Result<Vec<_>, _>>()
-                    })
-                    .unwrap_or_default();
-                let present = if available.is_empty() {
-                    labels_present.iter().cloned().collect::<Vec<_>>()
-                } else {
-                    available
-                };
-                eprintln!(
-                    "nmbrs summary: table '{table_name}' groups by `{key}`, but no \
-                     result series carries that label — {series} series collapsed \
-                     into {rows} row(s). Labels in this session: {present}",
-                    series = series_seen,
-                    rows = by_group.len(),
-                    present = present.join(", "),
-                );
-            }
-            hits if hits < series_seen => eprintln!(
-                "nmbrs summary: table '{table_name}' groups by `{key}`, but only \
-                 {hits} of {series_seen} result series carry it; the rest are \
-                 grouped under an empty key."
-            ),
-            _ => {}
-        }
-    }
-
-    let state_by_group: std::collections::BTreeMap<String, bool> = match &cfg.state_query {
-        None => Default::default(),
-        Some(expr) => {
-            let parsed =
-                nmbrs_metricsql::parse(expr).map_err(|e| format!("parse state '{expr}': {e}"))?;
-            let series =
-                evaluate(&ctx, &parsed).map_err(|e| format!("evaluate state '{expr}': {e}"))?;
-            let mut m: std::collections::BTreeMap<String, bool> = Default::default();
-            for s in series {
-                let group_val: String = if group_keys.is_empty() {
-                    String::new()
-                } else {
-                    group_keys
-                        .iter()
-                        .map(|k| {
-                            s.labels
-                                .iter()
-                                .find(|(lk, _)| lk == k)
-                                .map(|(_, v)| v.clone())
-                                .unwrap_or_default()
-                        })
-                        .collect::<Vec<_>>()
-                        .join("|")
-                };
-                let done = s.samples.iter().any(|sm| sm.value.is_finite());
-                let e = m.entry(group_val).or_insert(false);
-                *e = *e || done;
-            }
-            m
-        }
-    };
-
-    // Per-column unit / scaling decision. For columns whose
-    // query targets a time-domain metric (latency,
-    // servicetime, anything ending in `_ns`/`_seconds`/`_us`/
-    // `_ms`), pick a uniform display unit from the column's
-    // own value range so cells are read-able and the unit
-    // is shown in the heading. Without this, the operator
-    // sees a column of bare nanosecond integers labelled
-    // `latency` and has no way to tell whether
-    // `338422551` is microseconds, nanoseconds, or seconds.
-    let timestamp_columns: Vec<bool> = cfg
-        .metricsql_columns
-        .iter()
-        .map(|(_name, expr)| is_timestamp_query(expr))
-        .collect();
-    let column_si: Vec<Option<SiScale>> = cfg
-        .metricsql_columns
-        .iter()
-        .enumerate()
-        .map(|(idx, (_name, expr))| {
-            // Durations and moments have their own scales; percentages are
-            // already human-sized and a `K` on a percent column reads as an error.
-            if timestamp_columns[idx] || duration_nanos_per_unit(expr).is_some() {
-                return None;
-            }
-            // Seconds-domain columns get their own scale below.
-            if is_seconds_domain_query(expr) {
-                return None;
-            }
-            let name_l = cfg.metricsql_columns[idx].0.to_ascii_lowercase();
-            if name_l.contains("pct") || name_l.contains("percent") || name_l.contains("ratio") {
-                return None;
-            }
-            // The prefix is chosen from the column's SMALLEST non-zero
-            // magnitude, so every cell reads as at least 1 in it. Chosen
-            // from the largest, a column holding 232 and 5796 became
-            // `0.232 K` beside `5.796 K`; now it is left unscaled, and
-            // one holding 12,000 and 480,000 still reads in K.
-            SiScale::for_cells(by_group.values().filter_map(|row| row[idx]))
-        })
-        .collect();
-    let column_secs: Vec<bool> = cfg
-        .metricsql_columns
-        .iter()
-        .map(|(_name, expr)| is_seconds_domain_query(expr))
-        .collect();
-    let column_units: Vec<Option<TimeUnit>> = cfg
-        .metricsql_columns
-        .iter()
-        .enumerate()
-        .map(|(idx, (_name, expr))| {
-            // A moment is formatted as a clock time, not scaled as a duration.
-            if timestamp_columns[idx] {
-                return None;
-            }
-            // The unit the column's values are stored in decides how they
-            // scale; assuming nanoseconds mislabels a `_seconds` metric.
-            let nanos_per_unit = duration_nanos_per_unit(expr)?;
-            // Gather the max-abs cell value across rows.
-            let max_abs = by_group
-                .values()
-                .filter_map(|row| row[idx])
-                .fold(0.0_f64, |m, v| m.max(v.abs()));
-            Some(TimeUnit::for_column(nanos_per_unit, max_abs))
-        })
-        .collect();
-
-    // Natural-order the rows so the table reads in the same
-    // sequence as the plot (numeric x values ascend by
-    // magnitude, not by string order — `1, 2, 4, 8, 16`
-    // instead of `1, 16, 2, 32, 4`). Each composite group_val
-    // is split on `|` and the components are compared
-    // position-by-position with `natural_cmp`.
-    let mut by_group: Vec<(String, Vec<Option<f64>>)> = by_group.into_iter().collect();
-    by_group.sort_by(|a, b| natural_cmp_pipe_tuple(&a.0, &b.0));
-
-    // Render headers including unit annotations.
-    let column_headers: Vec<String> = cfg
-        .metricsql_columns
-        .iter()
-        .zip(column_units.iter())
-        .enumerate()
-        .map(|(idx, ((name, _expr), unit))| {
-            // `header <col>: <note>` — the column's definition joins
-            // the header stack under its name (word-wrap turns each
-            // space into a header line), so the table explains its
-            // own values where the reader is looking.
-            let name: String = match cfg.header_notes.iter().find(|(c, _)| c == name) {
-                Some((_, note)) => format!("{name} {note}"),
-                None => name.clone(),
-            };
-            if timestamp_columns[idx] {
-                return format!("{name} (UTC)");
-            }
-            match unit {
-                // The unit is shown once: a column already named for
-                // the unit it is displayed in (`serial_p99_ms`, in ms)
-                // does not get it a second time.
-                Some(u) if name_states_unit(&name, u.symbol) => name,
-                Some(u) => format!("{name} ({})", u.symbol),
-                None => match (column_secs[idx], column_si[idx]) {
-                    (true, _) => format!("{name} (h:m:s)"),
-                    (false, Some(si)) => format!("{name} ({})", si.symbol),
-                    (false, None) => name,
-                },
-            }
-        })
-        .collect();
-
-    // Render a single cell against the chosen column unit.
-    fn render_cell(
-        value: Option<f64>,
-        unit: Option<&TimeUnit>,
-        si: Option<SiScale>,
-        secs: bool,
-        is_timestamp: bool,
-        sep: &str,
-    ) -> String {
-        let _ = sep;
-        if is_timestamp {
-            return match value {
-                None => "-".to_string(),
-                Some(v) => nmbrs_runtime::session::format_utc_short(v),
-            };
-        }
-        match (value, unit) {
-            (None, _) => "-".to_string(),
-            (Some(v), Some(u)) => format_sig(v / u.divisor),
-            (Some(v), None) => match (secs, si) {
-                (true, _) => format_hms(v),
-                (false, Some(si)) => format_sig(v / si.divisor),
-                (false, None) => format_sig(v),
-            },
-        }
-    }
-
-    // Emit. Markdown table by default; CSV with `--format=csv`.
-    // Group columns: one header column per key in
-    // `group_keys`; cell values come from splitting the
-    // composite `group_val` on `|`.
-    let split_group = |g: &str| -> Vec<String> {
-        if group_keys.is_empty() {
-            Vec::new()
-        } else {
-            g.split('|').map(str::to_string).collect()
-        }
-    };
-    if format.eq_ignore_ascii_case("csv") {
-        let mut out = String::new();
-        let mut header: Vec<&str> = group_keys.iter().map(String::as_str).collect();
-        let header_strs: Vec<&str> = column_headers.iter().map(String::as_str).collect();
-        for h in &header_strs {
-            header.push(*h);
-        }
-        out.push_str(&header.join(","));
-        out.push('\n');
-        for (group_val, cells) in &by_group {
-            let mut row: Vec<String> = split_group(group_val);
-            for (idx, (cell, unit)) in cells.iter().zip(column_units.iter()).enumerate() {
-                row.push(render_cell(
-                    *cell,
-                    unit.as_ref(),
-                    column_si[idx],
-                    column_secs[idx],
-                    timestamp_columns[idx],
-                    ",",
-                ));
-            }
-            out.push_str(&row.join(","));
-            out.push('\n');
-        }
-        // CSV is not markdown — the same text serves both destinations.
-        return Ok(TableRendering {
-            console: out.clone(),
-            markdown: out,
-        });
-    }
-
-    // Markdown. Label columns left-aligned, value columns right-aligned; the
-    // shared renderer pads every cell so the `|` grid lines up in the raw file.
-    let has_state = cfg.state_query.is_some();
-    let header: Vec<String> = group_keys
-        .iter()
-        .cloned()
-        .chain(has_state.then(|| "state".to_string()))
-        .chain(column_headers.iter().cloned())
-        .collect();
-    // The state word is a label, so it left-aligns with the group keys rather
-    // than right-aligning with the numbers.
-    let label_cols = group_keys.len() + usize::from(has_state);
-    let rows: Vec<Vec<String>> =
-        by_group
-            .iter()
-            .map(|(group_val, cells)| {
-                let mut row = split_group(group_val);
-                if has_state {
-                    row.push(match state_by_group.get(group_val) {
-                        Some(true) => "complete".to_string(),
-                        _ => "active".to_string(),
-                    });
-                }
-                row.extend(cells.iter().zip(column_units.iter()).enumerate().map(
-                    |(idx, (c, u))| {
-                        render_cell(
-                            *c,
-                            u.as_ref(),
-                            column_si[idx],
-                            column_secs[idx],
-                            timestamp_columns[idx],
-                            " | ",
-                        )
-                    },
-                ));
-                row
-            })
-            .collect();
-    // Two renderings of the same table from one query pass: the console form
-    // stacks heading words on their own lines (narrow, aligned as plain text),
-    // and the markdown form is a valid GFM table whose headings wrap via `<br>`.
-    // Neither is derivable from the other by string surgery, and re-querying to
-    // produce the second would double the work for a formatting difference.
-    Ok(TableRendering {
-        console: crate::report::markdown_table(&header, &rows, label_cols),
-        markdown: crate::report::markdown_table_gfm(&header, &rows, label_cols),
-    })
 }
 
-/// Column scale for a value already expressed in SECONDS.
+/// Render the tables an invocation names.
 ///
-/// The duration machinery below assumes nanoseconds (nmbrs metrics are nanos by
-/// convention), but a difference of two `t*_over_time` moments is seconds. Left
-/// to the SI scale such a column reads "2.00 (K)" — kiloseconds, which is
-/// arithmetically right and useless to a human watching a compaction.
-/// Elapsed time is written as a clock, not as a scaled number.
-///
-/// "4.50 (min)" asks the reader to convert; a scale that changes with the
-/// column's magnitude asks them to check the heading first, and one tier at
-/// "0.50 (min)" beside another at "4.50 (min)" hides that these are 30 seconds
-/// and 4½ minutes. `HH:MM:SS` is unambiguous, sorts correctly, and every row
-/// carries the same shape.
-/// Render a measurement at four significant digits, without trailing noise.
-///
-/// Fixed decimals were the wrong tool: `{:.4}` renders a count of two segments
-/// as `2.0000` and a completion of 99.88% as `99.8788`, spending four digits on
-/// precision the measurement does not have and burying the magnitude that does
-/// matter. Significant digits track the value instead of the format string —
-/// `2`, `99.88`, `0.3410`, `124.5`.
-///
-/// Whole numbers render without a decimal point at all, so a count reads as a
-/// count.
-fn format_sig(v: f64) -> String {
-    if !v.is_finite() {
-        return "-".to_string();
-    }
-    if v == 0.0 {
-        return "0".to_string();
-    }
-    // An exact integer is a count (or has been rounded to one) — never dress it
-    // up with a fractional part it does not have.
-    if v.fract() == 0.0 && v.abs() < 1e15 {
-        return format!("{v:.0}");
-    }
-    const SIG: i32 = 4;
-    let magnitude = v.abs().log10().floor() as i32;
-    // Digits after the point that leave SIG significant ones. Clamped at 0 so a
-    // large value never grows a fractional tail, and at 6 so a very small one
-    // does not run away.
-    let decimals = (SIG - 1 - magnitude).clamp(0, 6) as usize;
-    let rendered = format!("{v:.decimals$}");
-    // Trim the zeros that rounding leaves behind (`0.3410` stays, `2.5000`
-    // becomes `2.5`), but never leave a bare trailing point.
-    if rendered.contains('.') {
-        let trimmed = rendered.trim_end_matches('0').trim_end_matches('.');
-        return trimmed.to_string();
-    }
-    rendered
-}
-
-fn format_hms(total_seconds: f64) -> String {
-    if !total_seconds.is_finite() || total_seconds < 0.0 {
-        return "-".to_string();
-    }
-    let secs = total_seconds.round() as u64;
-    format!(
-        "{:02}:{:02}:{:02}",
-        secs / 3600,
-        (secs % 3600) / 60,
-        secs % 60
-    )
-}
-
-/// Whether a column's value is a DURATION in seconds: a moment arithmetic'd
-/// against another moment. `is_timestamp_query` rejects these as not-a-moment;
-/// this catches what that rejection leaves behind.
-fn is_seconds_domain_query(expr: &str) -> bool {
-    let lower = expr.to_ascii_lowercase();
-
-    // Rule 2 — an explicit millisecond→second conversion: the whole expression
-    // divided by a bare literal 1000. Narrow on purpose. `live_bytes_per_ms`
-    // also contains "1000", but as `/ (1000 * (…))` — a parenthesised divisor,
-    // not a trailing literal — so it stays a rate, which is the distinction the
-    // rest of this function exists to protect.
-    if let Some(head) = lower.trim_end().strip_suffix("1000") {
-        let head = head.trim_end();
-        if let Some(before) = head.strip_suffix('/') {
-            let mut depth = 0i32;
-            for c in before.chars() {
-                match c {
-                    '(' => depth += 1,
-                    ')' => depth -= 1,
-                    _ => {}
-                }
-            }
-            if depth == 0 {
-                return true;
-            }
-        }
-    }
-
-    const MOMENT_FNS: &[&str] = &[
-        "tfirst_over_time",
-        "tlast_over_time",
-        "tlast_change_over_time",
-    ];
-    if !MOMENT_FNS.iter().any(|f| lower.contains(f)) {
-        return false;
-    }
-    // Seconds come from SUBTRACTING one moment from another. A rate that merely
-    // DIVIDES by such a difference is not itself a duration — it carries the
-    // units of its numerator, and labelling one "(h)" because the elapsed time
-    // appears in its denominator turns bytes-per-millisecond into hours.
-    // Unwrap whole-expression parens first so `(tlast(...) - tfirst(...))`
-    // classifies the same as its bare form.
-    let mut depth = 0i32;
-    for c in strip_outer_parens(lower.trim()).chars() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            '-' if depth == 0 => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Whether a column's name already ends in the unit it is displayed
-/// in: `p99_ms` for `ms`, `load_s` or `load_seconds` for `s`,
-/// `wait_us` for `µs`.
-fn name_states_unit(name: &str, symbol: &str) -> bool {
-    let suffixes: &[&str] = match symbol {
-        "s" => &["_s", "_sec", "_secs", "_seconds"],
-        "ms" => &["_ms", "_millis"],
-        "µs" => &["_us", "_micros"],
-        "ns" => &["_ns", "_nanos"],
-        _ => &[],
-    };
-    let lower = name.to_ascii_lowercase();
-    suffixes.iter().any(|suffix| lower.ends_with(suffix))
-}
-
-/// A magnitude shared by every cell in one column.
-///
-/// Chosen from the column's largest value and then applied to ALL of its rows,
-/// so the rows stay comparable at a glance: a column of byte counts reads
-/// 0.49 / 2.45 / 19.59 under a `G` heading, not 489170772 beside 19594373133
-/// where the eye has to count digits to see which is bigger. Mixing magnitudes
-/// within a column would defeat that, which is why the scale is a property of
-/// the column rather than of each value.
-#[derive(Copy, Clone, Debug, PartialEq)]
-struct SiScale {
-    symbol: &'static str,
-    divisor: f64,
-}
-
-impl SiScale {
-    /// The prefix for a column of cells: the one its smallest non-zero
-    /// magnitude reaches, so every cell reads as at least 1 in it.
-    /// A column whose smallest value is under a thousand is not scaled.
-    fn for_cells(cells: impl Iterator<Item = f64>) -> Option<Self> {
-        let min_nonzero_abs = cells
-            .filter(|v| v.is_finite() && *v != 0.0)
-            .fold(f64::INFINITY, |m, v| m.min(v.abs()));
-        Self::for_max(min_nonzero_abs)
-    }
-
-    fn for_max(max_abs: f64) -> Option<Self> {
-        // Below a thousand there is nothing to gain: the number is already
-        // readable and a suffix would only add a decimal point.
-        if !max_abs.is_finite() {
-            None
-        } else if max_abs >= 1e12 {
-            Some(Self {
-                symbol: "T",
-                divisor: 1e12,
-            })
-        } else if max_abs >= 1e9 {
-            Some(Self {
-                symbol: "G",
-                divisor: 1e9,
-            })
-        } else if max_abs >= 1e6 {
-            Some(Self {
-                symbol: "M",
-                divisor: 1e6,
-            })
-        } else if max_abs >= 1e3 {
-            Some(Self {
-                symbol: "K",
-                divisor: 1e3,
-            })
-        } else {
-            None
-        }
-    }
-}
-
-/// Whether a column's value is a MOMENT rather than a quantity.
-///
-/// `tfirst_over_time` / `tlast_over_time` return Unix seconds, so the duration
-/// heuristics below would happily label them "s" and print 1785…  as a magnitude.
-/// A moment needs formatting as a clock time instead, and this test has to run
-/// first because such a query also matches the `_seconds` suffix rule.
-fn is_timestamp_query(expr: &str) -> bool {
-    let lower = expr.to_ascii_lowercase();
-    // Every MetricsQL `t*_over_time` returns a moment, so match the family rather
-    // than listing members: `tlast_change_over_time` is not a substring of
-    // `tlast_over_time` and was silently rendering as a raw epoch float.
-    const MOMENT_FNS: &[&str] = &[
-        "tfirst_over_time",
-        "tlast_over_time",
-        "tlast_change_over_time",
-    ];
-    if !MOMENT_FNS.iter().any(|f| lower.contains(f)) {
-        return false;
-    }
-    // Only a BARE timestamp rollup is a moment. `tlast - tfirst` is an elapsed
-    // duration and must scale like one; formatting it as a clock time turns
-    // "5h25m of compaction" into a date in 1970. Any top-level arithmetic means
-    // the value is derived, so look for an operator outside parentheses —
-    // after unwrapping redundant whole-expression parens, which otherwise
-    // hide the arithmetic at depth 1 (`(tlast(...) - tfirst(...))` is still
-    // a duration).
-    let mut depth = 0i32;
-    for c in strip_outer_parens(lower.trim()).chars() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            '+' | '-' | '*' | '/' if depth == 0 => return false,
-            _ => {}
-        }
-    }
-    true
-}
-
-/// Strip paren pairs that wrap the ENTIRE expression, so depth-0
-/// operator scans see through `(a - b)`. Only a pair whose opener
-/// matches the final char is removed — `(a) - (b)` is untouched.
-fn strip_outer_parens(mut s: &str) -> &str {
-    while s.starts_with('(') && s.ends_with(')') {
-        let mut depth = 0i32;
-        let mut wraps_whole = true;
-        for (i, c) in s.char_indices() {
-            match c {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 && i != s.len() - 1 {
-                        wraps_whole = false;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !wraps_whole {
-            break;
-        }
-        s = s[1..s.len() - 1].trim();
-    }
-    s
-}
-
-#[cfg(test)]
-mod time_unit_tests {
-    use super::*;
-
-    #[test]
-    fn moment_classifiers_see_through_whole_expression_parens() {
-        // A wrapped moment difference is still a DURATION, not a moment —
-        // without the unwrap it rendered as a UTC date.
-        let wrapped = "(max(tlast_over_time(x{p=\"a\"}[1d])) by (p) - \
-                       min(tfirst_over_time(x{p=\"a\"}[1d])) by (p))";
-        assert!(
-            !is_timestamp_query(wrapped),
-            "wrapped difference is not a moment"
-        );
-        assert!(
-            is_seconds_domain_query(wrapped),
-            "wrapped difference is seconds"
-        );
-        // A wrapped BARE rollup stays a moment.
-        assert!(is_timestamp_query("(tlast_over_time(x[1d]))"));
-        // Adjacent groups are not whole-expression wrapping.
-        assert_eq!(strip_outer_parens("(a) - (b)"), "(a) - (b)");
-        assert_eq!(strip_outer_parens("((a - b))"), "a - b");
-    }
-}
-
-pub fn summary_command(args: &[String]) {
+/// Returns one message for each table that could not be rendered: a
+/// column that did not evaluate, a unit that could not be converted.
+/// Each is also printed where it happened. The caller decides what a
+/// failure costs; a table with no rows is not one.
+pub fn summary_command(args: &[String]) -> Vec<String> {
     let opts = parse_args(args);
 
     // Resolve the effective db path. With one db (or none) the
@@ -995,15 +219,34 @@ pub fn summary_command(args: &[String]) {
     // run has happened, or when the workload's `summary:` block
     // has been edited and the user wants the new spec applied
     // to existing data.
-    let stored: Vec<(String, String)> = match opts.workload.as_deref() {
-        Some(path) => match load_workload_summaries(path) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("nmbrs summary: workload '{}': {e}", path.display());
-                std::process::exit(1);
-            }
-        },
-        None => reporter.read_stored_summaries(),
+    //
+    // Either way the tables are resolved as `nmbrs report` resolves
+    // them: the same items, with the params the session ran with, and
+    // the reference series the report declares beside them. Tables a
+    // workload does not declare but a report would synthesize from
+    // its fixtures are that command's, and are not listed here.
+    let resolved = match crate::report_cmd::resolve_items(
+        opts.workload.as_deref(),
+        Some(&output_anchor),
+        false,
+        &crate::report_cmd::ParamOverlay::of_cli(crate::report_inputs::cli_params(args)),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("nmbrs summary: {e}");
+            std::process::exit(1);
+        }
+    };
+    let reference = resolved.reference;
+    let stored: Vec<(String, String)> = if resolved.synthesized {
+        Vec::new()
+    } else {
+        resolved
+            .items
+            .into_iter()
+            .filter(|i| matches!(i.kind, nmbrs_workload::report::Kind::Table))
+            .map(|i| (i.name, i.body))
+            .collect()
     };
     let to_render: Vec<(String, SummaryConfig)> =
         match (opts.name.as_deref(), opts.create, opts.spec.as_deref()) {
@@ -1025,7 +268,7 @@ pub fn summary_command(args: &[String]) {
             (Some(name), false, Some(spec_text)) => literal_spec(spec_text, Some(name)),
             // Case 5: persist + render.
             (Some(name), true, Some(spec_text)) => {
-                let cfg = SummaryConfig::parse(spec_text);
+                let cfg = parse_spec_or_exit(name, spec_text);
                 reporter.set_metadata(&format!("summary.{name}"), &cfg.raw);
                 eprintln!(
                     "created: summary.{name} → {} (in {})",
@@ -1073,7 +316,10 @@ pub fn summary_command(args: &[String]) {
                 }
                 stored
                     .into_iter()
-                    .map(|(name, raw)| (name, SummaryConfig::parse(&raw)))
+                    .map(|(name, raw)| {
+                        let cfg = parse_spec_or_exit(&name, &raw);
+                        (name, cfg)
+                    })
                     .collect()
             }
             // Case 4: ad-hoc literal spec (no `--name`, no
@@ -1145,6 +391,7 @@ pub fn summary_command(args: &[String]) {
     let to_stdout = dests.contains(&nmbrs_workload::report::Destination::Stdout);
     let to_stderr = dests.contains(&nmbrs_workload::report::Destination::Stderr);
     let mut any_nonempty = false;
+    let mut failures: Vec<String> = Vec::new();
     for (name, cfg) in &to_render {
         // Format precedence: CLI `--format` wins; otherwise
         // derive from the stored name's suffix; default to md.
@@ -1153,11 +400,13 @@ pub fn summary_command(args: &[String]) {
         // SRD-46 v2: native metricsql tables route through a
         // dedicated renderer; legacy DSL tables stay on the
         // SqliteReporter path.
-        let rendered = if !cfg.metricsql_columns.is_empty() {
-            match render_metricsql_table(&db_path, cfg, &format, name) {
+        let rendered = if !cfg.table.columns.is_empty() {
+            match render_declared_table(&db_path, cfg, &reference, &format, name) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("nmbrs summary: metricsql table '{name}' failed: {e}");
+                    let message = format!("table '{name}': {e}");
+                    eprintln!("nmbrs summary: {message}");
+                    failures.push(message);
                     continue;
                 }
             }
@@ -1184,7 +433,7 @@ pub fn summary_command(args: &[String]) {
                 markdown: legacy,
             }
         };
-        if rendered.console.is_empty() {
+        if rendered.is_empty() {
             eprintln!(
                 "nmbrs summary: '{name}' produced no rows \
                        (db='{}').",
@@ -1251,10 +500,8 @@ pub fn summary_command(args: &[String]) {
                     .label
                     .clone()
                     .unwrap_or_else(|| crate::report::prettify_name(&basename));
-                let heading_display = match opts.figure_num {
-                    Some(n) => format!("{n}. {label} (table)"),
-                    None => format!("{label} (table)"),
-                };
+                let heading_display =
+                    crate::report::section_heading(opts.headings, &label, "table", opts.figure_num);
                 let mode = opts.report_mode.unwrap_or(crate::report::WriteMode::Update);
                 match crate::report::write_named_section(
                     &report_path,
@@ -1295,6 +542,7 @@ pub fn summary_command(args: &[String]) {
     if !any_nonempty && !opts.empty_ok {
         std::process::exit(1);
     }
+    failures
 }
 
 /// Default output path for a single summary: live in the db's
@@ -1309,7 +557,22 @@ fn default_output_path(basename: &str, format: &str, db_path: &Path) -> PathBuf 
 
 /// Wrap a stored hit into the `to_render` shape.
 fn return_stored_or_literal(name: &str, raw: &str) -> Vec<(String, SummaryConfig)> {
-    vec![(name.to_string(), SummaryConfig::parse(raw))]
+    vec![(name.to_string(), parse_spec_or_exit(name, raw))]
+}
+
+/// Parse a table's spec, or say why it does not parse and exit.
+///
+/// A spec that does not parse is the operator's to fix: rendering
+/// what could be read of it would show a table that is not the one
+/// that was declared.
+fn parse_spec_or_exit(name: &str, raw: &str) -> SummaryConfig {
+    match SummaryConfig::parse(raw) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("nmbrs summary: table '{name}': {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Wrap an ad-hoc literal spec into the `to_render` shape, using
@@ -1317,7 +580,8 @@ fn return_stored_or_literal(name: &str, raw: &str) -> Vec<(String, SummaryConfig
 /// reserves names for stored entries) else `"default"`.
 fn literal_spec(spec: &str, override_name: Option<&str>) -> Vec<(String, SummaryConfig)> {
     let name = override_name.unwrap_or("default").to_string();
-    vec![(name, SummaryConfig::parse(spec))]
+    let cfg = parse_spec_or_exit(&name, spec);
+    vec![(name, cfg)]
 }
 
 /// Resolve the output path:
@@ -1400,6 +664,9 @@ struct SummaryOpts {
     /// SRD-46: figure number injected by `nmbrs report` for
     /// markdown heading prefix.
     figure_num: Option<usize>,
+    /// How the section heading is written (`--headings`, the
+    /// report document's `headings` forwarded by `nmbrs report`).
+    headings: nmbrs_workload::report::Headings,
     /// SRD-46: display label injected by `nmbrs report`. Falls
     /// back to a prettified name.
     label: Option<String>,
@@ -1513,6 +780,17 @@ fn parse_args(args: &[String]) -> SummaryOpts {
                     opts.figure_num = Some(n);
                 }
             }
+            "--headings" => match iter.next().map(|v| crate::report::parse_headings(v)) {
+                Some(Ok(h)) => opts.headings = h,
+                Some(Err(e)) => {
+                    eprintln!("nmbrs summary: {e}");
+                    std::process::exit(2);
+                }
+                None => {
+                    eprintln!("nmbrs summary: --headings takes numbered or plain");
+                    std::process::exit(2);
+                }
+            },
             "--create" => {
                 opts.create = true;
             }
@@ -1622,88 +900,6 @@ mod tests {
         );
     }
 
-    /// One magnitude per column, chosen from that column's largest value, so rows
-    /// stay comparable without counting digits.
-    #[test]
-    fn si_scale_is_per_column_not_per_value() {
-        assert_eq!(SiScale::for_max(19_594_373_133.0).unwrap().symbol, "G");
-        assert_eq!(SiScale::for_max(489_170_772.0).unwrap().symbol, "M");
-        assert_eq!(SiScale::for_max(23_187.0).unwrap().symbol, "K");
-        // Small enough to read as-is — a suffix would only add a decimal point.
-        assert!(SiScale::for_max(999.0).is_none());
-        assert!(SiScale::for_max(0.0).is_none());
-        // A column's smallest values ride the column's scale, not their own:
-        // 489170772 in a column topping 19.6G shows as 0.49, not 489.17M.
-        let col = SiScale::for_max(19_594_373_133.0).unwrap();
-        assert_eq!(format!("{:.2}", 489_170_772.0 / col.divisor), "0.49");
-    }
-
-    /// A value already in seconds needs a time scale, not an SI one: the duration
-    /// machinery elsewhere assumes nanoseconds, and SI alone renders a compaction
-    /// that has run 2000 seconds as "2.00 (K)" — kiloseconds.
-    /// A prefix is used only when every cell reads as at least 1 in it.
-    #[test]
-    fn a_column_is_scaled_by_its_smallest_value() {
-        // 232 QPS at one level and 5796 at another: unscaled, not
-        // `0.232 K` beside `5.796 K`.
-        assert!(SiScale::for_cells([232.4, 5796.0].into_iter()).is_none());
-        assert_eq!(
-            SiScale::for_cells([12_000.0, 480_000.0].into_iter())
-                .unwrap()
-                .symbol,
-            "K"
-        );
-        // A zero cell does not hold the whole column unscaled.
-        assert_eq!(
-            SiScale::for_cells([0.0, 2_000_000.0, 3_500_000.0].into_iter())
-                .unwrap()
-                .symbol,
-            "M"
-        );
-        assert!(SiScale::for_cells(std::iter::empty()).is_none());
-    }
-
-    /// A column named for the unit it is displayed in shows it once.
-    #[test]
-    fn a_unit_in_the_column_name_is_not_repeated() {
-        assert!(name_states_unit("serial_p99_ms", "ms"));
-        assert!(name_states_unit("load_duration_s", "s"));
-        assert!(name_states_unit("insert_seconds", "s"));
-        assert!(name_states_unit("wait_us", "µs"));
-        // Displayed in another unit than the name states: the unit shows.
-        assert!(!name_states_unit("serial_p99_ms", "µs"));
-        assert!(!name_states_unit("latency", "ms"));
-        // `_s` is a suffix, not any trailing `s`.
-        assert!(!name_states_unit("rows", "s"));
-    }
-
-    #[test]
-    fn seconds_domain_columns_scale_as_time() {
-        // A clock, not a scaled number: "4.50 (min)" makes the reader convert, and
-        // a magnitude that shifts with the column hides that 0.50 and 4.50 are
-        // 30 seconds and 4 and a half minutes.
-        assert_eq!(format_hms(7_200.0), "02:00:00");
-        assert_eq!(format_hms(2_080.0), "00:34:40");
-        assert_eq!(format_hms(45.0), "00:00:45");
-        assert_eq!(format_hms(0.0), "00:00:00");
-        assert_eq!(format_hms(f64::NAN), "-");
-
-        // A difference of two moments IS a duration.
-        assert!(is_seconds_domain_query(
-            "max(tlast_over_time(x[7d])) - on() group_right() min(tfirst_over_time(y[7d])) by (p)"
-        ));
-        // A rate that divides BY that difference is not: it keeps its numerator's
-        // units, and calling it "(h)" turned bytes-per-ms into hours.
-        assert!(!is_seconds_domain_query(
-            "max(bytes) by (p) / (1000 * (max(tlast_over_time(x[7d])) - on() group_right() min(tfirst_over_time(y[7d])) by (p)))"
-        ));
-        // A bare moment is neither — it is an instant, handled as a timestamp.
-        assert!(!is_seconds_domain_query(
-            "min(tfirst_over_time(x[7d])) by (p)"
-        ));
-        assert!(is_timestamp_query("min(tfirst_over_time(x[7d])) by (p)"));
-    }
-
     #[test]
     fn kv_param_tokens_do_not_become_spec() {
         // Callers forward their whole argument tail, so run/read params land
@@ -1803,81 +999,5 @@ mod tests {
         assert_eq!(opts.name.as_deref(), Some("recall_v1"));
         assert!(opts.create);
         assert_eq!(opts.spec.as_deref(), Some("recall; mean(recall)"));
-    }
-}
-
-#[cfg(test)]
-mod natural_sort_tests {
-    use super::{natural_cmp_one, natural_cmp_pipe_tuple};
-    use std::cmp::Ordering;
-
-    #[test]
-    fn embedded_numbers_order_by_magnitude() {
-        // The regression: report rows came out 0, 1, 10, 11, ... 2, 20 because a
-        // label with a number inside text fell back to lexical comparison.
-        let mut keys = vec![
-            "Partition(10/36 [1000000..2000000))",
-            "Partition(2/36 [200000..300000))",
-            "Partition(0/36 [0..100000))",
-            "Partition(20/36 [20000000..30000000))",
-            "Partition(1/36 [100000..200000))",
-        ];
-        keys.sort_by(|a, b| natural_cmp_one(a, b));
-        assert_eq!(
-            keys,
-            vec![
-                "Partition(0/36 [0..100000))",
-                "Partition(1/36 [100000..200000))",
-                "Partition(2/36 [200000..300000))",
-                "Partition(10/36 [1000000..2000000))",
-                "Partition(20/36 [20000000..30000000))",
-            ]
-        );
-    }
-
-    #[test]
-    fn sweep_labels_order_by_magnitude() {
-        let mut keys = vec!["k=10", "k=2", "k=100", "k=1"];
-        keys.sort_by(|a, b| natural_cmp_one(a, b));
-        assert_eq!(keys, vec!["k=1", "k=2", "k=10", "k=100"]);
-    }
-
-    #[test]
-    fn wholly_numeric_tokens_keep_float_semantics() {
-        // Segment-wise comparison alone would read "1.5" as 1 then 5 and place it
-        // after "10"; the whole-token fast path keeps decimals correct.
-        assert_eq!(natural_cmp_one("1.5", "10"), Ordering::Less);
-        assert_eq!(natural_cmp_one("2", "10"), Ordering::Less);
-        assert_eq!(natural_cmp_one("10", "10"), Ordering::Equal);
-    }
-
-    #[test]
-    fn leading_zeros_do_not_change_order() {
-        assert_eq!(natural_cmp_one("tier007", "tier7"), Ordering::Equal);
-        assert_eq!(natural_cmp_one("tier007", "tier8"), Ordering::Less);
-    }
-
-    #[test]
-    fn long_digit_runs_do_not_overflow() {
-        // Compared by significant length then bytes, never parsed, so runs far
-        // beyond u64 still order correctly.
-        let big = format!("x{}", "9".repeat(40));
-        let bigger = format!("x1{}", "0".repeat(40));
-        assert_eq!(natural_cmp_one(&big, &bigger), Ordering::Less);
-    }
-
-    #[test]
-    fn shorter_prefix_sorts_first() {
-        assert_eq!(natural_cmp_one("tier2", "tier2a"), Ordering::Less);
-    }
-
-    #[test]
-    fn pipe_tuples_compare_segment_by_segment() {
-        // Multi-key group_by joins label values with `|`; each segment is natural.
-        assert_eq!(natural_cmp_pipe_tuple("a|2", "a|10"), Ordering::Less);
-        assert_eq!(
-            natural_cmp_pipe_tuple("tier2|x", "tier10|a"),
-            Ordering::Less
-        );
     }
 }

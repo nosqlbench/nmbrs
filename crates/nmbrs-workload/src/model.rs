@@ -349,39 +349,11 @@ pub struct SummaryConfig {
     pub show_details: bool,
     /// Raw source string for diagnostics and future Polydat template detection.
     pub raw: String,
-    /// SRD-46 v2: native MetricsQL columns. When non-empty,
-    /// `summary_command` routes through the metricsql renderer
-    /// instead of the legacy SQL builder. Each entry is
-    /// `(column_name, metricsql_expression)`. Anonymous
-    /// single-column form (`query: <expr>`) lands as
-    /// `("value", expr)`.
-    pub metricsql_columns: Vec<(String, String)>,
-    /// Label key the metricsql results are grouped on (becomes
-    /// the leftmost column of the rendered table). When empty
-    /// AND `metricsql_columns` is non-empty, the renderer falls
-    /// back to a single un-grouped row showing the average value
-    /// across all returned series.
-    ///
-    /// Multi-key form: `group_by: k, r, optimize_for` produces
-    /// one table row per distinct tuple — the same series
-    /// breakdown the matching plot draws.
-    pub group_by: Vec<String>,
-    /// SRD-46 — `state: <expr>`: a per-row COMPLETION test rendered as a word
-    /// rather than a number. A row whose expression yields a value is `complete`;
-    /// a row with none is `active`.
-    ///
-    /// The expression to use is whatever the workload records only at completion,
-    /// so "has this finished" is answered by the presence of that datum rather
-    /// than inferred from a progress percentage — a progress gauge can sit below
-    /// 100 on a row that finished, because the last poll before completion is the
-    /// value that persists.
-    pub state_query: Option<String>,
-    /// Per-column header annotations (`header <col>: <text>`) —
-    /// rendered into the column's header stack under its name, so a
-    /// table can carry each column's DEFINITION (e.g. the SRD-113
-    /// designation `last(result_success)`) where the reader is
-    /// already looking.
-    pub header_notes: Vec<(String, String)>,
+    /// The table directives of the body: columns, row keys, pivot
+    /// and layout (SRD-46 v2, SRD-116). When it declares a column,
+    /// `summary_command` routes through the MetricsQL renderer
+    /// instead of the legacy SQL builder.
+    pub table: crate::report::table_spec::TableSpec,
 }
 
 /// An aggregate expression: either
@@ -438,7 +410,7 @@ impl Serialize for SummaryConfig {
 impl<'de> Deserialize<'de> for SummaryConfig {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
-        Ok(SummaryConfig::parse(&raw))
+        SummaryConfig::parse(&raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -450,95 +422,38 @@ impl SummaryConfig {
     /// - `"filter=search_post"` — row filter
     /// - `"mean(recall) over profile~label"` — aggregate expression
     /// - `"details=hide"` — hide individual data rows
-    pub fn parse(raw: &str) -> Self {
+    ///
+    /// The table directives (`query:`, `column <name>:`, `group_by:`
+    /// and the rest of SRD-116's table grammar) are read first, by
+    /// [`TableSpec::parse`](crate::report::table_spec::TableSpec::parse),
+    /// line by line, so that a MetricsQL expression holding a `;` is
+    /// not sliced apart. What that leaves is the `;`-separated form
+    /// above. An error is one of the table grammar's.
+    pub fn parse(raw: &str) -> Result<Self, String> {
         let mut columns = Vec::new();
         let mut row_filters = Vec::new();
         let mut aggregates = Vec::new();
         let mut show_details = true;
-        let mut metricsql_columns: Vec<(String, String)> = Vec::new();
-        let mut group_by: Vec<String> = Vec::new();
-        let mut state_query: Option<String> = None;
-        let mut header_notes: Vec<(String, String)> = Vec::new();
 
-        // Strip `#` line comments before parsing (SRD-46:
-        // report/plot/table bodies all support `#` comments).
-        let cleaned = strip_hash_line_comments(raw);
-
-        // SRD-46 v2 line-pass: native-form directives
-        // (`query: <expr>`, `query <col>: <expr>`, `group_by: <key>`).
-        // Pulled out before the legacy `;`-separator pass so a
-        // metricsql expression containing `;` (rare but legal)
-        // doesn't get sliced apart, and so legacy and native
-        // forms can coexist during migration.
-        let mut residual_lines: Vec<String> = Vec::new();
-        for line in cleaned.lines().map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(rest) = line
-                .strip_prefix("group_by:")
-                .map(str::trim)
-                .or_else(|| line.strip_prefix("group-by:").map(str::trim))
-            {
-                group_by = rest
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                continue;
-            }
-            // Three surface forms for query columns:
-            //   query <col>: <expr>     — legacy named (space sep)
-            //   query: <col>: <expr>    — canonical named (uniform `name: value`)
-            //   query: <expr>           — single anonymous column
-            // The canonical form factors out as: after `query:`, if the
-            // remainder begins with a bare-identifier followed by `:`,
-            // the leading identifier is the column name; otherwise the
-            // whole remainder is the anonymous expression. Identifiers
-            // here are `[A-Za-z_][A-Za-z0-9_-]*` — anything containing
-            // whitespace, parens, braces, or operators forces the
-            // anonymous interpretation, which is what we want for
-            // metricsql expressions whose label-literal `:` shows up
-            // before a function-call `(`.
-            // `header <col>: <text>` — a column's header annotation.
-            if let Some(rest) = line.strip_prefix("header ") {
-                if let Some((col, note)) = rest.split_once(':') {
-                    let (col, note) = (col.trim(), note.trim());
-                    if !col.is_empty() && !note.is_empty() {
-                        header_notes.push((col.to_string(), note.to_string()));
-                    }
-                }
-                continue;
-            }
-            // `state: <expr>` — completion test, rendered as a word.
-            if let Some(rest) = line.strip_prefix("state:") {
-                let expr = rest.trim();
-                if !expr.is_empty() {
-                    state_query = Some(expr.to_string());
-                }
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("query") {
-                let rest = rest.trim_start();
-                if let Some(after_colon) = rest.strip_prefix(':') {
-                    let after_colon = after_colon.trim_start();
-                    if let Some((col, expr)) = split_named_query(after_colon) {
-                        metricsql_columns.push((col, expr));
-                    } else {
-                        metricsql_columns
-                            .push(("value".to_string(), after_colon.trim().to_string()));
-                    }
-                    continue;
-                }
-                // Legacy `query <col>: <expr>` form — the next
-                // colon terminates the column name.
-                if let Some(colon_idx) = rest.find(':') {
-                    let col = rest[..colon_idx].trim().to_string();
-                    let expr = rest[colon_idx + 1..].trim().to_string();
-                    if !col.is_empty() && !expr.is_empty() {
-                        metricsql_columns.push((col, expr));
-                        continue;
-                    }
-                }
-            }
-            residual_lines.push(line.to_string());
+        let (table, residual_lines) = crate::report::table_spec::TableSpec::parse(raw)?;
+        // `executions:` is read from `raw` by the renderer.
+        let residual_lines: Vec<String> = residual_lines
+            .into_iter()
+            .filter(|l| !l.starts_with("executions:"))
+            .collect();
+        // A table of MetricsQL columns is drawn from its directives
+        // alone. A line beside them that is none of them would be
+        // read as the older form and change nothing, so it is
+        // refused: it is a misspelt directive, or a field written
+        // outside its block.
+        if !table.columns.is_empty()
+            && let Some(stray) = residual_lines.first()
+        {
+            return Err(format!(
+                "`{stray}` is not a table directive. A table of `query:` or `column` columns \
+                 holds group_by, pivot, transpose, measure_title, value_title, state, \
+                 executions, and `column <name>:` and `key <label>:` blocks"
+            ));
         }
         let cleaned: String = residual_lines.join(";");
 
@@ -570,17 +485,14 @@ impl SummaryConfig {
             }
         }
 
-        SummaryConfig {
+        Ok(SummaryConfig {
             columns,
             row_filters,
             aggregates,
             show_details,
             raw: raw.to_string(),
-            metricsql_columns,
-            group_by,
-            state_query,
-            header_notes,
-        }
+            table,
+        })
     }
 
     /// Try to parse an aggregate directive in either form:
@@ -654,7 +566,7 @@ impl SummaryConfig {
 /// expression like `recall_mean{k="10"}` from being mistaken for
 /// a column name (the `{` ends the candidate identifier before
 /// the eventual `:` inside `k="10"` is reached).
-fn split_named_query(text: &str) -> Option<(String, String)> {
+pub(crate) fn split_named_query(text: &str) -> Option<(String, String)> {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -692,7 +604,7 @@ fn split_named_query(text: &str) -> Option<(String, String)> {
 /// starts a comment only when it's at line-start or preceded by
 /// whitespace — so hex colors (`#117733`) and JSON sub-blocks
 /// (`{"color": "#fff"}`) survive. Quoted strings are honoured.
-fn strip_hash_line_comments(s: &str) -> String {
+pub(crate) fn strip_hash_line_comments(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for line in s.split_inclusive('\n') {
         let mut quote: Option<char> = None;
@@ -744,7 +656,7 @@ mod summary_config_tests {
 
     #[test]
     fn parses_multi_key_grouping() {
-        let cfg = SummaryConfig::parse("recall; mean(recall) over k,limit,optimize_for");
+        let cfg = SummaryConfig::parse("recall; mean(recall) over k,limit,optimize_for").unwrap();
         assert_eq!(cfg.aggregates.len(), 1, "got: {:?}", cfg.aggregates);
         let agg = &cfg.aggregates[0];
         assert_eq!(agg.group_by, vec!["k", "limit", "optimize_for"]);
@@ -753,7 +665,7 @@ mod summary_config_tests {
 
     #[test]
     fn parses_single_key_filter_form_unchanged() {
-        let cfg = SummaryConfig::parse("mean(recall) over profile~label");
+        let cfg = SummaryConfig::parse("mean(recall) over profile~label").unwrap();
         assert_eq!(cfg.aggregates.len(), 1);
         let agg = &cfg.aggregates[0];
         assert!(agg.group_by.is_empty());

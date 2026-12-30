@@ -45,7 +45,7 @@ scenarios:
     );
     assert!(sweep.contains("last_over_time(result_success{phase=\"tick\"}"));
     assert!(
-        sweep.contains("query: spd:"),
+        sweep.contains("column spd:"),
         "rate designation synthesized"
     );
     let spine = m.get("phases").unwrap().as_str().unwrap();

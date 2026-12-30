@@ -40,8 +40,16 @@ participates in figure numbering.
 > named item, so two groups may name the same file (§"Shared
 > file targets"); and Run Details is written on every render,
 > not only at the end of a run. The report merge, the `none`
-> form and both of these points are implemented; the rest of
-> SRD-116 and the `@<view>` label sets are not.
+> form and both of these points are implemented; the `@<view>`
+> label sets are not. What of SRD-116 is built is listed under
+> its "Staging".
+>
+> **Amended 2026-12-30.** SRD-116 §14 gives a `text` block its
+> body by indentation, which the sentence on indentation under
+> "File scoping" now says. SRD-116 §13 renders one report over
+> several sessions. The report's document and reference series
+> are persisted with its items, and every item is persisted
+> whether or not the workload declares a table.
 
 Reports replace the legacy split between `plot:` and
 `summary:` blocks. The terms *summary* and *plot-spec*
@@ -109,16 +117,17 @@ inherits the filename as its `target_file` until either:
 - the end of the group's body.
 
 Items declared *before* any `file` directive in a group land
-in the default `summary.md`. Indentation is purely cosmetic —
-the parser strips leading whitespace and tracks scopes by
-order, not by indent level.
+in the default `summary.md`. Scopes are tracked by order, not by
+indent level. Indentation carries meaning in one place only: a
+`text` block owns the lines indented under it (SRD-116 §14).
 
 Each item carries a resolved `target_file: Option<String>`. The
 markdown assembler routes that item's section into the named
-file; PNGs and other on-disk artifacts still go to the session
-directory regardless. A file reference (`![](plot_X.png)`)
-inside the markdown is what differs between `summary.md` and a
-named file.
+file; PNGs and other on-disk artifacts go into the directory the
+render writes into, beside the markdown that links them: the
+session directory, or the `--out` directory (SRD-116 §6). A file
+reference (`![](plot_X.png)`) inside the markdown is what differs
+between `summary.md` and a named file.
 
 `text` items are anonymous — auto-named `text_NNN` globally
 across the whole document so persistence keys
@@ -132,9 +141,9 @@ They appear in the listing and in persistence (so the round-
 trip is faithful) but render nothing themselves; the items
 they scope produce all the output. A `file` directive has no
 canonical name and takes no part in the name-uniqueness rule:
-its persistence key is its position (group and ordinal), so
 the same filename in two groups is two scopes onto one file,
-never a duplicate item.
+never a duplicate item. It is persisted once per filename, with
+the label whichever scope gave it (SRD-116 §6).
 
 ### Shared file targets — the "net" rule
 
@@ -157,7 +166,8 @@ Concretely:
   with each scenario's text/plot/table items appended in the
   order their scopes activate.
 - The auto-injected Run Details block lands in every distinct
-  target file, always as the first `##` section.
+  target file: as the first `##` section by default, and where
+  the report's `document.frame` puts it otherwise (SRD-116 §1).
 - An item's canonical name is its anchor key, so item names
   must remain unique within the workload (the existing
   uniqueness rule). Two items with the same name targeting
@@ -436,6 +446,11 @@ Single-run sources omit the run prefix. Bare `figure 3` in a
 multi-run source is an error: "ambiguous: specify `run.item`
 (e.g., `1.3`, `2.3`)".
 
+Rendering one report over several sessions is a different thing,
+and is SRD-116 §13: the sessions' series are read together, one
+report is rendered, and it is written into a directory of its
+own.
+
 ---
 
 ## Name collisions
@@ -488,7 +503,15 @@ the session db at run time, keyed `report.<canonical_name>`
 (flat, kind embedded in the spec body). Persistence covers
 all defined items, active or not — so post-run
 `nmbrs report ...` against the db sees the full set even when
-no `workload=` is given.
+no `workload=` is given. The report's `document` and its
+`reference` series are persisted beside them, under
+`report_document` and `report_reference` (SRD-116 §1, §12).
+
+A render fills `{param}` in an item with the value the session
+ran with, whichever way the report is reached: from the session
+alone, or from `workload=<file>`, whose own defaults then stand
+only for a param the session did not record. A `name=value` on
+the `nmbrs report` command line wins over both.
 
 ---
 

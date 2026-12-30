@@ -189,6 +189,22 @@ fn report_kind(name: &str) -> Option<nmbrs_workload::report::Kind> {
     }
 }
 
+/// Print forms of the report grammar under a heading, each with what
+/// it does.
+fn print_forms(heading: &str, indent: &str, forms: &[nmbrs_workload::report::grammar_help::Form]) {
+    eprintln!("{heading}");
+    let width = forms
+        .iter()
+        .map(|f| f.form.chars().count())
+        .max()
+        .unwrap_or(0);
+    for f in forms {
+        let pad = " ".repeat(width - f.form.chars().count());
+        eprintln!("{indent}  {}{pad}  {}", f.form, f.help);
+    }
+    eprintln!();
+}
+
 /// List the directives a report item kind accepts, from the vocabulary
 /// table the parser and tab completion read
 /// (`nmbrs_workload::report::vocab`): the command-line flag, the form
@@ -228,12 +244,29 @@ fn print_report_directives(kind: nmbrs_workload::report::Kind) {
         eprintln!("  {flag:<fw$}  {yaml:<yw$}  {values}");
     }
     eprintln!();
+    use nmbrs_workload::report::grammar_help as grammar;
     match kind {
         nmbrs_workload::report::Kind::Table => {
-            eprintln!("A table's columns and rows are written in its body:");
-            eprintln!("  query: <column>: <metricsql>   one line per column");
-            eprintln!("  group_by: <label>[, <label>]   one row per distinct value");
+            print_forms("A TABLE'S BODY:", "", grammar::TABLE_BODY);
+            print_forms("  in a `column` block:", "  ", grammar::COLUMN_FIELDS);
+            print_forms("  in a `key` block:", "  ", grammar::KEY_FIELDS);
+            print_forms("IN A LABEL:", "", grammar::IN_TEXT);
+        }
+        nmbrs_workload::report::Kind::Text => {
+            eprintln!("A text block's body is the lines indented under its `text` line, kept as");
+            eprintln!("written: paragraphs, lists, tables, and headings from `###` down.");
             eprintln!();
+            print_forms("IN A BODY OR A LABEL:", "", grammar::IN_TEXT);
+            print_forms(
+                "THE REPORT'S `document:` MAPPING:",
+                "",
+                grammar::DOCUMENT_KEYS,
+            );
+            print_forms(
+                "THE REPORT'S `reference:` BLOCK, one series a line:",
+                "",
+                grammar::REFERENCE,
+            );
         }
         nmbrs_workload::report::Kind::Plot => {
             eprintln!("A plot's data and axes are written in its body (y1: … y4:, x:, x1:,");
@@ -256,5 +289,8 @@ fn print_report_directives(kind: nmbrs_workload::report::Kind) {
     );
     eprintln!("  {}", crate::completion::RENDERER_BOOL_FLAGS.join("  "));
     eprintln!("  workload=<file>   read the report from this workload, not the session");
+    eprintln!("  --out <dir>       write the rendering there and leave the session untouched;");
+    eprintln!("                    required to render several sessions (--db or --session-path");
+    eprintln!("                    given more than once) as one report");
     eprintln!();
 }

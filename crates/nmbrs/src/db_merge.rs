@@ -86,16 +86,22 @@ pub fn merge_dbs(inputs: &[PathBuf]) -> Result<PathBuf, String> {
             .unwrap_or_default(),
         MERGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     ));
-    // Step 1: byte-copy the first input.
-    std::fs::copy(&inputs[0], &temp_path).map_err(|e| {
-        format!(
-            "copy '{}' → '{}': {e}",
-            inputs[0].display(),
-            temp_path.display()
-        )
-    })?;
+    merge_into(&temp_path, inputs)?;
+    Ok(temp_path)
+}
 
-    let conn = Connection::open(&temp_path).map_err(|e| format!("open merged db: {e}"))?;
+/// Merge `inputs` into the db file `target`, which is written anew:
+/// the algorithm of [`merge_dbs`], for a caller that decides where the
+/// merged db lives.
+pub fn merge_into(target: &Path, inputs: &[PathBuf]) -> Result<(), String> {
+    let Some(first) = inputs.first() else {
+        return Err("merge_into: at least one input db is required".to_string());
+    };
+    // Step 1: byte-copy the first input.
+    std::fs::copy(first, target)
+        .map_err(|e| format!("copy '{}' → '{}': {e}", first.display(), target.display()))?;
+
+    let conn = Connection::open(target).map_err(|e| format!("open merged db: {e}"))?;
 
     // The merged db is a disposable temp file — it is read once by the renderer
     // and never recovered after a crash — so durability buys nothing here while
@@ -113,7 +119,7 @@ pub fn merge_dbs(inputs: &[PathBuf]) -> Result<PathBuf, String> {
         merge_one(&conn, src_path).map_err(|e| format!("merge '{}': {e}", src_path.display()))?;
     }
 
-    Ok(temp_path)
+    Ok(())
 }
 
 /// Update `metric_instance.spec` rows in place, stripping
@@ -150,6 +156,13 @@ fn strip_session_labels_in_place(conn: &Connection) -> rusqlite::Result<()> {
 /// commas wouldn't fool the splitter — but in practice session
 /// values are session-id strings without internal commas.
 pub fn strip_session_label(spec: &str) -> String {
+    strip_label(spec, "session")
+}
+
+/// Strip the label `key` from a metric_instance spec, wherever in the
+/// label list it stands.
+pub fn strip_label(spec: &str, key: &str) -> String {
+    let assigned = format!("{key}=");
     let Some(open) = spec.find('{') else {
         return spec.to_string();
     };
@@ -166,7 +179,7 @@ pub fn strip_session_label(spec: &str) -> String {
         .copied()
         .filter(|p| {
             let p = p.trim_start();
-            !p.starts_with("session=")
+            !p.starts_with(&assigned)
         })
         .collect();
     if kept.len() == parts.len() {
@@ -206,30 +219,62 @@ fn merge_one(merged: &Connection, src_path: &Path) -> rusqlite::Result<()> {
     // row-by-row because the spec rewrite isn't expressible
     // as plain SQL on this sqlite build (no regex_replace),
     // and instance counts are small.
-    let mut select = merged.prepare(
-        "SELECT mi.id, mi.spec, mf.name, mf.type \
+    //
+    // An instance belongs to the execution that recorded it (SRD-77):
+    // its `session` and `exec_id` columns reference an `executions`
+    // row. An instance that is new to the merged db is therefore
+    // inserted with the execution it had, and the source's executions
+    // come with it. Without them the instance would name an execution
+    // the merged db does not hold, which the schema refuses. Dbs from
+    // before those columns existed have neither, and merge as they
+    // always did.
+    let owned = has_column(merged, "main", "metric_instance", "exec_id")?
+        && has_column(merged, "src", "metric_instance", "exec_id")?;
+    if owned {
+        merged.execute(
+            "INSERT OR IGNORE INTO main.executions \
+             (session, exec_id, verb, scope, started_at_nanos, ended_at_nanos, disposition) \
+             SELECT session, exec_id, verb, scope, started_at_nanos, ended_at_nanos, disposition \
+             FROM src.executions",
+            [],
+        )?;
+    }
+    let owner = if owned {
+        "mi.session, mi.exec_id"
+    } else {
+        "'', 0"
+    };
+    let mut select = merged.prepare(&format!(
+        "SELECT mi.id, mi.spec, mf.name, mf.type, {owner} \
          FROM src.metric_instance mi \
-         JOIN src.metric_family mf ON mi.family_id = mf.id",
-    )?;
-    let src_rows: Vec<(i64, String, String, String)> = select
+         JOIN src.metric_family mf ON mi.family_id = mf.id"
+    ))?;
+    let src_rows: Vec<(i64, String, String, String, String, i64)> = select
         .query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
             ))
         })?
         .filter_map(|r| r.ok())
         .collect();
     drop(select);
 
-    let mut insert = merged.prepare(
+    let mut insert = merged.prepare(if owned {
+        "INSERT OR IGNORE INTO main.metric_instance (family_id, spec, session, exec_id) \
+         VALUES (\
+           (SELECT id FROM main.metric_family WHERE name = ?1 AND type = ?2), \
+           ?3, ?4, ?5)"
+    } else {
         "INSERT OR IGNORE INTO main.metric_instance (family_id, spec) \
          VALUES (\
            (SELECT id FROM main.metric_family WHERE name = ?1 AND type = ?2), \
-           ?3)",
-    )?;
+           ?3)"
+    })?;
     let mut find_merged_id =
         merged.prepare("SELECT id FROM main.metric_instance WHERE spec = ?1")?;
     let mut copy_labels = merged.prepare(
@@ -238,9 +283,13 @@ fn merge_one(merged: &Connection, src_path: &Path) -> rusqlite::Result<()> {
     )?;
 
     let mut remap: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
-    for (src_id, spec, fam_name, fam_type) in src_rows {
+    for (src_id, spec, fam_name, fam_type, session, exec_id) in src_rows {
         let stripped = strip_session_label(&spec);
-        insert.execute(params![fam_name, fam_type, &stripped])?;
+        if owned {
+            insert.execute(params![fam_name, fam_type, &stripped, session, exec_id])?;
+        } else {
+            insert.execute(params![fam_name, fam_type, &stripped])?;
+        }
         let merged_id: i64 = find_merged_id.query_row(params![&stripped], |r| r.get(0))?;
         copy_labels.execute(params![merged_id, src_id])?;
         remap.insert(src_id, merged_id);
@@ -304,9 +353,101 @@ fn merge_one(merged: &Connection, src_path: &Path) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Whether `table` of the attached db `schema` has the column `column`.
+fn has_column(
+    conn: &Connection,
+    schema: &str,
+    table: &str,
+    column: &str,
+) -> rusqlite::Result<bool> {
+    let mut statement = conn.prepare(&format!("PRAGMA {schema}.table_info({table})"))?;
+    let names = statement.query_map([], |r| r.get::<_, String>(1))?;
+    for name in names {
+        if name? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A db holding one `recall_mean` gauge sample under `labels`.
+    fn db_with_gauge(dir: &Path, name: &str, labels: &[(&str, &str)], value: f64) -> PathBuf {
+        use nmbrs_metrics::labels::Labels;
+        use nmbrs_metrics::reporters::sqlite::SqliteReporter;
+        use nmbrs_metrics::scheduler::Reporter;
+        use nmbrs_metrics::snapshot::MetricSet;
+        use std::time::{Duration, Instant};
+
+        let db = dir.join(format!("{name}.db"));
+        let mut reporter = SqliteReporter::new(&db).unwrap();
+        let mut snap = MetricSet::new(Duration::from_secs(1));
+        let mut all = Labels::of("session", name);
+        for (key, value) in labels {
+            all = all.with(*key, *value);
+        }
+        snap.insert_gauge("recall_mean", all, value, Instant::now());
+        reporter.report(&snap);
+        reporter.flush();
+        db
+    }
+
+    /// Sessions whose series differ merge too: each session's series
+    /// is in the merged db under the execution that recorded it.
+    ///
+    /// The merge used to insert such a series with no execution, which
+    /// the schema refuses, so only sessions with identical series could
+    /// be merged at all.
+    #[test]
+    fn merges_sessions_whose_series_differ() {
+        let dir =
+            std::env::temp_dir().join(format!("nmbrs-merge-differ-{}", crate::scratch_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = vec![
+            db_with_gauge(&dir, "s1", &[("dataset", "small")], 0.80),
+            db_with_gauge(&dir, "s2", &[("dataset", "large")], 0.90),
+        ];
+
+        let merged = merge_dbs(&paths).expect("merge should succeed");
+        let conn = Connection::open(&merged).unwrap();
+        let mut statement = conn
+            .prepare("SELECT spec, session FROM metric_instance ORDER BY spec")
+            .unwrap();
+        let rows: Vec<(String, String)> = statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "recall_mean{dataset=\"large\"}".to_string(),
+                    "s2".to_string()
+                ),
+                (
+                    "recall_mean{dataset=\"small\"}".to_string(),
+                    "s1".to_string()
+                ),
+            ]
+        );
+        let executions: i64 = conn
+            .query_row("SELECT count(*) FROM executions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            executions, 2,
+            "each session's execution comes with its series"
+        );
+        let samples: i64 = conn
+            .query_row("SELECT count(*) FROM sample_value", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(samples, 2);
+
+        let _ = std::fs::remove_file(&merged);
+    }
 
     /// Two populated dbs actually merge: samples from both survive, and the
     /// same logical instance from two sessions collapses onto one row.

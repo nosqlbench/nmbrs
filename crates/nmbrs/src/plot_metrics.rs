@@ -82,6 +82,7 @@ pub(crate) const FLAGS_TAKING_VALUE: &[&str] = &[
     "--marker",
     "--marker-size",
     "--figure-num",
+    "--headings",
     "--title",
     "--xlabel",
     "--ylabel",
@@ -889,6 +890,9 @@ struct PlotMetricsOpts {
     /// (SRD-46) so the markdown heading reads
     /// `## {N}. {Label} (plot) {{#anchor}}`.
     figure_num: Option<usize>,
+    /// How the section heading is written (`--headings`, the
+    /// report document's `headings` forwarded by `report_cmd`).
+    headings: nmbrs_workload::report::Headings,
     /// SRD-46 output routing (`--to <dest>[,<dest>…]`, the `to`
     /// directive forwarded by `report_cmd`). `None` ⇒ the
     /// historical default, the session directory: the image file
@@ -2412,6 +2416,7 @@ impl Default for PlotMetricsOpts {
             report_mode: crate::report::WriteMode::Update,
             report_disabled: false,
             figure_num: None,
+            headings: Default::default(),
             to: None,
             label: None,
             palette: None,
@@ -3138,10 +3143,8 @@ fn render_one(opts: PlotMetricsOpts) -> Result<(), String> {
             .label
             .clone()
             .unwrap_or_else(|| crate::report::prettify_name(&anchor_name));
-        let heading_display = match opts.figure_num {
-            Some(n) => format!("{n}. {label} (plot)"),
-            None => format!("{label} (plot)"),
-        };
+        let heading_display =
+            crate::report::section_heading(opts.headings, &label, "plot", opts.figure_num);
         match crate::report::write_named_section(
             &report_path,
             &anchor_name,
@@ -3564,18 +3567,22 @@ fn derive_stored_output_path(db_path: &Path, name: &str) -> PathBuf {
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    // Naming convention: `<name>_plot.<ext>`. Default
-    // extension is PNG; a stored `name` ending in a figure
-    // extension (`myplot.svg` / `myplot.png`, exact) picks that
-    // format, with the `_plot` suffix inserted before it. Any
-    // other dot is part of the name (`recall_0.95` →
-    // `recall_0.95_plot.png`), never a format.
+    dir.join(stored_output_name(name))
+}
+
+/// The file a named plot is written to: `<name>_plot.<ext>`.
+///
+/// The extension is PNG unless the name ends in a figure extension
+/// (`myplot.svg` / `myplot.png`, exact), which picks that format with
+/// the `_plot` suffix before it. Any other dot is part of the name
+/// (`recall_0.95` is `recall_0.95_plot.png`), never a format.
+pub(crate) fn stored_output_name(name: &str) -> String {
     let p = PathBuf::from(name);
     match (p.file_stem(), p.extension().and_then(|e| e.to_str())) {
         (Some(stem), Some(ext @ ("svg" | "png"))) => {
-            dir.join(format!("{}_plot.{ext}", stem.to_string_lossy()))
+            format!("{}_plot.{ext}", stem.to_string_lossy())
         }
-        _ => dir.join(format!("{name}_plot.png")),
+        _ => format!("{name}_plot.png"),
     }
 }
 
@@ -3737,6 +3744,9 @@ fn parse_args(args: &[String]) -> Result<PlotMetricsOpts, String> {
                         .parse()
                         .map_err(|_| "--figure-num must be a positive integer".to_string())?,
                 )
+            }
+            "--headings" => {
+                opts.headings = crate::report::parse_headings(&next(&mut iter, "headings")?)?
             }
             "--xlabel" => opts.xlabel = Some(next(&mut iter, "xlabel")?),
             "--ylabel" => opts.ylabel = Some(next(&mut iter, "ylabel")?),

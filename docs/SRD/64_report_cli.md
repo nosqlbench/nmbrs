@@ -79,7 +79,7 @@ Plus management subcommands:
 There are no top-level `nmbrs plot` / `nmbrs table` commands; the
 kind-filtered forms are `nmbrs report plot|table` (SRD-46). No aliases.
 
-### 2.0 Amendment 2026-12-02 (bound workload, Run Details and directive help implemented; `--out`, `--clean`, `--to html` and `stat` are not)
+### 2.0 Amendment 2026-12-02 (bound workload, Run Details, directive help and `--out` implemented; `--clean` by manifest, `--to html` and `stat` are not)
 
 **The workload a report reads is the bound workload.** When
 `workload=` names an implementation, `nmbrs report` resolves its
@@ -104,7 +104,7 @@ from the session's stored facts on a re-render as on the run.
 
 | Flag | Effect |
 | --- | --- |
-| `--out <dir>` | Write the rendering into `<dir>` and leave the session directory untouched. The directory is created; existing files in it that this render does not write are left alone. |
+| `--out <dir>` | Write the rendering into `<dir>` and leave the session directory untouched. The directory is created; existing files in it that this render does not write are left alone. The session's db is read from a copy, never opened in place (SRD-116 §6, §13). Given with anything that is not a render (a listing, `scratch`, `rename`, `synth`, an ad-hoc flag-form render), it is a usage error. |
 | `--clean` | Before rendering, remove this session's report artifacts that the current report no longer declares, printing each path. Only files recorded in the session's report manifest are candidates: the metrics database, logs, checkpoints and anything nmbrs did not render are never touched. With `--out`, it applies to `<dir>` and that directory's own manifest. |
 | `--to html` | The HTML destination of SRD-116 §7, beside the existing `--to` vocabulary. |
 
@@ -112,6 +112,25 @@ The manifest is `report_manifest.json` in the directory rendered
 into: the path and item name of every file a render wrote. Each
 render rewrites it. A session rendered before the manifest existed
 has none, and `--clean` on it removes nothing and says why.
+
+**Several sessions.** `--db` and the session flags may be given more
+than once (and `--db` takes a comma list). A render then reads the
+sessions together as one report and requires `--out` (SRD-116 §13).
+A session named twice, by its directory and by its db, is one
+session.
+
+**One selector.** A render takes one selector (`all`, an item's
+name, a glob, a figure number), then flags and `name=value` params,
+which it hands to each item's renderer. A bare word after the
+selector that no flag takes is a usage error naming it: no renderer
+reads it, and a render that passed over it would look as if it had
+done what was asked (a second session directory left by a shell
+glob, say).
+
+**Params on the command line.** `name=value` on a `nmbrs report`
+command sets a workload param for that render, over the value the
+session recorded, for every item: tables, plots, text and the
+document's title alike.
 
 **A `stat` kind** joins the table above (`nmbrs report stat <name>
 …`), per SRD-116 §4.

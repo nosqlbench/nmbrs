@@ -35,6 +35,30 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
     // never silently accepted or silently forwarded.
     let synthesized_only = rest.iter().any(|a| a == "--synthesized");
     let rest: Vec<String> = rest.into_iter().filter(|a| a != "--synthesized").collect();
+    // Promote `nmbrs report plot ...` / `nmbrs report table ...` to
+    // the kind-filtered form, peeling the kind keyword off so the
+    // remaining arg list is the kind's own argument list.
+    let (kind_filter, rest) = if matches!(kind_filter, KindFilter::Any) {
+        match rest.first().map(String::as_str) {
+            Some("plot") => (KindFilter::Plot, rest[1..].to_vec()),
+            Some("table") => (KindFilter::Table, rest[1..].to_vec()),
+            _ => (kind_filter, rest),
+        }
+    } else {
+        (kind_filter, rest)
+    };
+
+    // Kindless with a leading `--token`: that shape routes to the
+    // flag-form arm, whose classification is only honest for flags
+    // the surface actually has. Check the closed set NOW — before
+    // resolving items and printing the preamble — so a typo'd flag
+    // is the first and only thing reported.
+    if matches!(kind_filter, KindFilter::Any)
+        && let Some(first) = rest.first().filter(|a| a.starts_with("--"))
+    {
+        reject_if_unknown_flag(first);
+    }
+
     // Resolve `--session` once at the top so every downstream
     // path (item lookup in db, forwarded render commands,
     // markdown output, text-section writes) sees the same
@@ -72,6 +96,82 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
     // `--add` / `rename` — is anchored to the session itself and
     // must not follow that redirect.
     let session_root: PathBuf = output_root.clone();
+
+    // `--out <dir>` renders into a directory of its own and reads
+    // copies of the sessions, so nothing is written into or beside
+    // one. Several sessions are rendered no other way (SRD-116 §13).
+    let out_dir = crate::report_args::out_dir(args).unwrap_or_else(|e| usage_exit(&e));
+    let renders_report = match rest.first().map(String::as_str) {
+        Some("all" | "figure" | "show") => true,
+        None | Some("list" | "scratch" | "rename" | "synth") => false,
+        Some(arg) if arg.starts_with("--") => false,
+        Some(_) => {
+            !(matches!(kind_filter, KindFilter::Plot | KindFilter::Table)
+                && tail_has_vocab_flag(&rest))
+        }
+    };
+    // A render hands what follows its selector to each item's
+    // renderer. A word there that no renderer reads is refused here,
+    // once, and not passed over by each of them.
+    if renders_report {
+        let selector_words = match rest.first().map(String::as_str) {
+            Some("figure" | "show") => 2,
+            _ => 1,
+        };
+        let after_selector = rest.get(selector_words..).unwrap_or(&[]);
+        if let Some(word) = crate::report_args::stray_word(after_selector) {
+            usage_exit(&format!(
+                "unexpected argument '{word}': a render takes one selector (all, an item's \
+                 name, a glob, or a figure number), then flags and name=value params"
+            ));
+        }
+    }
+    let named_dbs = crate::report_args::named_dbs(args);
+    let named_sessions: String = named_dbs
+        .iter()
+        .map(|db| db.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let snapshot: Option<crate::report_sessions::Snapshot> = match (&out_dir, renders_report) {
+        (Some(_), false) => usage_exit(
+            "--out applies to rendering a session's report: all, an item's name, a glob, or a figure number",
+        ),
+        (None, true) if named_dbs.len() > 1 => usage_exit(
+            "several sessions are rendered into a directory of their own, and into none of the sessions: add --out <dir>",
+        ),
+        (None, _) => None,
+        (Some(out), true) => {
+            let dbs = if named_dbs.is_empty() {
+                vec![
+                    session_db
+                        .clone()
+                        .unwrap_or_else(nmbrs_runtime::session::latest_metrics_db),
+                ]
+            } else {
+                named_dbs
+            };
+            if let Err(e) = std::fs::create_dir_all(out) {
+                usage_exit(&format!("cannot create {}: {e}", out.display()));
+            }
+            Some(crate::report_sessions::Snapshot::take(&dbs).unwrap_or_else(|e| usage_exit(&e)))
+        }
+    };
+    // From here on the db that is read and the directory that is
+    // written are the render's own, whichever they are; the session's
+    // own directory stays `session_root`.
+    let (session_db, output_root, rest) = match (&snapshot, &out_dir) {
+        (Some(snapshot), Some(out)) => (
+            Some(snapshot.render_db.clone()),
+            out.clone(),
+            crate::report_args::without_source_flags(&rest),
+        ),
+        _ => (session_db, output_root, rest),
+    };
+    let discard_snapshot = || {
+        if let Some(snapshot) = &snapshot {
+            snapshot.discard();
+        }
+    };
 
     // `--synthesized` synthesizes from workload FIXTURES, which live
     // in the yaml — session-db report.* rows can't provide them.
@@ -115,44 +215,40 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
         .as_ref()
         .map(|p| format!("workload={}", p.display()));
 
-    // Promote `nmbrs report plot ...` / `nmbrs report table ...` to
-    // the kind-filtered form, peeling the kind keyword off so the
-    // remaining arg list is the kind's own argument list.
-    let (kind_filter, rest) = if matches!(kind_filter, KindFilter::Any) {
-        match rest.first().map(String::as_str) {
-            Some("plot") => (KindFilter::Plot, rest[1..].to_vec()),
-            Some("table") => (KindFilter::Table, rest[1..].to_vec()),
-            _ => (kind_filter, rest),
-        }
-    } else {
-        (kind_filter, rest)
-    };
-
-    // Kindless with a leading `--token`: that shape routes to the
-    // flag-form arm, whose classification is only honest for flags
-    // the surface actually has. Check the closed set NOW — before
-    // resolving items and printing the preamble — so a typo'd flag
-    // is the first and only thing reported.
-    if matches!(kind_filter, KindFilter::Any)
-        && let Some(first) = rest.first().filter(|a| a.starts_with("--"))
-    {
-        reject_if_unknown_flag(first);
-    }
-
     // Artifact accounting: snapshot the output dir before dispatch so
     // the closing summary can name exactly the files this invocation
     // created or updated — regardless of which renderer wrote them.
-    let (mut items, items_synthesized) = match resolve_items(
+    let mut overlay = ParamOverlay::of_cli(crate::report_inputs::cli_params(&rest));
+    if let Some(snapshot) = snapshot.as_ref().filter(|s| s.session_dbs.len() > 1) {
+        match crate::report_sessions::ParamsAcross::read(&snapshot.session_dbs) {
+            Ok(across) => {
+                overlay.differing = across
+                    .differing
+                    .into_iter()
+                    .filter(|(name, _)| !overlay.cli.contains_key(name))
+                    .collect();
+            }
+            Err(e) => {
+                discard_snapshot();
+                usage_exit(&e);
+            }
+        }
+    }
+    let resolved = match resolve_items(
         workload_path.as_deref(),
         session_db.as_deref(),
         synthesized_only,
+        &overlay,
     ) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("nmbrs report: {e}");
-            std::process::exit(2);
+            discard_snapshot();
+            usage_exit(&e);
         }
     };
+    let title_faults = resolved.title_faults;
+    let (document, reference) = (resolved.document, resolved.reference);
+    let (mut items, items_synthesized) = (resolved.items, resolved.synthesized);
 
     // SRD-46 routing — EXPLICIT invocation. `to:` governs the
     // automatic end-of-run render; typing `nmbrs report` is a
@@ -171,7 +267,7 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
     // from tables and plots earlier hand-written renders left in the
     // session root. Explicit `report:` blocks keep their historical
     // root placement.
-    let output_root: PathBuf = if items_synthesized {
+    let output_root: PathBuf = if items_synthesized && snapshot.is_none() {
         let dir = output_root.join("report");
         if let Err(e) = std::fs::create_dir_all(&dir) {
             eprintln!("nmbrs report: cannot create {}: {e}", dir.display());
@@ -204,9 +300,10 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
         .as_deref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| {
-            session_db
-                .as_deref()
-                .map(|p| p.display().to_string())
+            // A render from copies names the sessions it copied.
+            Some(named_sessions.clone())
+                .filter(|named| snapshot.is_some() && !named.is_empty())
+                .or_else(|| session_db.as_deref().map(|p| p.display().to_string()))
                 .unwrap_or_else(|| {
                     nmbrs_runtime::session::latest_metrics_db()
                         .display()
@@ -432,15 +529,36 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
         }
     };
 
-    // Run Details is written on every render, from the session's stored
-    // facts, into each file this report targets: a re-rendered file
-    // carries the block the run's own render gave it (SRD-46).
-    {
+    // Frame the files this report targets: the document's title, and
+    // Run Details from the session's stored facts wherever the
+    // document's frame puts it. Every render frames, so a re-rendered
+    // file carries the block the run's own render gave it (SRD-46,
+    // SRD-116 §1).
+    let frame_failures: Vec<String> = {
         let db = session_db
             .clone()
             .unwrap_or_else(|| session_root.join("metrics.db"));
-        let targets: Vec<String> = items.iter().filter_map(|i| i.target_file.clone()).collect();
-        crate::run::inject_run_details(&db, &output_root, &targets, false);
+        // Each session's own facts: its copy when the render reads
+        // copies, the session's db otherwise.
+        let sessions: Vec<PathBuf> = match &snapshot {
+            Some(snapshot) => snapshot.session_dbs.clone(),
+            None => vec![db.clone()],
+        };
+        let (document, value_faults) =
+            crate::report_frame::document_with_values(&document, &db, &reference);
+        let framed = crate::report_frame::frame(&crate::report_frame::Framing {
+            sessions: &sessions,
+            out_dir: &output_root,
+            document: &document,
+            files: crate::report_frame::target_files(&items),
+            create_summary: false,
+        });
+        // A title or subtitle that could not be filled is a failure
+        // of the files that show it, and of no others.
+        title_faults.or(value_faults).shown(framed)
+    };
+    for failure in &frame_failures {
+        eprintln!("ERROR: {failure}");
     }
 
     // Closing file inventory: everything new or modified under the
@@ -479,12 +597,11 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
     // markdown/png artifacts. Each failure was already printed
     // line-by-line as `ERROR: ...` above; the trailing summary
     // gives the count and the exit-time signal.
+    discard_snapshot();
+    let failures: Vec<String> = failures.into_iter().chain(frame_failures).collect();
     if !failures.is_empty() {
         eprintln!();
-        eprintln!(
-            "nmbrs report: {} figure(s) failed to render:",
-            failures.len()
-        );
+        eprintln!("nmbrs report: {} item(s) failed to render:", failures.len());
         for f in &failures {
             eprintln!("  - {f}");
         }
@@ -1035,7 +1152,11 @@ fn forward_renderer_flags(
     full.extend(args.iter().cloned());
     match kind_filter {
         KindFilter::Plot => crate::plot_metrics::plot_metrics_command(&full),
-        KindFilter::Table => crate::summary::summary_command(&full),
+        KindFilter::Table => {
+            if !crate::summary::summary_command(&full).is_empty() {
+                std::process::exit(1);
+            }
+        }
         KindFilter::Any => {
             // Normally pre-empted by the dispatch-time check in
             // `report_command`; kept for callers that reach the
@@ -1147,6 +1268,20 @@ pub(crate) struct ResolvedItem {
     /// the default, which differs between automatic
     /// end-of-run rendering and an explicit `nmbrs report`.
     pub destinations: Option<Vec<nmbrs_workload::report::Destination>>,
+    /// How the item's section heading is written: the document's
+    /// `headings` (SRD-116 §1).
+    pub headings: nmbrs_workload::report::Headings,
+    /// Why the item cannot be rendered, when resolving it found a
+    /// reason: a computed value in its label or body that did not
+    /// evaluate to one value. Rendering the item reports this and
+    /// renders nothing, and the other items render.
+    pub error: Option<String>,
+}
+
+/// Say what is wrong with the command line and exit as a usage error.
+fn usage_exit(message: &str) -> ! {
+    eprintln!("nmbrs report: {message}");
+    std::process::exit(2);
 }
 
 /// The first db named by a `--db` flag, or `None`.
@@ -1183,7 +1318,7 @@ fn workload_recorded_in(db_path: &Path) -> Option<PathBuf> {
     if !db_path.exists() {
         return None;
     }
-    let conn = rusqlite::Connection::open(db_path).ok()?;
+    let conn = crate::report_inputs::open_read_only(db_path).ok()?;
     let meta =
         |key: &str| nmbrs_metrics::reporters::sqlite::latest_execution_metadata_value(&conn, key);
     if let Some(path) = meta("workload_file") {
@@ -1213,6 +1348,9 @@ fn extract_workload(args: &[String]) -> (Option<PathBuf>, Vec<String>) {
         "--session-shelflife",
         "--resume",
         "--polydat-lib",
+        // Where the render is written, read by
+        // `report_args::out_dir`.
+        "--out",
     ];
     const BOOL_FLAGS: &[&str] = &[
         "--strict",
@@ -1286,8 +1424,17 @@ fn resolve_item(
     item: &nmbrs_workload::report::ReportItem,
     style: &nmbrs_workload::report::Style,
     params: &std::collections::HashMap<String, String>,
+    overlay: &ParamOverlay,
 ) -> ResolvedItem {
     let expand = |s: &str| nmbrs_runtime::runner::expand_workload_params(s, params);
+    let texts = [
+        item.label.as_deref(),
+        Some(item.body.as_str()),
+        item.target_file.as_deref(),
+    ];
+    let error = overlay
+        .differing_in(texts.into_iter().flatten())
+        .map(|why| format!("{} '{}': {why}", item.kind.as_str(), item.name));
     ResolvedItem {
         name: item.name.clone(),
         kind: item.kind,
@@ -1303,6 +1450,55 @@ fn resolve_item(
         with_table: item.with_table,
         with_tables: item.with_tables.clone(),
         destinations: style.destinations.clone(),
+        headings: Default::default(),
+        error,
+    }
+}
+
+/// What a render adds to the params its session recorded.
+#[derive(Default)]
+pub(crate) struct ParamOverlay {
+    /// Params given on the command line. They win over a recorded
+    /// value.
+    pub cli: std::collections::HashMap<String, String>,
+    /// Params the sessions of one render recorded different values
+    /// for, with each session's value in the order the sessions were
+    /// given (SRD-116 §13). A text that reads one cannot be filled,
+    /// and what reads it is not rendered. A param the command line
+    /// gives a value has one value, and is not among them.
+    pub differing: std::collections::BTreeMap<String, Vec<Option<String>>>,
+}
+
+impl ParamOverlay {
+    /// The params of this command line, and no sessions to disagree.
+    pub(crate) fn of_cli(cli: std::collections::HashMap<String, String>) -> Self {
+        Self {
+            cli,
+            differing: Default::default(),
+        }
+    }
+
+    /// Why `texts` cannot be filled: the first param they read that
+    /// the sessions disagree about. `None` when they read none.
+    fn differing_in<'a>(&self, texts: impl Iterator<Item = &'a str>) -> Option<String> {
+        let texts: Vec<&str> = texts.collect();
+        self.differing.iter().find_map(|(name, values)| {
+            let placeholder = format!("{{{name}}}");
+            if !texts.iter().any(|t| t.contains(&placeholder)) {
+                return None;
+            }
+            let values: Vec<String> = values
+                .iter()
+                .map(|v| match v {
+                    Some(v) => format!("`{v}`"),
+                    None => "none".to_string(),
+                })
+                .collect();
+            Some(format!(
+                "param `{name}` differs between the sessions ({}). What differs between sessions belongs in a label; or give `{name}=<value>` on the command line",
+                values.join(", ")
+            ))
+        })
     }
 }
 
@@ -1318,8 +1514,9 @@ pub(crate) fn plot_body_specs(
     session_db: Option<&Path>,
 ) -> Result<Vec<(String, String)>, String> {
     use nmbrs_workload::report::Kind;
-    let (items, _) = resolve_items(workload_path, session_db, false)?;
-    Ok(items
+    let report = resolve_items(workload_path, session_db, false, &ParamOverlay::default())?;
+    Ok(report
+        .items
         .into_iter()
         .filter(|i| matches!(i.kind, Kind::Plot))
         .map(|i| {
@@ -1358,18 +1555,104 @@ pub(crate) fn plot_body_specs(
         .collect())
 }
 
-/// Extract every report item from a parsed workload, with the workload's params
-/// interpolated.
+/// A report as it will be rendered: its items, and what the report
+/// declares around them.
+pub(crate) struct ResolvedReport {
+    /// The items, in declaration order, with params filled.
+    pub items: Vec<ResolvedItem>,
+    /// Whether the items were synthesized from the workload's
+    /// fixtures (SRD-109), the workload declaring no `report:` items.
+    pub synthesized: bool,
+    /// The document the report renders into (SRD-116 §1), its title
+    /// and subtitle with params filled.
+    pub document: nmbrs_workload::report::Document,
+    /// The reference series the report's expressions read
+    /// (SRD-116 §12).
+    pub reference: Vec<nmbrs_workload::report::ReferenceSeries>,
+    /// Why the document's title or its subtitle could not be filled
+    /// with params, when it could not. That part keeps its words as
+    /// declared, and a render that shows it counts a failure.
+    pub title_faults: crate::report_frame::TitleFaults,
+}
+
+impl ResolvedReport {
+    fn empty() -> Self {
+        Self {
+            items: Vec::new(),
+            synthesized: false,
+            document: Default::default(),
+            reference: Vec::new(),
+            title_faults: Default::default(),
+        }
+    }
+
+    /// Give every item what it takes from the report around it: the
+    /// document's heading style, and the values its words quote from
+    /// the session at `db_path` (SRD-116 §3).
+    fn finish(mut self, db_path: &Path) -> Self {
+        for item in &mut self.items {
+            item.headings = self.document.headings;
+        }
+        crate::computed::fill_items(&mut self.items, db_path, &self.reference);
+        self
+    }
+}
+
+/// A document with the params of its title and subtitle filled, and
+/// why either could not be when the sessions disagree about a param
+/// it reads. Each is filled by itself: one that cannot be keeps its
+/// words as declared, and the other is filled all the same.
+fn expand_document(
+    document: &nmbrs_workload::report::Document,
+    params: &std::collections::HashMap<String, String>,
+    overlay: &ParamOverlay,
+) -> (
+    nmbrs_workload::report::Document,
+    crate::report_frame::TitleFaults,
+) {
+    let fill = |text: &Option<String>, what: &str| -> (Option<String>, Option<String>) {
+        let Some(text) = text else {
+            return (None, None);
+        };
+        match overlay.differing_in(std::iter::once(text.as_str())) {
+            Some(why) => (
+                Some(text.clone()),
+                Some(format!("the document's {what}: {why}")),
+            ),
+            None => (
+                Some(nmbrs_runtime::runner::expand_workload_params(text, params)),
+                None,
+            ),
+        }
+    };
+    let (title, title_fault) = fill(&document.title, "title");
+    let (subtitle, subtitle_fault) = fill(&document.subtitle, "subtitle");
+    (
+        nmbrs_workload::report::Document {
+            title,
+            subtitle,
+            ..document.clone()
+        },
+        crate::report_frame::TitleFaults {
+            title: title_fault,
+            subtitle: subtitle_fault,
+        },
+    )
+}
+
+/// Resolve the report a parsed workload declares, with the workload's
+/// params filled.
 ///
 /// Shared by both resolution paths so an item resolved from a stored
 /// `workload_yaml` is identical to one resolved from the file on disk — the two
 /// must not drift, or the same report would render differently depending on how
 /// it was reached.
-fn items_from_workload(
+fn report_from_workload(
     workload: &nmbrs_workload::model::Workload,
     synthesized_only: bool,
     scenario: Option<&str>,
-) -> Result<(Vec<ResolvedItem>, bool), String> {
+    overlay: &ParamOverlay,
+) -> Result<ResolvedReport, String> {
     // Report items routinely contain `{cql_dialect}`-style placeholders that
     // operators expect rendered with the workload's declared values. Expand once
     // here so every downstream consumer (markdown assembler, plot renderer) sees
@@ -1397,35 +1680,56 @@ fn items_from_workload(
         } else {
             &workload.report
         };
-    let mut out: Vec<ResolvedItem> = Vec::new();
+    let mut items: Vec<ResolvedItem> = Vec::new();
     for group in &report.groups {
         for item in &group.items {
             let style = report.effective_style(group, item);
-            out.push(resolve_item(item, &style, &params));
+            items.push(resolve_item(item, &style, &params, overlay));
         }
     }
-    Ok((out, was_synthesized))
+    // The document and the reference series are the workload's own
+    // even when its items are synthesized: a workload may declare
+    // what its report is titled and stands beside, and leave the
+    // tables to its fixtures.
+    let (document, title_faults) = expand_document(&workload.report.document, &params, overlay);
+    Ok(ResolvedReport {
+        items,
+        synthesized: was_synthesized,
+        document,
+        reference: workload.report.reference.clone(),
+        title_faults,
+    })
 }
 
+/// Resolve the report to render.
+///
+/// With `workload_path` the report is the file's, loaded as the
+/// session ran it: each param takes the value the session recorded,
+/// unless the command line gives it another. Without, it is what the
+/// session stored: its `report.<name>` rows, or, while a run is still
+/// going and has stored none, the workload source the run started
+/// from.
 pub(crate) fn resolve_items(
     workload_path: Option<&Path>,
     session_db: Option<&Path>,
     synthesized_only: bool,
-) -> Result<(Vec<ResolvedItem>, bool), String> {
+    overlay: &ParamOverlay,
+) -> Result<ResolvedReport, String> {
+    use crate::report_inputs;
+    let cli = &overlay.cli;
+    let db_path: PathBuf = session_db
+        .map(Path::to_path_buf)
+        .unwrap_or_else(nmbrs_runtime::session::latest_metrics_db);
+    let conn = db_path
+        .exists()
+        .then(|| report_inputs::open_read_only(&db_path).ok())
+        .flatten();
     // The executed scenario, when a session db is reachable: scopes
     // synthesis to what actually ran, so views don't carry
     // structurally-empty columns from sibling scenarios.
-    let scenario: Option<String> = {
-        let db = session_db
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(nmbrs_runtime::session::latest_metrics_db);
-        db.exists()
-            .then(|| rusqlite::Connection::open(&db).ok())
-            .flatten()
-            .and_then(|c| {
-                nmbrs_metrics::reporters::sqlite::latest_execution_metadata_value(&c, "scenario")
-            })
-    };
+    let scenario: Option<String> = conn.as_ref().and_then(|c| {
+        nmbrs_metrics::reporters::sqlite::latest_execution_metadata_value(c, "scenario")
+    });
     let scenario = scenario.as_deref();
     if let Some(p) = workload_path {
         let resolved = crate::cli::resolve_workload_path(&p.to_string_lossy())
@@ -1437,112 +1741,98 @@ pub(crate) fn resolve_items(
         // The workload a report reads is the bound workload: an
         // implementation is resolved into its blueprint exactly as
         // `nmbrs run` resolves it (SRD-108), so the items are the ones
-        // the run of this same file rendered.
-        let workload = nmbrs_runtime::runner::load_bound_workload_from_path(
-            &resolved,
-            &std::collections::HashMap::new(),
-        )?;
-        // Workload-param interpolation: report items (the
-        // `label "..."` and the body lines) routinely
-        // contain `{cql_dialect}`-style placeholders that
-        // operators expect to render with the workload's
-        // declared param values. Expand them once here so
-        // every downstream consumer (the markdown
-        // assembler, the plot renderer that parses the
-        // body) sees the resolved literals.
-        items_from_workload(&workload, synthesized_only, scenario)
-    } else {
-        // Db fallback: read `report.<name>` rows from the
-        // session db's session_metadata table (SRD-46). Each
-        // value carries the kind keyword + name + optional
-        // `label "..."` + spec body — the same shape the
-        // report parser ingests.
-        let db_path = session_db
-            .map(PathBuf::from)
-            .unwrap_or_else(nmbrs_runtime::session::latest_metrics_db);
-        if !db_path.exists() {
-            return Ok((Vec::new(), false));
-        }
-        let conn = match rusqlite::Connection::open(&db_path) {
-            Ok(c) => c,
-            Err(_) => return Ok((Vec::new(), false)),
-        };
-        // Pull the workload's persisted params first so we
-        // can expand `{name}` placeholders in stored item
-        // labels / bodies / target_file paths. The runner
-        // writes one `param.<key> → <value>` row per
-        // declared workload param at session start
-        // (`runner.rs:774`); here we read them back for the
-        // expansion. Same substitution as the YAML path.
-        // Latest execution's params + report defs (per-execution
-        // metadata), with legacy session_metadata fallback.
-        let mut params: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        for (k, v) in
-            nmbrs_metrics::reporters::sqlite::latest_execution_metadata_like(&conn, "param.%")
-        {
-            if let Some(name) = k.strip_prefix("param.") {
-                params.insert(name.to_string(), v);
-            }
-        }
-        let rows =
-            nmbrs_metrics::reporters::sqlite::latest_execution_metadata_like(&conn, "report.%");
-        let mut out: Vec<(Option<usize>, ResolvedItem)> = Vec::new();
-        let default_style = nmbrs_workload::report::Style::default();
-        for row in rows {
-            // The db value is one item's persisted form (header
-            // line + indented directives, per
-            // `ReportItem::to_yaml_directive_string`). Delegate
-            // to the workload-side parser so directive handling
-            // lives in one place and stays in lockstep with the
-            // YAML path.
-            if row.0.strip_prefix("report.").is_none() {
-                continue;
-            }
-            match nmbrs_workload::report::parse_persisted_item(&row.1) {
-                Ok(item) => out.push((item.order, resolve_item(&item, &default_style, &params))),
-                Err(_) => continue,
-            }
-        }
-        if !out.is_empty() {
-            // Restore declaration order from the persisted
-            // `order <n>` directive; legacy rows without it keep
-            // their key order, after every ordered item (stable
-            // sort).
-            out.sort_by_key(|(order, _)| order.unwrap_or(usize::MAX));
-            return Ok((out.into_iter().map(|(_, item)| item).collect(), false));
-        }
-        // LIVE-SESSION fallback: no `report.*` rows yet. Those are persisted when
-        // a run ENDS, so during a run the db has none — which used to force
-        // `workload=<file>` and made the same report reachable one way live and
-        // another way afterwards.
-        //
-        // The run start already stored the entire workload source under
-        // `workload_yaml`, so nothing new is needed: parse the report block out of
-        // that. The command therefore behaves identically at any point in a run's
-        // life, and resolves against the workload as it was WHEN THE RUN STARTED
-        // rather than whatever the file says now — which is the more truthful
-        // source for a report about that run.
-        let yaml = nmbrs_metrics::reporters::sqlite::latest_execution_metadata_like(
-            &conn,
-            "workload_yaml",
-        )
-        .into_iter()
-        .find(|(k, _)| k == "workload_yaml")
-        .map(|(_, v)| v);
-        if let Some(yaml) = yaml {
-            match nmbrs_workload::parse::parse_workload(&yaml, &std::collections::HashMap::new()) {
-                Ok(w) => return items_from_workload(&w, false, scenario),
-                Err(e) => {
-                    eprintln!(
-                        "nmbrs report: stored workload_yaml did not parse \
-                               ({e}); pass `workload=<file>` to override"
-                    );
-                }
-            }
-        }
-        Ok((out.into_iter().map(|(_, item)| item).collect(), false))
+        // the run of this same file rendered. Its params are the
+        // session's: a report is about a session, and `{table}` in a
+        // query means the table that session wrote.
+        let workload = report_inputs::load_workload_for_session(&resolved, Some(&db_path), cli)?;
+        return Ok(
+            report_from_workload(&workload, synthesized_only, scenario, overlay)?.finish(&db_path),
+        );
     }
+    // Db fallback: read `report.<name>` rows from the session db
+    // (SRD-46). Each value carries the kind keyword + name + optional
+    // `label "..."` + spec body — the same shape the report parser
+    // ingests.
+    let Some(conn) = conn else {
+        return Ok(ResolvedReport::empty());
+    };
+    // The session's recorded params fill `{name}` placeholders in the
+    // stored items, as the workload's params do on the file path; a
+    // param given on this command line wins.
+    let mut params = report_inputs::session_params(&conn);
+    params.extend(cli.iter().map(|(k, v)| (k.clone(), v.clone())));
+    let rows = nmbrs_metrics::reporters::sqlite::latest_execution_metadata_like(&conn, "report.%");
+    let mut out: Vec<(Option<usize>, ResolvedItem)> = Vec::new();
+    let default_style = nmbrs_workload::report::Style::default();
+    for row in rows {
+        // The db value is one item's persisted form (header line +
+        // indented directives, per
+        // `ReportItem::to_yaml_directive_string`). Delegate to the
+        // workload-side parser so directive handling lives in one
+        // place and stays in lockstep with the YAML path. An item
+        // that no longer parses is named, not dropped: the report
+        // would otherwise be short by one item with nothing said.
+        if row.0.strip_prefix("report.").is_none() {
+            continue;
+        }
+        match nmbrs_workload::report::parse_persisted_item(&row.1) {
+            Ok(item) => out.push((
+                item.order,
+                resolve_item(&item, &default_style, &params, overlay),
+            )),
+            Err(e) => eprintln!(
+                "nmbrs report: stored item `{}` does not parse and is left out: {e}",
+                row.0
+            ),
+        }
+    }
+    if !out.is_empty() {
+        // Restore declaration order from the persisted `order <n>`
+        // directive; legacy rows without it keep their key order,
+        // after every ordered item (stable sort).
+        out.sort_by_key(|(order, _)| order.unwrap_or(usize::MAX));
+        let (document, title_faults) =
+            expand_document(&report_inputs::stored_document(&db_path)?, &params, overlay);
+        return Ok(ResolvedReport {
+            items: out.into_iter().map(|(_, item)| item).collect(),
+            synthesized: false,
+            document,
+            reference: report_inputs::stored_reference(&db_path)?,
+            title_faults,
+        }
+        .finish(&db_path));
+    }
+    // LIVE-SESSION fallback: no `report.*` rows yet. Those are persisted when
+    // a run ENDS, so during a run the db has none — which used to force
+    // `workload=<file>` and made the same report reachable one way live and
+    // another way afterwards.
+    //
+    // The run start already stored the entire workload source under
+    // `workload_yaml`, so nothing new is needed: parse the report block out of
+    // that. The command therefore behaves identically at any point in a run's
+    // life, and resolves against the workload as it was WHEN THE RUN STARTED
+    // rather than whatever the file says now — which is the more truthful
+    // source for a report about that run.
+    let yaml =
+        nmbrs_metrics::reporters::sqlite::latest_execution_metadata_value(&conn, "workload_yaml");
+    if let Some(yaml) = yaml {
+        let recorded = report_inputs::session_params(&conn);
+        let loaded = report_inputs::with_session_params(&recorded, cli, |params| {
+            nmbrs_workload::parse::parse_workload(&yaml, params)
+        });
+        match loaded {
+            Ok(w) => {
+                return Ok(report_from_workload(&w, false, scenario, overlay)?.finish(&db_path));
+            }
+            Err(e) => {
+                eprintln!(
+                    "nmbrs report: stored workload_yaml did not parse \
+                               ({e}); pass `workload=<file>` to override"
+                );
+            }
+        }
+    }
+    Ok(ResolvedReport::empty())
 }
 
 /// One-line content hint for a figure whose author gave no
@@ -1553,24 +1843,43 @@ fn content_hint(item: &ResolvedItem) -> String {
     use nmbrs_workload::report::Kind;
     match item.kind {
         Kind::Table => {
-            let cfg = nmbrs_workload::model::SummaryConfig::parse(&item.body);
-            let cols: Vec<&str> = if cfg.metricsql_columns.is_empty() {
+            // A body that does not parse is listed as such: the
+            // listing is where an operator looks to see what a
+            // report holds, and the render will refuse the item.
+            let cfg = match nmbrs_workload::model::SummaryConfig::parse(&item.body) {
+                Ok(cfg) => cfg,
+                Err(e) => return format!("does not parse: {e}"),
+            };
+            let cols: Vec<&str> = if cfg.table.columns.is_empty() {
                 cfg.columns.iter().map(String::as_str).collect()
             } else {
-                cfg.metricsql_columns
-                    .iter()
-                    .map(|(n, _)| n.as_str())
-                    .collect()
+                cfg.table.columns.iter().map(|c| c.name.as_str()).collect()
             };
             let cols = if cols.is_empty() {
                 "(all gauges)".to_string()
             } else {
                 cols.join(", ")
             };
-            if cfg.group_by.is_empty() {
+            let mut shape = String::new();
+            if !cfg.table.group_by.is_empty() {
+                shape.push_str(&format!("by {}", cfg.table.group_by.join(",")));
+            }
+            if !cfg.table.pivot.is_empty() {
+                if !shape.is_empty() {
+                    shape.push(' ');
+                }
+                shape.push_str(&format!("across {}", cfg.table.pivot.join(",")));
+            }
+            if cfg.table.transpose {
+                if !shape.is_empty() {
+                    shape.push(' ');
+                }
+                shape.push_str("turned");
+            }
+            if shape.is_empty() {
                 format!("columns: {cols}")
             } else {
-                format!("by {}: {cols}", cfg.group_by.join(","))
+                format!("{shape}: {cols}")
             }
         }
         Kind::Plot => {
@@ -1803,14 +2112,13 @@ fn print_listing(items: &[ResolvedItem], filter: KindFilter) {
     let columns: usize = shown
         .iter()
         .filter(|i| matches!(i.kind, Kind::Table))
-        .map(|i| {
-            let cfg = nmbrs_workload::model::SummaryConfig::parse(&i.body);
-            if cfg.metricsql_columns.is_empty() {
-                cfg.columns.len()
-            } else {
-                cfg.metricsql_columns.len()
-            }
-        })
+        .map(
+            |i| match nmbrs_workload::model::SummaryConfig::parse(&i.body) {
+                Ok(cfg) if cfg.table.columns.is_empty() => cfg.columns.len(),
+                Ok(cfg) => cfg.table.columns.len(),
+                Err(_) => 0,
+            },
+        )
         .sum();
     let mut parts: Vec<String> = Vec::new();
     if tables > 0 {
@@ -2082,7 +2390,9 @@ fn rebuild_wipe_targets(items: &[ResolvedItem], output_root: &Path) {
 /// (unless NMBRS_STRICT) and real render failures come back to the
 /// caller instead of `process::exit`-ing.
 pub fn render_session_reports(db_path: &Path) -> Result<usize, Vec<String>> {
-    let (mut items, _) = resolve_items(None, Some(db_path), false).map_err(|e| vec![e])?;
+    let resolved =
+        resolve_items(None, Some(db_path), false, &ParamOverlay::default()).map_err(|e| vec![e])?;
+    let mut items = resolved.items;
     if items.is_empty() {
         return Ok(0);
     }
@@ -2337,6 +2647,9 @@ fn render_one(
     if matches!(item.kind, Kind::File) {
         return Ok(());
     }
+    if let Some(error) = &item.error {
+        return Err(error.clone());
+    }
     if matches!(item.kind, Kind::Text) {
         render_text(item, output_root);
         return Ok(());
@@ -2363,9 +2676,18 @@ fn render_one(
         base.push("--db".into());
         base.push(db.to_string_lossy().into_owned());
     }
-    base.push(format!("--name={}", item.name));
+    // A table is named to its renderer. A plot is not: a name sends
+    // the plot renderer to look the plot up again, and the item in
+    // hand is already the one to draw.
+    if matches!(item.kind, Kind::Table) {
+        base.push(format!("--name={}", item.name));
+    }
     base.push("--figure-num".into());
     base.push(n.to_string());
+    if item.headings == nmbrs_workload::report::Headings::Plain {
+        base.push("--headings".into());
+        base.push("plain".into());
+    }
     // SRD-46 output routing. Forwarded only when the entry point
     // resolved a set (the automatic end-of-run path does; the
     // explicit command leaves it unset so the renderer default
@@ -2462,8 +2784,27 @@ fn render_one(
             // non-strict mode (incremental / auto-render
             // legitimately produces empty results before data
             // accumulates).
+            // The plot's own body, first, where the renderer reads a
+            // spec; the workload it came from is not named, since
+            // nothing more is read from it. Its image is written
+            // under `output_root` beside the markdown that shows it,
+            // as a table's file is.
+            let mut argv: Vec<String> = vec![item.body.clone()];
+            argv.extend(base.into_iter().filter(|a| !a.starts_with("workload=")));
+            let names_output = passthrough
+                .iter()
+                .any(|a| a == "--output" || a.starts_with("--output="));
+            if !names_output {
+                argv.push("--output".into());
+                argv.push(
+                    output_root
+                        .join(crate::plot_metrics::stored_output_name(&item.name))
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
             let plot_result =
-                crate::plot_metrics::plot_metrics_command_result(&base).map_err(|e| {
+                crate::plot_metrics::plot_metrics_command_result(&argv).map_err(|e| {
                     if crate::plot_metrics::is_no_data_error(&e) {
                         format!(
                             "{}plot '{}' has no data: {}",
@@ -2566,8 +2907,10 @@ fn render_one(
             // a table whose phases didn't run has no rows, and
             // that must not abort the remaining items.
             argv.push("--empty-ok".into());
-            crate::summary::summary_command(&argv);
-            Ok(())
+            match crate::summary::summary_command(&argv).as_slice() {
+                [] => Ok(()),
+                failures => Err(failures.join("; ")),
+            }
         }
         Kind::Text | Kind::File | Kind::Details => unreachable!(),
     }
@@ -2719,20 +3062,17 @@ fn render_companion_table(
     }
     // Explicit output path — overrides summary's default
     // `<basename>_summary.md` so the on-disk file matches
-    // the prescribed name. Anchored at the db's directory
-    // when known, otherwise at `output_root` (which itself
-    // resolves to `logs/latest` for the default `nmbrs report`
-    // flow).
-    let out_dir = session_db
-        .and_then(|d| d.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| output_root.to_path_buf());
-    let out = out_dir.join(format!("{basename}.md"));
+    // the prescribed name. Anchored at `output_root`, as the plot it
+    // accompanies and every table are.
+    let out = output_root.join(format!("{basename}.md"));
     argv.push("--output".into());
     argv.push(out.to_string_lossy().into_owned());
     argv.push(spec);
     argv.push("--empty-ok".into());
-    crate::summary::summary_command(&argv);
-    Ok(())
+    match crate::summary::summary_command(&argv).as_slice() {
+        [] => Ok(()),
+        failures => Err(failures.join("; ")),
+    }
 }
 
 /// Inject `key="value"` matchers into the first metric
@@ -2833,7 +3173,7 @@ fn discover_faceted_tuples(
     use nmbrs_metricsql::eval::{EvalContext, evaluate};
     let ds = SqliteDataSource::open(&db_path)
         .map_err(|e| format!("open metricsql sqlite adapter: {e}"))?;
-    let conn = rusqlite::Connection::open(&db_path).map_err(|e| format!("open db: {e}"))?;
+    let conn = crate::report_inputs::open_read_only(&db_path)?;
     let (min_ts, max_ts): (i64, i64) = conn.query_row(
         "SELECT COALESCE(MIN(timestamp_ms), 0), COALESCE(MAX(timestamp_ms), 0) FROM sample_value",
         [], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -3113,7 +3453,7 @@ fn render_text(item: &ResolvedItem, output_root: &Path) {
         .label
         .clone()
         .unwrap_or_else(|| crate::report::prettify_name(&item.name));
-    let heading_display = format!("{label} (text)");
+    let heading_display = crate::report::section_heading(item.headings, &label, "text", None);
     if let Err(e) = crate::report::write_named_section(
         &path,
         &item.name,

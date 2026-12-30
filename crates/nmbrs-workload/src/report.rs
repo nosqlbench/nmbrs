@@ -24,7 +24,15 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+pub mod document;
+pub mod grammar_help;
+pub mod present;
+pub mod reference;
+pub mod table_spec;
+mod text_block;
 pub mod vocab;
+pub use document::{Document, Frame, Headings};
+pub use reference::ReferenceSeries;
 pub use vocab::{
     AGG_FNS, ALL_DIRECTIVES, AXIS_SCALES, Directive, DirectiveTarget, KindMask, LINE_STYLES,
     MARKER_SHAPES, PALETTE_NAMES, ValueProvider, YamlForm, cli_flags_for, directive_by_cli_flag,
@@ -42,6 +50,14 @@ pub struct Report {
     /// a markdown section heading; items render in body order.
     #[serde(default)]
     pub groups: Vec<ReportGroup>,
+    /// The reserved `document:` key: title, frame and heading style
+    /// of the files the report writes (SRD-116 §1).
+    #[serde(default)]
+    pub document: Document,
+    /// The reserved `reference:` key: series the report's expressions
+    /// read beside the session's own (SRD-116 §12).
+    #[serde(default)]
+    pub reference: Vec<ReferenceSeries>,
 }
 
 impl Report {
@@ -69,6 +85,21 @@ impl Report {
     pub fn merge_child(&mut self, child: Report) -> Result<Vec<String>, String> {
         let mut warnings = Vec::new();
         self.defaults.merge_from(&child.defaults);
+        self.document.merge_from(&child.document);
+        // A child's reference for a series replaces the inherited
+        // one; the rest of each block stands.
+        for series in child.reference {
+            let same_labels = |a: &ReferenceSeries| {
+                let (mut x, mut y) = (a.labels.clone(), series.labels.clone());
+                x.sort();
+                y.sort();
+                a.name == series.name && x == y
+            };
+            match self.reference.iter().position(same_labels) {
+                Some(i) => self.reference[i] = series,
+                None => self.reference.push(series),
+            }
+        }
         for group in child.groups {
             let at = self.groups.iter().position(|g| g.name == group.name);
             match (at, group.removed) {
@@ -117,18 +148,19 @@ impl Report {
         for group in &mut self.groups {
             for item in &mut group.items {
                 if item.kind == Kind::File {
-                    match file_labels.get(&item.name) {
-                        Some(first) if item.label.is_some() && first != &item.label => {
+                    // Whichever group labels the file labels it; two
+                    // that label it differently disagree.
+                    let known = file_labels.entry(item.name.clone()).or_insert(None);
+                    match (known.as_deref(), item.label.as_deref()) {
+                        (Some(earlier), Some(here)) if earlier != here => {
                             return Err(format!(
-                                "report.{}: file '{}' is labelled {:?} here and {:?} earlier; \
-                                 a file has one label",
-                                group.name, item.name, item.label, first
+                                "report.{}: file '{}' is labelled '{here}' here and '{earlier}' \
+                                 earlier; a file has one label",
+                                group.name, item.name
                             ));
                         }
-                        Some(_) => {}
-                        None => {
-                            file_labels.insert(item.name.clone(), item.label.clone());
-                        }
+                        (None, Some(_)) => *known = item.label.clone(),
+                        _ => {}
                     }
                 } else if !seen.insert(item.name.clone()) {
                     return Err(format!(
@@ -141,6 +173,55 @@ impl Report {
             }
         }
         Ok(())
+    }
+
+    /// The report's items as a session stores them: each item's name
+    /// and its persisted form, in declaration order.
+    ///
+    /// A `file` scope may be opened by several groups (SRD-116 §6),
+    /// and is one file however many open it. It is stored once, with
+    /// the label one of them gave it, so the file is titled the same
+    /// from the session as from the workload.
+    pub fn stored_items(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut labelled: Vec<String> = Vec::new();
+        for item in self.items() {
+            if item.kind != Kind::File {
+                out.push((item.name.clone(), item.to_yaml_directive_string()));
+                continue;
+            }
+            match out.iter().position(|(name, _)| name == &item.name) {
+                None => {
+                    if item.label.is_some() {
+                        labelled.push(item.name.clone());
+                    }
+                    out.push((item.name.clone(), item.to_yaml_directive_string()));
+                }
+                Some(at) if item.label.is_some() && !labelled.contains(&item.name) => {
+                    labelled.push(item.name.clone());
+                    out[at].1 = item.to_yaml_directive_string();
+                }
+                Some(_) => {}
+            }
+        }
+        out
+    }
+
+    /// Every text of the report that takes workload params
+    /// (`{name}`): the document's title and subtitle, and each item's
+    /// label, body and target file. They are filled when the report
+    /// is rendered, so a param read only here is a param the
+    /// workload uses.
+    pub fn param_texts(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        out.extend(self.document.title.as_deref());
+        out.extend(self.document.subtitle.as_deref());
+        for item in self.items() {
+            out.extend(item.label.as_deref());
+            out.extend(item.target_file.as_deref());
+            out.push(item.body.as_str());
+        }
+        out
     }
 
     /// Resolve the effective style for one item, walking the
@@ -530,14 +611,21 @@ impl ReportItem {
 
         // Body lines (over / by / where / agg / xlabel / etc.)
         // are passed through verbatim. The body is already in
-        // the canonical form the renderer expects.
+        // the canonical form the renderer expects. A text body is
+        // prose: its blank lines and the indentation of its lines
+        // are part of it (SRD-116 §14), and they are written under
+        // the item's two spaces so that they read back as its body.
         if !self.body.trim().is_empty() {
+            let is_text = matches!(self.kind, Kind::Text);
             for line in self.body.split('\n') {
                 if line.trim().is_empty() {
+                    if is_text {
+                        out.push('\n');
+                    }
                     continue;
                 }
                 out.push_str("  ");
-                out.push_str(line.trim_start());
+                out.push_str(if is_text { line } else { line.trim_start() });
                 out.push('\n');
             }
         }
@@ -726,6 +814,28 @@ pub fn parse_report(value: &serde_json::Value) -> Result<ParsedReport, String> {
                 parse_style_mapping(v).map_err(|e| format!("report.defaults: {e}"))?;
             continue;
         }
+        // `document` and `reference` are reserved beside `defaults`
+        // (SRD-116 §1, §12). Neither is a group: `document` is a
+        // mapping, and `reference` is series, not items.
+        if key == "document" {
+            if v.is_string() {
+                return Err(
+                    "report.document: `document` is a reserved key holding a mapping of title, subtitle, frame and headings; it cannot name a group"
+                        .to_string(),
+                );
+            }
+            report.document = Document::parse(v).map_err(|e| format!("report.document: {e}"))?;
+            continue;
+        }
+        if key == "reference" {
+            let text = v.as_str().ok_or_else(|| {
+                "report.reference: `reference` is a reserved key holding series, one per line (`name{label=\"value\"} number`); it cannot name a group"
+                    .to_string()
+            })?;
+            report.reference =
+                reference::parse_reference(text).map_err(|e| format!("report.reference: {e}"))?;
+            continue;
+        }
         if STYLE_DIRECTIVE_KEYWORDS.contains(&key) {
             warnings.push(format!(
                 "report.{key}: bare directive keyword used as a group name; \
@@ -807,6 +917,9 @@ fn parse_group(
         ..Default::default()
     };
     let mut current: Option<PartialItem> = None;
+    // The indentation of a table's `query: >-` line while the lines
+    // indented under it are still being joined to it.
+    let mut folded: Option<usize> = None;
     // Active output file scope (set by a `file <filename>` line).
     // Items declared after a `file` directive inherit this until
     // the next `file` directive in the same group.
@@ -826,6 +939,19 @@ fn parse_group(
     };
 
     for (lineno, raw_line) in body.lines().enumerate() {
+        // A text block owns the lines indented under it, and they
+        // are prose: no comment is stripped from them and no word
+        // in them starts an item (SRD-116 §14).
+        if let Some(p) = current.as_mut().filter(|p| p.kind == Kind::Text) {
+            if raw_line.trim().is_empty() {
+                p.body_raw.push(String::new());
+                continue;
+            }
+            if text_block::indent_of(raw_line) > p.indent {
+                p.body_raw.push(raw_line.to_string());
+                continue;
+            }
+        }
         // Strip `#` line comments (SRD-46) before parsing —
         // honours quoted strings so `label "see #1 above"`
         // survives.
@@ -835,6 +961,20 @@ fn parse_group(
             continue;
         }
         let line_no = lineno + 1;
+
+        // A table's `query: >-` owns the lines indented under it:
+        // they are one expression, joined by spaces (SRD-116 §2). No
+        // word in them starts an item or a directive.
+        if let Some(indent) = folded {
+            if text_block::indent_of(raw_line) > indent
+                && let Some(query) = current.as_mut().and_then(|p| p.directives.last_mut())
+            {
+                query.push(' ');
+                query.push_str(line);
+                continue;
+            }
+            folded = None;
+        }
 
         // `defaults <directives>` — group-level defaults. Only
         // valid before any item starts (since otherwise the
@@ -940,6 +1080,7 @@ fn parse_group(
                         (auto, None)
                     };
                     let mut p = PartialItem::new(Kind::Text, &item_name, name.to_string(), line_no);
+                    p.indent = text_block::indent_of(raw_line);
                     if let Some(label) = alias {
                         p.directives.push(format!("label {label}"));
                     } else if !looks_named && !rest.is_empty() {
@@ -1004,7 +1145,21 @@ fn parse_group(
 
         // Continuation directive line for the current item.
         match current.as_mut() {
-            Some(p) => p.directives.push(line.to_string()),
+            Some(p) if p.kind == Kind::Text => {
+                return Err(format!(
+                    "report.{name}:{line_no}: `{line}` follows text '{}' at the text's own \
+                     indentation. A text body is indented under its `text` line, and a line \
+                     that is not starts an item (plot / table / text / file)",
+                    p.name
+                ));
+            }
+            Some(p) => match table_spec::folded_query_head(line) {
+                Some(head) if p.kind == Kind::Table => {
+                    p.directives.push(head.to_string());
+                    folded = Some(text_block::indent_of(raw_line));
+                }
+                _ => p.directives.push(line.to_string()),
+            },
             None => {
                 return Err(format!(
                     "report.{name}:{line_no}: directive `{line}` precedes any \
@@ -1026,6 +1181,11 @@ struct PartialItem {
     group: String,
     line_no: usize,
     directives: Vec<String>,
+    /// How far the item's own line is indented. A text block's body
+    /// is the lines indented more deeply than this.
+    indent: usize,
+    /// A text block's body lines, as written.
+    body_raw: Vec<String>,
 }
 
 impl PartialItem {
@@ -1036,6 +1196,8 @@ impl PartialItem {
             group,
             line_no,
             directives: Vec::new(),
+            indent: 0,
+            body_raw: Vec::new(),
         }
     }
 
@@ -1056,49 +1218,67 @@ impl PartialItem {
             with_tables: Vec::new(),
         };
 
-        // Text items: body is verbatim markdown. Pull out a
-        // leading `label "..."` line if present (so the heading
-        // can carry a title) plus the identity directives the
-        // persisted round-trip emits — `target <file>` (only when
-        // the remainder is a single token, so prose that happens
-        // to start with the word stays prose) and `order <n>`
-        // (only when the remainder is a number). Every other
-        // line stays as prose. Style / series / `as` directives
-        // don't apply to text — preserved in body if the user
-        // wrote them (most likely they meant prose).
+        // Text items: the body is markdown, taken as written
+        // (SRD-116 §14). The lines of the item's own header come
+        // first: the alias of `text <name> as "<label>"`, or the
+        // prose of the single-line form. Then the block's indented
+        // lines, whose head may carry the identity directives the
+        // stored form writes there: `label`, `to`, `target <file>`
+        // (one token, so prose that begins with the word stays
+        // prose) and `order <n>`. From the first line of prose on,
+        // every line is prose.
         if matches!(self.kind, Kind::Text) {
             let mut body_lines: Vec<String> = Vec::new();
             for line in &self.directives {
+                match strip_directive_keyword(line.trim(), "label") {
+                    Some(rest) => item.label = Some(parse_quoted_or_bare(rest)),
+                    None => body_lines.push(line.trim().to_string()),
+                }
+            }
+            let mut head = 0usize;
+            for line in &self.body_raw {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
-                    body_lines.push(String::new());
+                    head += 1;
                     continue;
                 }
                 if let Some(rest) = strip_directive_keyword(trimmed, "label") {
                     item.label = Some(parse_quoted_or_bare(rest));
-                    continue;
-                }
-                if let Some(rest) = strip_directive_keyword(trimmed, "to") {
+                } else if let Some(rest) = strip_directive_keyword(trimmed, "to") {
                     item.style.destinations = Some(
                         Destination::parse_list(rest)
                             .map_err(|e| format!("text '{}': {e}", self.name))?,
                     );
-                    continue;
-                }
-                if let Some(rest) = strip_directive_keyword(trimmed, "target") {
-                    let rest = rest.trim();
-                    if !rest.is_empty() && !rest.contains(char::is_whitespace) {
-                        item.target_file = Some(rest.to_string());
-                        continue;
-                    }
-                }
-                if let Some(rest) = strip_directive_keyword(trimmed, "order")
-                    && let Ok(n) = rest.trim().parse::<usize>()
+                } else if let Some(rest) = strip_directive_keyword(trimmed, "target")
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty() && !r.contains(char::is_whitespace))
+                {
+                    item.target_file = Some(rest.to_string());
+                } else if let Some(n) = strip_directive_keyword(trimmed, "order")
+                    .and_then(|r| r.trim().parse::<usize>().ok())
                 {
                     item.order = Some(n);
-                    continue;
+                } else {
+                    break;
                 }
-                body_lines.push(line.clone());
+                head += 1;
+            }
+            body_lines.extend(text_block::dedent(&self.body_raw[head..]));
+            // A text item is one section of the report, under a
+            // second-level heading that nmbrs writes from its label.
+            // A first- or second-level heading inside the body would
+            // end that section in the rendered file, so the body's
+            // own headings start at the third level.
+            if let Some(line) = body_lines
+                .iter()
+                .find(|l| l.starts_with("# ") || l.starts_with("## "))
+            {
+                return Err(format!(
+                    "report.{}:{}: text '{}': `{line}` is a heading above the level of the \
+                     section it is in. A text item is a section of the report, headed by its \
+                     label; headings inside it start at `###`",
+                    self.group, self.line_no, self.name
+                ));
             }
             item.body = body_lines.join("\n");
             return Ok(item);
@@ -1240,6 +1420,18 @@ impl PartialItem {
             residual.push(line.to_string());
         }
         item.body = residual.join("\n");
+        // A table's body is checked against the table grammar here,
+        // when the workload loads, so that a column block missing its
+        // query or a removed directive is reported with the report
+        // group it is in, and not at the end of the run it was for.
+        if matches!(self.kind, Kind::Table)
+            && let Err(e) = table_spec::TableSpec::parse(&item.body)
+        {
+            return Err(format!(
+                "report.{}:{}: table '{}': {e}",
+                self.group, self.line_no, item.name
+            ));
+        }
         Ok(item)
     }
 }

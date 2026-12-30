@@ -1043,6 +1043,7 @@ pub(crate) const REPORT_DISPATCH_VALUE_FLAGS: &[&str] = &[
     "--group",
     "--session",
     "--db",
+    "--out",
     "--body",
     "--body-file",
 ];

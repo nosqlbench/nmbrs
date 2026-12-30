@@ -2257,12 +2257,11 @@ async fn run_execution(
         .items()
         .filter(|i| matches!(i.kind, nmbrs_workload::report::Kind::Table))
         .map(|i| {
-            (
-                i.name.clone(),
-                nmbrs_workload::model::SummaryConfig::parse(&i.body),
-            )
+            nmbrs_workload::model::SummaryConfig::parse(&i.body)
+                .map(|cfg| (i.name.clone(), cfg))
+                .map_err(|e| format!("report: table '{}': {e}", i.name))
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
 
     // Collect ALL ops: top-level ops + all phase inline ops.
     let mut ops = workload.ops;
@@ -4123,7 +4122,8 @@ async fn run_execution(
             let mut m = HashMap::new();
             m.insert(
                 "default".into(),
-                nmbrs_workload::model::SummaryConfig::parse(cli_summary),
+                nmbrs_workload::model::SummaryConfig::parse(cli_summary)
+                    .map_err(|e| format!("summary=: {e}"))?,
             );
             m
         } else {
@@ -4191,6 +4191,43 @@ async fn run_execution(
         reporter.set_execution_metadata(&sid, exec_id, "adapter", &driver);
     }
 
+    // Store the report with the session (SRD-46): every item under
+    // `report.<name>`, the document and the reference series under
+    // their own keys (SRD-116 §1, §12). A later `nmbrs report`
+    // renders from these alone, with no workload file at hand.
+    //
+    // An item's value is its kind keyword and name, its identity
+    // lines, then its body: the shape the report parser reads, so
+    // the stored form round-trips through `parse_persisted_item`
+    // and the grammar lives in one place.
+    if let Ok(mut guard) = sqlite_reporter.lock()
+        && let Some(ref mut reporter) = *guard
+    {
+        let sid = session.id.clone();
+        let exec_id = execution.exec_id;
+        for (name, stored) in workload_report.stored_items() {
+            reporter.set_execution_metadata(&sid, exec_id, &format!("report.{name}"), &stored);
+        }
+        if !workload_report.document.is_default()
+            && let Ok(json) = serde_json::to_string(&workload_report.document)
+        {
+            reporter.set_execution_metadata(
+                &sid,
+                exec_id,
+                nmbrs_workload::report::document::STORED_KEY,
+                &json,
+            );
+        }
+        if !workload_report.reference.is_empty() {
+            reporter.set_execution_metadata(
+                &sid,
+                exec_id,
+                nmbrs_workload::report::reference::STORED_KEY,
+                &nmbrs_workload::report::reference::to_text(&workload_report.reference),
+            );
+        }
+    }
+
     if !active_summaries.is_empty() {
         // Summary report always comes from SQLite — the
         // durable record. The in-memory store exists for GK
@@ -4198,31 +4235,7 @@ async fn run_execution(
         if let Ok(mut guard) = sqlite_reporter.lock()
             && let Some(ref mut reporter) = *guard
         {
-            // Persist every report item (SRD-46) under
-            // `report.<name>` keys. Value carries the kind
-            // keyword (`plot ...` / `table ...`) followed
-            // by an optional `label "..."` line and then
-            // the spec body — same shape the report parser
-            // ingests, so the db-fallback path in
-            // `nmbrs report` round-trips through the same
-            // parser the workload uses.
-            let sid = session.id.clone();
             let exec_id = execution.exec_id;
-            for item in workload_report.items() {
-                // Single emission point: the workload-side
-                // serializer. The db-fallback path in
-                // `nmbrs report` parses this value back
-                // through `parse_persisted_item`, which
-                // uses the same grammar — round-trip safe.
-                let value = item.to_yaml_directive_string();
-                reporter.set_execution_metadata(
-                    &sid,
-                    exec_id,
-                    &format!("report.{}", item.name),
-                    &value,
-                );
-            }
-
             // Stable ordering for consistent output across
             // runs (HashMap iteration is non-deterministic).
             let mut names: Vec<&String> = active_summaries.keys().collect();
@@ -5309,6 +5322,19 @@ fn collect_param_references(workload: &nmbrs_workload::model::Workload) -> Param
     for nodes in workload.scenarios.values() {
         scan_scenario_nodes(nodes, &mut refs);
     }
+
+    // The report reads params too: `{dataset}` in its title, in a
+    // label, in a body or in a query. They are filled when the report
+    // is rendered, and a report body also holds braces that are not
+    // placeholders at all (a MetricsQL matcher, a JSON value), so
+    // these count as references without joining the names that must
+    // resolve before the run.
+    let mut deferred = ParamRefs::default();
+    for text in workload.report.param_texts() {
+        scan_param_refs(text, &mut deferred);
+    }
+    refs.runtime_only_placeholders.extend(deferred.placeholders);
+    refs.templates.extend(deferred.templates);
 
     refs
 }

@@ -346,19 +346,13 @@ pub fn synthesize_forced_for(
         let every: Vec<&str> = spine_phases.iter().map(|s| s.as_str()).collect();
         for km in spine_contract() {
             let q = query_for(&km, &any_phase(&every), "phase");
-            spine.push_str(&format!("  query: {}: {}\n", km.column, q));
-            spine.push_str(&format!("  header {}: {}\n", km.column, agg_desc(&km)));
+            spine.push_str(&column_block(&km.column, &q, &agg_desc(&km)));
         }
         // Each phase's own designations: a column is filled in the
         // rows of the phases that designate it.
         for column in spine_columns(workload, &spine_phases) {
             let q = query_for(column.metric, &any_phase(&column.phases), "phase");
-            spine.push_str(&format!("  query: {}: {}\n", column.name, q));
-            spine.push_str(&format!(
-                "  header {}: {}\n",
-                column.name,
-                agg_desc(column.metric)
-            ));
+            spine.push_str(&column_block(&column.name, &q, &agg_desc(column.metric)));
         }
     }
     groups.insert("phases".to_string(), serde_json::Value::String(spine));
@@ -398,13 +392,12 @@ pub fn synthesize_forced_for(
                 };
                 seen_cols.push(col.clone());
                 let q = query_for(km, &one_phase(phase_name), &by);
-                table.push_str(&format!("  query: {col}: {q}\n"));
                 let note = if contributing > 1 {
                     format!("{} @{phase_name}", agg_desc(km))
                 } else {
                     agg_desc(km)
                 };
-                table.push_str(&format!("  header {col}: {note}\n"));
+                table.push_str(&column_block(&col, &q, &note));
             }
         }
         // The table's own label carries the row semantics into the
