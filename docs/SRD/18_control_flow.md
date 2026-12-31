@@ -240,7 +240,7 @@ For a workload with two dimensions, three values each:
 
 | Form | Iterations |
 |---|---|
-| `for_combinations: "x in 1,2,3, y in a,b,c"` | 9 (3×3 Cartesian) |
+| `for_combinations: { x: "1,2,3", y: "a,b,c" }` | 9 (3×3 Cartesian) |
 | `for_each: ["x in 1, y in a", "x in 2, y in b", "x in 3, y in c"]` | 3 (union — three matched pairs) |
 
 Pick `for_combinations` (or distinct-var `for_each`) when every

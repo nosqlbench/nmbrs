@@ -667,6 +667,12 @@ YAML-shape detection (string vs list vs object) lives in
 `nmbrs-workload`; the Polydat comprehension parser only sees text.
 Both paths produce the same `Comprehension` AST.
 
+`for_combinations` has the one form, the map of each variable to its
+source. Clauses written as text, in one string or a list, are what
+`for:` takes, and `for_combinations` given either is refused at load.
+A source that is a number or a truth value is its own text (the one
+value); a list, a map or nothing is no source and is refused.
+
 ---
 
 ## Worked end-to-end example

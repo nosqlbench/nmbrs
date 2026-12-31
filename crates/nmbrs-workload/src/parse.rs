@@ -11,8 +11,7 @@ use crate::model::{
     Workload, WorkloadPhase,
 };
 use crate::template::expand_templates;
-use polydat::iteration::comprehension::Comprehension;
-use polydat::iteration::comprehension::spec::{ComprehensionSpec, ForSpec, parse_inline};
+use polydat::iteration::comprehension::spec::{ComprehensionSpec, ForSpec};
 use serde_json::Value as JVal;
 use std::collections::HashMap;
 
@@ -1024,14 +1023,11 @@ fn parse_scenario_nodes(
                     _ => Vec::new(),
                 }
             } else if let Some(combo_val) = obj.get("for_combinations") {
-                // Explicit for_combinations keyword (alias for
-                // multi-clause for_each). Route through
-                // ComprehensionSpec so the for_combinations branch
-                // shares the for_each branch's single chokepoint.
-                // Distinct-var input (the typical case) parses as
-                // Cartesian via the name-repetition detection rule
-                // — same semantics as the legacy direct
-                // `Comprehension::cartesian(...)` path.
+                // `for_combinations`: the map form of a cross product
+                // (variable → source). It is written out as clause
+                // text and routed through ComprehensionSpec, so it
+                // shares the `for:` branch's single chokepoint.
+                // Distinct variables parse as a Cartesian.
                 let specs = parse_combination_specs(combo_val, errors);
                 let inline = specs
                     .iter()
@@ -1336,104 +1332,49 @@ pub fn resolve_scenario_includes(
     Ok(())
 }
 
-/// Parse combination specs from any of three YAML forms:
+/// The `(variable, source)` pairs of a `for_combinations` map, in the
+/// map's order:
 ///
-/// **Map form** (keys = variables, values = expressions):
 /// ```yaml
 /// for_combinations:
 ///   profile: "matching_profiles('{dataset}', '{prefix}')"
 ///   k: "{k_values}"
 /// ```
 ///
-/// **List form** (reuses for_each "var in expr" syntax):
-/// ```yaml
-/// for_combinations:
-///   - "profile in matching_profiles('{dataset}', '{prefix}')"
-///   - "k in {k_values}"
-/// ```
+/// The map is the one form of `for_combinations` (SRD-18c §"Common
+/// YAML shape mappings"; the construction model admits no other). A
+/// list of clauses, or clauses in one string, is what `for:` takes.
 ///
-/// **Inline form** (compact comma-separated):
-/// ```yaml
-/// for_combinations: "profile in profiles, k in {k_values}"
-/// ```
-// TODO(SRD-18c): the construction model declares `for_combinations` as
-// a map only (`construction.rs`), so the list and inline arms below are
-// not reached through `parse_workload`, while this doc comment and a
-// table in SRD-18 still show the inline form. One of the two is to go:
-// the forms from here and the specs, or the limit from the model.
+/// A source is the text after `in`. A number or a truth value is its
+/// own text: the one value. Anything else (a list, a map, nothing) is
+/// no source, and is put in `errors`, the workload's fatal scenario
+/// errors.
 fn parse_combination_specs(val: &JVal, errors: &mut Vec<String>) -> Vec<(String, String)> {
-    match val {
-        // Map form: { "profile": "expr", "k": "expr" }
-        JVal::Object(map) => map
-            .iter()
-            .map(|(key, val)| {
-                let expr = val.as_str().unwrap_or("").to_string();
-                (key.clone(), expr)
-            })
-            .collect(),
-        // List form: ["profile in expr", "k in expr"]
-        JVal::Array(arr) => arr
-            .iter()
-            .filter_map(|item| {
-                let s = item.as_str()?;
-                clause_pairs_of(s, errors)
-            })
-            .flatten()
-            .collect(),
-        // Inline form: "profile in expr, k in expr"
-        // Split on commas that are NOT inside parentheses (respects
-        // function calls like `matching_profiles('{dataset}', '{prefix}')`).
-        JVal::String(s) => clause_pairs_of(s, errors).unwrap_or_default(),
-        _ => {
-            errors.push("`for_combinations` must be a map, a list or a string".to_string());
-            Vec::new()
-        }
-    }
-}
-
-/// Parse clause text (`"var in expr"`, or a comma-separated list of
-/// them) through polydat's spec entry and read the `(var, expr)` pairs
-/// back off the algebra. A parse error is put in `errors`, the
-/// workload's fatal scenario errors, and yields `None`.
-fn clause_pairs_of(text: &str, errors: &mut Vec<String>) -> Option<Vec<(String, String)>> {
-    match parse_inline(text) {
-        Ok(comp) => {
-            let mut pairs = Vec::new();
-            collect_clause_pairs(&comp, &mut pairs, errors);
-            Some(pairs)
-        }
-        Err(e) => {
-            errors.push(format!("`for_combinations`: {e}"));
-            None
-        }
-    }
-}
-
-/// Every leaf clause of `c`, in order, as `(var, source text)`. A
-/// clause with no text form is put in `errors`.
-fn collect_clause_pairs(
-    c: &Comprehension,
-    out: &mut Vec<(String, String)>,
-    errors: &mut Vec<String>,
-) {
-    match c {
-        Comprehension::Clause { name, source } => match source.to_text() {
-            Some(text) => out.push((name.clone(), text)),
-            None => errors.push(format!(
-                "`for_combinations`: clause '{name}' has no text form"
-            )),
-        },
-        Comprehension::Cartesian { children }
-        | Comprehension::Zip { children, .. }
-        | Comprehension::Union { children } => {
-            for child in children {
-                collect_clause_pairs(child, out, errors);
-            }
-        }
-        Comprehension::Filter { child, .. } | Comprehension::Order { child, .. } => {
-            collect_clause_pairs(child, out, errors);
-        }
-    }
+    let JVal::Object(map) = val else {
+        errors.push(
+            "`for_combinations` must be a map of each variable to its source; \
+             clauses as text are what `for:` takes"
+                .to_string(),
+        );
+        return Vec::new();
+    };
+    map.iter()
+        .filter_map(|(name, source)| {
+            let text = match source {
+                JVal::String(text) => text.clone(),
+                JVal::Number(number) => number.to_string(),
+                JVal::Bool(truth) => truth.to_string(),
+                JVal::Null | JVal::Array(_) | JVal::Object(_) => {
+                    errors.push(format!(
+                        "`for_combinations`: the source of '{name}' must be text, a number \
+                         or a truth value"
+                    ));
+                    return None;
+                }
+            };
+            Some((name.clone(), text))
+        })
+        .collect()
 }
 
 // -----------------------------------------------------------------
