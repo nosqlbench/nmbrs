@@ -41,10 +41,11 @@
 //! 1. **Bare** (`nmbrs summary`) — list every stored named
 //!    summary in the db so the user can pick (or hint at
 //!    literal-spec usage when the db has none).
-//! 2. **All stored** (`summary all`) — render every named
-//!    summary persisted into the db's `session_metadata`
-//!    table. Format and output filename derive from each
-//!    stored name (e.g. `recallnmore.csv` → CSV).
+//! 2. **All stored** (`summary all`) — render every stored
+//!    table: those the session's report declares, and those a
+//!    `--create` stored in the session. Format and output
+//!    filename derive from each stored name (e.g.
+//!    `recallnmore.csv` → CSV).
 //! 3. **Stored by name** (`summary --name <NAME>`) —
 //!    regenerate that single named report. Errors if no
 //!    stored entry matches.
@@ -52,9 +53,11 @@
 //!    no `--name`) — render a one-off report. `*` is just
 //!    "all metrics" in the DSL and routes here.
 //! 5. **Persist + render** (`summary --name <NAME> --create
-//!    "<spec>"`) — saves the spec into `session_metadata`
-//!    under `summary.<NAME>` and renders it. Future
-//!    `summary --name <NAME>` calls replay it.
+//!    "<spec>"`) — saves the spec as the session's row
+//!    `summary.<NAME>` and renders it. Future `summary --name
+//!    <NAME>` calls replay it, and `summary all` renders it with
+//!    the rest. A name the session's report already declares is
+//!    refused: a stored table has a name of its own.
 
 use std::path::{Path, PathBuf};
 
@@ -79,11 +82,17 @@ pub fn list_stored_summary_names(db_path: &Path) -> Vec<String> {
     let Ok(reporter) = SqliteReporter::new(db_path) else {
         return Vec::new();
     };
-    reporter
+    let mut names: Vec<String> = reporter
         .read_stored_summaries()
         .into_iter()
         .map(|(name, _)| name)
-        .collect()
+        .collect();
+    for (name, _) in reporter.read_created_tables() {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// Best-effort lookup of named summaries declared in a workload
@@ -288,7 +297,7 @@ pub(crate) fn summary_tables(
     // What each stored table takes from the views of its report.
     let mut stored_keys: std::collections::HashMap<String, Vec<String>> = Default::default();
     let mut stored_split: std::collections::HashMap<String, Vec<String>> = Default::default();
-    let stored: Vec<(String, String)> = if resolved.synthesized {
+    let declared: Vec<(String, String)> = if resolved.synthesized {
         Vec::new()
     } else {
         resolved
@@ -302,6 +311,27 @@ pub(crate) fn summary_tables(
             })
             .collect()
     };
+    // The stored tables: those the report declares, then those a
+    // `--create` stored in the session. `--create` refuses a name the
+    // report declares, so the two share one only where the report in
+    // hand is not the one the table was created beside (`workload=`
+    // names another, or a later execution declared the name). The
+    // report's table is then the one of that name, and the note says
+    // so.
+    let mut stored = declared.clone();
+    for (name, spec) in reporter.read_created_tables() {
+        if declared
+            .iter()
+            .any(|(declared_name, _)| *declared_name == name)
+        {
+            eprintln!(
+                "nmbrs report table: the report declares a table '{name}', and one of that \
+                 name was stored in the session with --create: the report's is the one read"
+            );
+        } else {
+            stored.push((name, spec));
+        }
+    }
     // A stored table is rendered as stored; a literal one has only
     // the scope it was handed.
     let renders_stored = matches!(
@@ -328,14 +358,20 @@ pub(crate) fn summary_tables(
             (Some(name), false, Some(spec_text)) => literal_spec(spec_text, Some(name)),
             // Case 5: persist + render.
             (Some(name), true, Some(spec_text)) => {
+                if declared
+                    .iter()
+                    .any(|(declared_name, _)| declared_name == name)
+                {
+                    eprintln!(
+                        "nmbrs report table: --create: the session's report already declares \
+                         a table '{name}'. A stored table needs a name of its own."
+                    );
+                    crate::report_sessions::exit(1);
+                }
                 let cfg = parse_spec_or_exit(name, spec_text);
                 // A stored table is a row of one session (SRD-77
-                // §Invariants, 6), so the store must say which.
-                //
-                // TODO(SRD-46): nothing reads a `summary.<name>` row
-                // back. A stored table is rendered from the report
-                // items of the session's newest execution
-                // (`read_stored_summaries`), which this does not write.
+                // §Invariants, 6), so the store must say which. It is
+                // read back by `read_created_tables`.
                 let stored = match reporter.sessions().as_slice() {
                     [session] => {
                         reporter.set_session_metadata(session, &format!("summary.{name}"), &cfg.raw)

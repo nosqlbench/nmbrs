@@ -2317,6 +2317,22 @@ mod inner {
             out
         }
 
+        /// The tables stored in the session by `report table --name
+        /// <NAME> --create <spec>`: `(name, spec)` in name order, from
+        /// the session's `summary.<name>` rows. They are the session's
+        /// own, beside the tables its report declares
+        /// ([`Self::read_stored_summaries`]). Where the store holds
+        /// several sessions they are the first one's, as the report is.
+        pub fn read_created_tables(&self) -> Vec<(String, String)> {
+            layout::stored_values_like(&self.conn, "summary.%")
+                .into_iter()
+                .filter_map(|(key, spec)| {
+                    key.strip_prefix("summary.")
+                        .map(|name| (name.to_string(), spec))
+                })
+                .collect()
+        }
+
         /// The names in `config.columns` that select no measure this
         /// session recorded, in the order written. The summary is drawn
         /// without them, and its caller says which they were (SRD-116
