@@ -75,7 +75,8 @@ phases:
         let (var, spec) = &pairs[0];
         assert_eq!(var, "p", "var name");
         assert_eq!(
-            spec, "partitions(\"linear:3\")",
+            spec.as_deref(),
+            Some("partitions(\"linear:3\")"),
             "spec text must round-trip with quotes intact, got {spec:?}"
         );
     }
@@ -209,7 +210,11 @@ phases:
     for (idx, node) in scope_tree.iter_dfs() {
         match &node.kind {
             ScopeKind::Comprehension { comprehension } => {
-                let bindings = comprehension.coordinate_specs();
+                let bindings: Vec<(String, String)> = comprehension
+                    .coordinate_specs()
+                    .into_iter()
+                    .map(|(var, text)| (var, text.expect("a parsed clause has its text")))
+                    .collect();
 
                 // Nearest installed ancestor:
                 let mut cursor = node.parent;

@@ -8,8 +8,13 @@
 # placeholder, as a list element, or through a name composed from
 # another iteration variable (`{load_timeout_{size}}`).
 #
+# A placeholder inside a quoted string is different: the param's text
+# is put into the string, and the element is the string that results
+# (`"pre_{tag}"` is `pre_x`).
+#
 #   nmbrs run workload=typed_param_sources.yaml
 #   nmbrs run workload=typed_param_sources.yaml scenario=composed
+#   nmbrs run workload=typed_param_sources.yaml scenario=quoted_element
 
 params:
   profile_name: "1m"
@@ -38,6 +43,11 @@ scenarios:
   listed:
     - for: "size in sizes, lt in [{load_timeout_{size}}]"
       phases: [emit_size]
+  # A placeholder inside a quoted list element is text put into that
+  # string.
+  quoted_element:
+    - for: 'profile in ["{profile_name}", "pre_{tag}"], table in t_{tag}_{profile}'
+      phases: [emit_profile]
   # A placeholder that is a whole argument of a predicate call is the
   # string it names.
   selected:
@@ -81,6 +91,11 @@ phases:
 #@   run scenario=listed
 #@   expect row size=1m lt=30m
 #@   expect row size=10m lt=2\.5h
+#@ case a_quoted_list_element_takes_the_params_text
+#@   run scenario=quoted_element
+#@   expect row profile=1m table=t_x_1m
+#@   expect row profile=pre_x table=t_x_pre_x
+#@   expect 2 completed, 0 failed
 #@ case a_predicate_argument_reads_the_string
 #@   run scenario=selected
 #@   expect row size=1m lt=30m

@@ -220,6 +220,15 @@ legible):
   no wire/const/param:
   > unknown wire `rerank_def` in source list; if you meant a
   > literal string, quote it: `"rerank_def"`.
+- **A source with no text** — nmbrs types an iteration variable by
+  reading its source's text, and polydat gives that text for every
+  source it parsed (`Comprehension::coordinate_specs`). A source
+  built in code that holds a JSON value in a literal list has none.
+  No workload text produces one; were one to reach scope synthesis,
+  the run is refused by the coordinate's name:
+  > for_each `shape`: its source holds a value that has no text
+  > (a JSON value in a literal list), so the type of `shape` cannot
+  > be read from it. Write the source as text.
 
 ---
 
@@ -238,6 +247,31 @@ t in "a_{x}, b_{x}"      # interpolate, then strip → two tokens
 Tying interpolation to quote-kind (the shell "double interpolates,
 single is raw" model) is **explicitly rejected** here: it would
 forbid interpolate-and-atomic.
+
+A quoted element of a list is interpolated the same way
+(§5): `d in ["{tier}", "pre_{tag}"]` binds the text of `tier`, then
+`pre_` followed by the text of `tag`. A brace meant as text is
+written escaped in any string of a comprehension, of either quote
+kind: `["\{tier\}"]` is the text `{tier}`.
+
+> **As built (amendment 2026-12-31).** Under polydat 0.20.0 a list
+> whose elements were all quoted strings was fixed when it was
+> parsed, so a placeholder in one was never read, and the list had
+> no text for scope synthesis to type its variable from. A workload
+> that wrote `profile in ["{profile_name}"]` was refused:
+>
+> ```text
+> scope kernel synthesis failed: … for_each `profile in <source>`:
+> for_each clause expression failed to evaluate: parse error in
+> '<source>': expected expression, got `<`
+> ```
+>
+> Reported to polydat and corrected in 0.21.0 (comprehension spec
+> §3.1.3 to §3.1.5), which nmbrs builds on. The same release makes
+> the synthesis-time read of a wholly quoted source the run-time
+> one: tokens for a double-quoted string and one string for a
+> single-quoted one (§3.2), where synthesis had split both at their
+> commas alone.
 
 ---
 
@@ -273,6 +307,7 @@ v  in [vecs...]            # spread a list-of-vectors → each vector, as-such
 v  in [vecs]               # the whole list-of-vectors, once
 e  in [vec...]             # spread one vector → its scalar elements
 x  in ["a", t, 3]          # string literal, wire ref, int literal
+d  in ["{tier}", "pre_{tag}"]  # each element interpolated (§7)
 
 # the migration shape
 strat in "rerank_def, rerank_1x, rerank_2x"   # was [rerank_def, ...]

@@ -33,11 +33,36 @@
 use std::collections::HashSet;
 
 use crate::scope_kernel::ScopeKernel;
-use polydat::iteration::comprehension::pre_evaluate_clause;
+use polydat::iteration::comprehension::{Comprehension, pre_evaluate_clause};
 use polydat::kernel::ManifestEntry;
 
 use super::cascade::{CascadeInputs, CascadeOutputs, cascade_parent_into_source};
 use super::helpers::{collect_leaf_placeholders, scan_one};
+
+/// The `[(iter_var, spec_expr)]` list [`build_for_each_scope_kernel`]
+/// takes, read from `comprehension`: each coordinate with the text of
+/// its source, in declaration order (`Comprehension::coordinate_specs`).
+///
+/// The text is what the synthesizer reads to type an iteration
+/// variable, and what the run reads for the clause's values. Polydat
+/// gives it for every source it parsed, which is every source a
+/// workload writes. A coordinate whose source has no text — a literal
+/// built in code that holds a JSON value — is refused by its name,
+/// since there is nothing to read its type from.
+pub(crate) fn clause_texts(comprehension: &Comprehension) -> Result<Vec<(String, String)>, String> {
+    comprehension
+        .coordinate_specs()
+        .into_iter()
+        .map(|(var, text)| match text {
+            Some(text) => Ok((var, text)),
+            None => Err(format!(
+                "for_each `{var}`: its source holds a value that has no text \
+                 (a JSON value in a literal list), so the type of `{var}` \
+                 cannot be read from it. Write the source as text."
+            )),
+        })
+        .collect()
+}
 
 /// Synthesize and compile a Polydat Kernel for a for-each scope.
 ///
@@ -237,10 +262,65 @@ fn probe_waits_on_outer_iteration(
 
 #[cfg(test)]
 mod tests {
-    use super::build_for_each_scope_kernel;
+    use super::{build_for_each_scope_kernel, clause_texts};
     use crate::scope_kernel::ScopeKernel;
     use polydat::ast::PortType;
+    use polydat::iteration::comprehension::source::LiteralValue;
+    use polydat::iteration::comprehension::spec::parse_inline;
+    use polydat::iteration::comprehension::{Comprehension, Source};
     use std::collections::HashMap;
+
+    /// Each coordinate of a clause read from text has its source's
+    /// text, a quoted list element that holds a placeholder included.
+    #[test]
+    fn a_parsed_clause_gives_each_coordinate_its_source_text() {
+        let parsed = parse_inline("size in [\"{tier}\"], depth in 10, 100").unwrap();
+        assert_eq!(
+            clause_texts(&parsed).unwrap(),
+            [
+                ("size".to_string(), "[\"{tier}\"]".to_string()),
+                ("depth".to_string(), "10, 100".to_string()),
+            ]
+        );
+    }
+
+    /// A source with no text is refused by its coordinate's name.
+    #[test]
+    fn a_source_with_no_text_is_refused_by_its_coordinates_name() {
+        let built = Comprehension::clause(
+            "shape",
+            Source::Literal {
+                values: vec![LiteralValue::Json(serde_json::json!({"a": 1}))],
+            },
+        );
+        let err = clause_texts(&built).expect_err("no text to read");
+        assert!(
+            err.contains("for_each `shape`") && err.contains("has no text"),
+            "{err}"
+        );
+    }
+
+    /// A quoted list element that holds a placeholder is typed and
+    /// declared from the value the placeholder reads.
+    #[test]
+    fn a_quoted_list_element_reads_the_scope_it_is_synthesized_under() {
+        let parent = ScopeKernel::compile("const tier := \"small\"\n").unwrap();
+        let parsed = parse_inline("size in [\"{tier}\"]").unwrap();
+        let clauses = clause_texts(&parsed).unwrap();
+        let kernel = build_for_each_scope_kernel(
+            &clauses,
+            &polydat::kernel::extract_manifest(parent.program()),
+            &parent,
+            &HashMap::new(),
+            Vec::new(),
+            None,
+            false,
+            "test_for_each",
+            None,
+        )
+        .expect("the element substitutes");
+        assert_eq!(kernel.kernel().input_port_type("size"), Some(PortType::Str));
+    }
 
     fn synth(parent: &ScopeKernel, var: &str, spec: &str) -> Result<ScopeKernel, String> {
         build_for_each_scope_kernel(

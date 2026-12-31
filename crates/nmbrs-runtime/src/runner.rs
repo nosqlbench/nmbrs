@@ -2555,8 +2555,11 @@ async fn run_execution(
         enum InstallSpec {
             ForComprehension {
                 idx: crate::scope_tree::ScopeNodeIdx,
-                iter_vars: Vec<String>,
-                spec_exprs: Vec<String>,
+                /// Each coordinate with its source's text
+                /// (`scope_synth::for_each::clause_texts`), or the
+                /// refusal of a coordinate that has none, which the
+                /// install below reports as a synthesis failure.
+                clauses: Result<Vec<(String, String)>, String>,
                 /// SRD-13f Push E: phase-level `bindings:` folded
                 /// into the for_each scope kernel when the phase
                 /// declares both `for_each:` AND `bindings:`. The
@@ -2608,19 +2611,15 @@ async fn run_execution(
             .iter_dfs()
             .filter_map(|(idx, node)| match &node.kind {
                 crate::scope_tree::ScopeKind::Comprehension { comprehension } => {
-                    // Representative iter_vars + spec_exprs for
-                    // synthesis: dedup'd by var name. Walks the
+                    // Representative (iter_var, spec_expr) pairs
+                    // for synthesis: dedup'd by var name. Walks the
                     // algebra AST directly via coordinate_specs
                     // — same dedup semantics the legacy
                     // scalar_bindings/Union-flatten path
                     // produced.
-                    let pairs = comprehension.coordinate_specs();
-                    let vars: Vec<String> = pairs.iter().map(|(v, _)| v.clone()).collect();
-                    let specs: Vec<String> = pairs.iter().map(|(_, e)| e.clone()).collect();
                     Some(InstallSpec::ForComprehension {
                         idx,
-                        iter_vars: vars,
-                        spec_exprs: specs,
+                        clauses: crate::scope_synth::for_each::clause_texts(comprehension),
                         // Scope-tree Comprehension nodes (scenario-
                         // level `for_each:`) carry no phase-level
                         // bindings; the wrapping phase has its own
@@ -2725,10 +2724,7 @@ async fn run_execution(
                                 return None;
                             }
                         };
-                        let pairs = comp.coordinate_specs();
-                        let iter_vars: Vec<String> = pairs.iter().map(|(v, _)| v.clone()).collect();
-                        let spec_exprs: Vec<String> =
-                            pairs.iter().map(|(_, e)| e.clone()).collect();
+                        let clauses = crate::scope_synth::for_each::clause_texts(&comp);
                         // SRD-13f Push E: phases declaring both `for_each:`
                         // and `bindings:` fold the bindings into the for_each
                         // scope kernel (one kernel, one install). Pure-for_each
@@ -2754,8 +2750,7 @@ async fn run_execution(
                             };
                         Some(InstallSpec::ForComprehension {
                             idx,
-                            iter_vars,
-                            spec_exprs,
+                            clauses,
                             phase_bindings,
                         })
                     } else {
@@ -2879,48 +2874,44 @@ async fn run_execution(
 
             let result = match install_spec {
                 InstallSpec::ForComprehension {
-                    iter_vars,
-                    spec_exprs,
+                    clauses,
                     phase_bindings,
                     ..
-                } => {
-                    let bindings: Vec<(String, String)> = iter_vars
-                        .iter()
-                        .cloned()
-                        .zip(spec_exprs.iter().cloned())
-                        .collect();
-                    // SRD-13f Push E: translate phase-level
-                    // `bindings:` into the Polydat source the
-                    // for_each synthesiser folds in. PolydatSource
-                    // form passes verbatim; Map form serialises
-                    // to `name := expr\n` lines.
-                    let phase_bindings_source = match phase_bindings {
-                        nmbrs_workload::model::BindingsDef::PolydatSource(s)
-                            if !s.trim().is_empty() =>
-                        {
-                            Some(s)
-                        }
-                        nmbrs_workload::model::BindingsDef::Map(m) if !m.is_empty() => {
-                            let mut out = String::new();
-                            for (name, expr) in &m {
-                                out.push_str(&format!("{name} := {expr}\n"));
+                } => clauses
+                    .map_err(|e| format!("{context}: {e}"))
+                    .and_then(|bindings| {
+                        // SRD-13f Push E: translate phase-level
+                        // `bindings:` into the Polydat source the
+                        // for_each synthesiser folds in. PolydatSource
+                        // form passes verbatim; Map form serialises
+                        // to `name := expr\n` lines.
+                        let phase_bindings_source = match phase_bindings {
+                            nmbrs_workload::model::BindingsDef::PolydatSource(s)
+                                if !s.trim().is_empty() =>
+                            {
+                                Some(s)
                             }
-                            Some(out)
-                        }
-                        _ => None,
-                    };
-                    crate::scope_synth::build_for_each_scope_kernel(
-                        &bindings,
-                        &parent_manifest,
-                        &parent_kernel,
-                        &workload_params,
-                        polydat_lib_paths.clone(),
-                        workload_dir_owned.as_deref(),
-                        strict,
-                        &context,
-                        phase_bindings_source.as_deref(),
-                    )
-                }
+                            nmbrs_workload::model::BindingsDef::Map(m) if !m.is_empty() => {
+                                let mut out = String::new();
+                                for (name, expr) in &m {
+                                    out.push_str(&format!("{name} := {expr}\n"));
+                                }
+                                Some(out)
+                            }
+                            _ => None,
+                        };
+                        crate::scope_synth::build_for_each_scope_kernel(
+                            &bindings,
+                            &parent_manifest,
+                            &parent_kernel,
+                            &workload_params,
+                            polydat_lib_paths.clone(),
+                            workload_dir_owned.as_deref(),
+                            strict,
+                            &context,
+                            phase_bindings_source.as_deref(),
+                        )
+                    }),
                 InstallSpec::DoLoop {
                     counter, condition, ..
                 } => crate::scope::build_do_loop_scope_kernel(
@@ -5532,7 +5523,20 @@ fn format_scenario_nodes(
                         format!("for_each_union [{}] ({} sub-spaces)", names, children.len())
                     }
                     _ => {
-                        let pairs = comprehension.coordinate_specs();
+                        // A printed tree names a source by its text.
+                        // One with no text never gets this far in a
+                        // run (its scope's install refuses it), and
+                        // is printed as what it is.
+                        let pairs: Vec<(String, String)> = comprehension
+                            .coordinate_specs()
+                            .into_iter()
+                            .map(|(var, text)| {
+                                (
+                                    var,
+                                    text.unwrap_or_else(|| "(a source with no text)".to_string()),
+                                )
+                            })
+                            .collect();
                         if pairs.len() == 1 {
                             let (var, spec) = &pairs[0];
                             format!("for_each {var} in {spec}")

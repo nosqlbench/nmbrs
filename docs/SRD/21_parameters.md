@@ -88,7 +88,9 @@ holds wherever the param is used. Two consequences:
    `{load_timeout_{size}}`) is a reference to that param and
    carries its value and type. Text substitution happens only
    where the placeholder is part of a larger token or inside a
-   quoted string.
+   quoted string. A quoted element of a list is such a string
+   (`["{profile_name}", "pre_{tag}"]`), read so from polydat 0.21.0
+   (SRD-18f §7).
 
 A magnitude or duration suffix therefore makes a number only of a
 value whose param is declared numeric, or of a literal the author
