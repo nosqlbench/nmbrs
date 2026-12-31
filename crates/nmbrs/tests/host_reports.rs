@@ -154,14 +154,14 @@ phases:
     rate: 20
     ops:
       one:
-        stmt: \"a {cycle}\"
+        stmt: \"a {{cycle}}\"
   b:
     adapter: stdout
     cycles: 30
     rate: 20
     ops:
       one:
-        stmt: \"b {cycle}\"
+        stmt: \"b {{cycle}}\"
 ";
 
 /// The example's report has a row for each phase, and each host
@@ -292,7 +292,7 @@ phases:
     rate: 10
     ops:
       one:
-        stmt: \"a {cycle}\"
+        stmt: \"a {{cycle}}\"
 ";
     let (printed, ok) = run(&dir, workload, &["sysmon=cpu", "sysmon_interval=0.25"]);
     assert!(ok, "{printed}");

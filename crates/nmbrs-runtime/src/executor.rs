@@ -4450,7 +4450,7 @@ async fn run_phase_inner(
         // names. No text is rewritten.
         // SRD-13f Push D: validate against the phase scope-tree
         // kernel when one is installed — that kernel owns phase-
-        // level bindings (`c := (cycle)`) so a placeholder like
+        // level bindings (`c := hash(turn)`) so a placeholder like
         // `{c}` resolves there. Pre-Push-D, phase bindings were
         // merged into `op.bindings` at parse time, so
         // `collect_phase_binding_lhs_names(&ops)` (inside the

@@ -135,6 +135,7 @@ pub mod scope_tree;
 pub mod secret_params;
 pub mod session;
 pub mod session_signals;
+mod source_reads;
 pub(crate) mod stop_conditions;
 pub mod store_cadence;
 pub mod suggest;

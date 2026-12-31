@@ -1,0 +1,17 @@
+# A fixture for inferred_input.yaml: the phase declares its input,
+# `turn`, so the op beneath it has that input and infers none. `lane`,
+# which nothing declares, is refused there as a misspelt name is.
+
+scenarios:
+  default:
+    - a
+
+phases:
+  a:
+    cycles: 1
+    bindings: |
+      input turn: u64
+    ops:
+      one:
+        adapter: stdout
+        stmt: "turn={turn} lane={{lane + 1}}"

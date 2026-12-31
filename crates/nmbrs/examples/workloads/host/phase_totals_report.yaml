@@ -78,7 +78,7 @@ phases:
     cycles: 2000
     ops:
       row:
-        stmt: "row {cycle} of a load that takes some room on disk, padded out to a hundred bytes or so"
+        stmt: "row {{cycle}} of a load that takes some room on disk, padded out to a hundred bytes or so"
 
   host_after:
     cycles: 1

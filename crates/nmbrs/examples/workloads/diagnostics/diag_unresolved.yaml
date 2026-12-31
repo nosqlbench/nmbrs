@@ -6,8 +6,8 @@
 #
 # `{undeclared_thing}` is referenced in the for_each spec but is
 # neither a workload param, an outer iter var, nor an inherited
-# binding. Under --strict that is an "unresolved placeholder" error;
-# outside strict it is a warning and the clause yields no values.
+# binding. That is an "unresolved placeholder" error, strict or not,
+# raised when the scenario's scopes are built.
 
 scenarios:
   default:
@@ -24,5 +24,5 @@ phases:
         stmt: "iteration"
 
 # ─── example-walker test directives (crates/nmbrs/tests/example_workloads_in_process.rs) ───
-#@ run --strict
+#@ run
 #@ expect-fail unresolved placeholder

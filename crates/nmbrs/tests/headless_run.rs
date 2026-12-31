@@ -47,7 +47,7 @@ async fn headless_run_executes_a_workload_in_context_and_captures_outcome() {
     let tmp = TempDir::new();
     let session = tmp.path.join("s");
     let args: Vec<String> = vec![
-        "op=id-{cycle}".into(),
+        "op=id-{{cycle}}".into(),
         "cycles=5".into(),
         "adapter=stdout".into(),
         "--session-path".into(),

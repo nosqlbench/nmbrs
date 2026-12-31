@@ -76,7 +76,7 @@ phases:
       - when: "(cycles_total > 100) & (to_f64(result_failure) > (to_f64(cycles_total) * 0.01))"
     ops:
       query:
-        stmt: "SELECT value FROM t WHERE id = {cycle};"
+        stmt: "SELECT value FROM t WHERE id = {{cycle}};"
         result-error-rate: 0.001
         result-error-name: Timeout
         result-error-message: "synthetic read timeout (counted; under budget)"
@@ -91,7 +91,7 @@ phases:
       - when: "(cycles_total > 100) & (to_f64(result_failure) > (to_f64(cycles_total) * 0.01))"
     ops:
       query:
-        stmt: "SELECT value FROM t WHERE id = {cycle};"
+        stmt: "SELECT value FROM t WHERE id = {{cycle}};"
         result-error-rate: 0.06
         result-error-name: Timeout
         result-error-message: "synthetic read timeout (error rate exceeded budget)"

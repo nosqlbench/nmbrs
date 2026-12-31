@@ -97,7 +97,7 @@ phases:
       nmbrs_rss: max(phase_sysmon_proc_rss_bytes{proc="nmbrs"})
     ops:
       write:
-        stmt: "write {cycle}"
+        stmt: "write {{cycle}}"
 
   settle:
     adapter: stdout
@@ -108,7 +108,7 @@ phases:
       ram_after: last(sysmon_ram_util, closing)
     ops:
       wait:
-        stmt: "settle {cycle}"
+        stmt: "settle {{cycle}}"
 
   read:
     adapter: stdout
@@ -120,4 +120,4 @@ phases:
       nmbrs_rss: max(phase_sysmon_proc_rss_bytes{proc="nmbrs"})
     ops:
       read:
-        stmt: "read {cycle}"
+        stmt: "read {{cycle}}"

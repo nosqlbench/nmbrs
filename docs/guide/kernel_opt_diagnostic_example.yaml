@@ -87,7 +87,7 @@ phases:
     cycles: "{cycles}"
     ops:
       probe:
-        stmt: "show row {cycle}"
+        stmt: "show row {{cycle}}"
         result:
           # Only `count` is referenced — under `release`, `body` and
           # `ok` magic-extern slots are DCE'd. Under `diagnostic`,

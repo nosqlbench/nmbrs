@@ -514,11 +514,11 @@ impl BindingScope {
         let mut emitted_names: HashSet<String> = HashSet::new();
 
         // 1. Coordinates — emit only when an ingested source
-        // declared them. The Polydat compiler auto-infers coordinates
-        // from `cycle` references in non-strict mode, so a
-        // workload-level scope built purely from injected
-        // workload params (no op-supplied Polydat source, no `cycle`
-        // references) compiles fine without a synthetic line.
+        // declared them. Nothing is declared on a scope's behalf: with
+        // no `input` line, the names its source reads that nothing
+        // declares are its inputs (SRD-10 §"Names a Scope Reads"),
+        // and a scope built purely from injected workload params reads
+        // none and has none.
         if let Some(ref coords) = self.coordinates {
             lines.push(coords.clone());
             // Populate `emitted_names` from the declared coordinate
@@ -855,8 +855,8 @@ fn parse_modifier_and_name(lhs: &str) -> (ScopeModifier, &str) {
 ///
 /// The phase's bindings body is appended verbatim so the Polydat compiler
 /// classifies them per the same rules as op-level bindings (init /
-/// shared / final detection, type inference). Iteration coordinate
-/// (`cycle`) cascades from the parent — we never re-declare it here.
+/// shared / final detection, type inference). The parent's
+/// coordinates cascade from the parent — we never re-declare them here.
 /// Compose a phase scope's bindings source with SRD-75
 /// phase-poll augmentation and/or phase-level `metrics:`
 /// augmentation when applicable. Returns the existing
@@ -1517,8 +1517,8 @@ pub fn build_op_template_scope_kernel(
         }
     };
 
-    // SRD-13f Push D: declare the parent's coordinate inputs
-    // (typically just `cycle`) on this op-template kernel.
+    // SRD-13f Push D: declare the parent's coordinate inputs,
+    // whatever they are named, on this op-template kernel.
     // Pre-Push-D, the workload-level `input <name>: <type>` line
     // was merged into op.bindings and arrived via body_text, so
     // the kernel always had a Coordinate slot. After Push D
@@ -1712,8 +1712,8 @@ pub fn build_op_template_scope_kernel(
         if body_locally_declared.contains(name) {
             continue;
         }
-        // Names that are *Coordinate* inputs in the parent (the
-        // implicit `cycle` and friends) must stay Coordinate in
+        // Names that are *Coordinate* inputs in the parent, declared
+        // or inferred, must stay Coordinate in
         // the inner kernel too, so `set_inputs` propagates them
         // per cycle. An explicit `extern` declaration would force
         // IterationExtern classification and break propagation —
@@ -1772,8 +1772,8 @@ pub fn build_op_template_scope_kernel(
             // vars, external-write ports) emit an explicit `extern` so the
             // inner kernel's input classification matches the
             // parent's, and materialize_wiring_from_outer can value-copy or
-            // shared-cell-attach. For Coordinate inputs (e.g. the
-            // implicit `cycle` coord), DON'T emit — let the GK
+            // shared-cell-attach. For Coordinate inputs (declared or
+            // inferred, under any name), DON'T emit — let the GK
             // auto-extern path classify them as Coordinate too,
             // so per-cycle `set_inputs` propagates to the inner
             // kernel. An explicit `extern` would force
@@ -2449,9 +2449,9 @@ pub fn build_scope_with_reads(
         // Propagate the parent's coordinate input names into this
         // scope when it doesn't already have an `input ...: u64`
         // declaration of its own. Without this, an included
-        // binding like `trip := testkit_throw_at(cycle, threshold, ...)`
-        // references `cycle` but the auto-extern loop emits
-        // `extern cycle: u64` (extern, not coord); set_inputs
+        // binding like `trip := testkit_throw_at(turn, threshold, ...)`
+        // references the parent's coordinate `turn` but the auto-extern
+        // loop emits `extern turn: u64` (extern, not coord); set_inputs
         // propagation then skips it and per-cycle ticking dies.
         //
         // Coord names are just wire names the parent declared as
@@ -2652,8 +2652,25 @@ pub fn build_scope_with_reads(
     // declared extern (in subscope or auto-extern'd from outer
     // manifest), an iteration variable, a workload param key,
     // a coord name on this scope, or in the outer manifest at
-    // all. Anything else is a typo or missing upstream binding.
+    // all. Anything else is a typo or missing upstream binding,
+    // with one exception.
+    //
+    // The exception is the scope that is first to take coordinates:
+    // it declares no `input` and its parent has none (the parent's
+    // would have been declared on it above). The names its own polydat
+    // source reads that nothing declares are then its inputs (SRD-10
+    // §"Names a Scope Reads"), whatever they are called, so they are
+    // not unresolved here. Its build takes one such name and refuses
+    // more, and strict mode refuses any. A bare `{name}` in op text is
+    // no source, reads nothing into being, and stays refused.
     if parent_kernel.is_some() {
+        let inferable: HashSet<String> = if scope.coordinates.is_none() {
+            ops.iter()
+                .flat_map(crate::source_reads::of_op_scope)
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let defined_now = scope.defined_names();
         let extern_now = scope.extern_names();
         let mut satisfied: HashSet<String> = HashSet::new();
@@ -2690,6 +2707,7 @@ pub fn build_scope_with_reads(
         let mut unresolved: Vec<&String> = referenced
             .iter()
             .filter(|n| !satisfied.contains(n.as_str()))
+            .filter(|n| !inferable.contains(n.as_str()))
             // Dotted names follow the field-access wire
             // convention (`q.cursor.idx` reads the wire
             // `q__cursor__idx`) — check the flattened spelling
@@ -2984,12 +3002,26 @@ pub fn build_scope_with_reads(
 /// its binding in as local matter
 /// ([`crate::scope_kernel::ScopeKernel::inclusion_chain`], SRD-13f case
 /// 3), so it is per-cycle here exactly like a phase-declared one.
+///
+/// A name an op's own polydat source reads (its `bindings:` body, an
+/// inline `{{expr}}`, its `if:`) is per-cycle here too. Where no scope
+/// above the op's has it, the op's scope infers it as its input
+/// (SRD-10 §"Names a Scope Reads"), or its build refuses it; either way
+/// this check has nothing to add. A bare `{name}` reads nothing into
+/// being, so one that nothing declares and no source reads is refused.
 pub fn validate_placeholders_via_kernel(
     ops: &[ParsedOp],
     scope: &crate::scope_kernel::ScopeKernel,
 ) -> Result<(), String> {
     let kernel = scope.kernel();
     let mut per_cycle_names = collect_phase_binding_lhs_names(ops);
+    for op in ops {
+        for name in crate::source_reads::of_op_scope(op) {
+            if !per_cycle_names.contains(&name) {
+                per_cycle_names.push(name);
+            }
+        }
+    }
     let nothing_excluded = HashSet::new();
     for name in collect_op_placeholder_names(ops)? {
         if !per_cycle_names.contains(&name)
@@ -3597,6 +3629,17 @@ fn resolve_placeholders_in_string(
         // kernel here would bake in iteration 0's value (0) and
         // every subsequent iteration would emit the same string.
         if per_cycle_names.iter().any(|n| n == body) {
+            out.push_str(raw);
+            continue;
+        }
+        // The kernel's own coordinates are per-cycle whoever declared
+        // them and whatever they are named: the kernel says so itself.
+        if kernel
+            .input_names()
+            .iter()
+            .take(kernel.coord_count())
+            .any(|n| n == body)
+        {
             out.push_str(raw);
             continue;
         }

@@ -122,7 +122,7 @@ phases:
       - when: "(recent_attempt_total >= {attempt_window_floor}) & (recent_attempt_failures > (recent_attempt_total * {attempt_saturation_rate}))"
     ops:
       query:
-        stmt: "SELECT value FROM t WHERE id = {cycle};"
+        stmt: "SELECT value FROM t WHERE id = {{cycle}};"
 
   # ── saturated: every attempt fails ───────────────────────────────────────
   # At rate 20 a 1s window holds ~20 attempts, so the RESULT-level guard's floor
@@ -138,7 +138,7 @@ phases:
       - when: "(recent_attempt_total >= {attempt_window_floor}) & (recent_attempt_failures > (recent_attempt_total * {attempt_saturation_rate}))"
     ops:
       query:
-        stmt: "SELECT value FROM t WHERE id = {cycle};"
+        stmt: "SELECT value FROM t WHERE id = {{cycle}};"
         result-error-rate: 1.0
         result-error-name: Timeout
         result-error-message: "synthetic stall — every attempt fails"

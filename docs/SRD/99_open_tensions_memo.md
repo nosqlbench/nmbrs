@@ -16,7 +16,7 @@
 > | 3 Per-phase config override | SRD 21 §"Parameter Resolution" + §"Explicit layering with Polydat helpers". |
 > | 4 `cycles=train_count` | SRD 10 + SRD 21; `cycles` loses special status, cursors are arbitrary, `train_count` is a GK-folded constant in local/workload scope. |
 > | 5 Adapter vs core field routing | SRD 30 §"Core-first field processing". |
-> | 6 `input cycle: u64` default | SRD 10 §"Input Declaration" — inputs inferred when omitted. |
+> | 6 `input cycle: u64` default | SRD 10 §"Names a Scope Reads" and SRD 15 §"Input Declaration" — inputs inferred when omitted, and no name an input by default (the default option B below was built anyway and stood until its removal on 2026-12-31). |
 > | 7 Result extraction | SRD 33 §"Result Extraction" — universal JSON + typed accessors as hot-path opt-in. |
 > | 8 HDR significant digits | SRD 40 §"HDR significant digits — subtree-scoped setting". |
 > | 9 Extra Bindings staleness | Deleted from SRD 31. |
@@ -251,6 +251,16 @@ implicit.
 
 **Trade-off.** B is the pragmatic answer. The strict-mode
 people will want A. C is too clever.
+
+**Resolution (recorded 2026-12-31).** The response above ruled for
+inference and against any standing for the name: outside strict mode
+a scope's inputs are inferred from its polydat source, and under
+strict mode they are declared (the substance of C and A). Option B
+was built all the same, as a workload-root default of
+`input cycle: u64`, and stood until 2026-12-31, when it was removed
+with every other place that gave that name a meaning another name
+did not get. The rule is in SRD 10 §"Names a Scope Reads" and
+SRD 15 §"Input Declaration".
 
 >>
 

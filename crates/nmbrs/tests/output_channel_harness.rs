@@ -87,7 +87,7 @@ fn piped_op_output_is_exactly_the_lines_and_diagnostics_go_to_stderr() {
     let out = Command::new(nmbrs_binary())
         .args([
             "run",
-            "op=id-{cycle}",
+            "op=id-{{cycle}}",
             "cycles=5",
             "adapter=stdout",
             "--session-path",
@@ -131,7 +131,7 @@ async fn console_owning_tty_prints_op_output_with_no_diagnostic_leak() {
     // `rate=` paces emission so the emulator drains each raw line before the
     // (otherwise instant) child exits — a harness concern, not behavior.
     let cfg = pty_config(
-        &["op=id-{cycle}", "cycles=10", "adapter=stdout", "rate=20"],
+        &["op=id-{{cycle}}", "cycles=10", "adapter=stdout", "rate=20"],
         &sessions,
         110,
         40,

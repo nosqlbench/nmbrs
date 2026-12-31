@@ -477,20 +477,11 @@ pub fn build_workload_root_kernel(
     // Standard scope construction: source matter built under the
     // parent (ScopeKernel::build_under), identical to every other
     // scope's build pathway (SRD-67 §"The construction protocol").
-    let mut source = scope.emit();
-    // If the workload's authored matter doesn't declare its
-    // own `input ...: u64` line, default the workload-root
-    // kernel's coordinate input to `cycle`. The wire name is
-    // a CONVENTION the runner-driver contract relies on
-    // (every dispatch path sets the cycle ordinal on slot 0
-    // via set_inputs); workload authors who need a different
-    // shape can declare their own inputs line explicitly. The
-    // default lets inline workloads (`nmbrs run op="c={cycle}"`)
-    // resolve `{cycle}` against the workload-root kernel
-    // without forcing every author to write `input cycle: u64`.
-    if !source.lines().any(|l| l.trim_start().starts_with("input ")) {
-        source = format!("input cycle: u64\n{source}");
-    }
+    // The root declares the inputs its authored matter declares and no
+    // others. With none declared, the names its bindings read that
+    // nothing declares are its inputs (SRD-10 §"Names a Scope Reads"),
+    // whatever they are called; strict mode refuses them.
+    let source = scope.emit();
     let mut opts = polydat::dsl::CompileOptions::default()
         .lib_paths(polydat_lib_paths)
         .strict(strict)

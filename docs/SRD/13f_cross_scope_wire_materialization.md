@@ -105,7 +105,7 @@ recursion classified into the same four cases).
 - Synthesizer emits the binding's text in the subscope's
   matter (e.g. `volatile trip := testkit_throw_at(cycle, threshold)`).
 - Subscope kernel evaluates the binding locally on its own
-  state. `cycle` and any other per-fiber inputs are read from
+  state. The scope's input and any other per-fiber inputs are read from
   the subscope's slots; transitive dep wires are resolved
   through the same four-case rule at each level of inlining.
 - The kernel's existing fold / clean-flag / dirty-flag
@@ -162,6 +162,20 @@ either silently defaulted the slot to `Value::None` or failed
 mid-compile with a less-targeted "unknown wire" message. The
 new rule makes `extern` a deliberate author opt-in and turns
 the absence-of-resolution into a single, locatable diagnostic.
+
+**One reference is not unresolved: an inferred input** (amendment
+2026-12-31). A scope that declares no `input`, under a parent that has
+no coordinates, is the first to take them, and a name its own polydat
+source reads that nothing declares is then its input (SRD-10 §"Names
+a Scope Reads"). Such a name is left to the scope's build, which takes
+one and refuses more, and which strict mode refuses outright. The
+exception is by position and by what reads the name, never by the
+name: it holds for `turn` as for any other. A bare `{name}` in op text
+is no polydat source, so one that names nothing is still case 4. Until
+this amendment the exception did not exist and was not missed, because
+every scope inherited an input the workload root was given by default;
+with that default removed, a phase with no bindings of its own would
+otherwise refuse the first name its ops' expressions read.
 
 ### Terminology kept
 

@@ -111,7 +111,7 @@ fn sigterm_drives_graceful_shutdown_with_consolidated_db() {
     let mut child = spawn_run(
         &session,
         &[
-            "op=t-{cycle}",
+            "op=t-{{cycle}}",
             "cycles=1000000",
             "rate=20",
             "adapter=stdout",
@@ -181,7 +181,7 @@ blocks:
   main:
     ops:
       park:
-        stmt: "parked-{cycle}"
+        stmt: "parked-{{cycle}}"
         result-latency: 60000
 "#;
 

@@ -132,6 +132,8 @@ impl ScopeKernel {
             infers_coordinates,
         } = matter;
         let strict = options.strict;
+        // A run fills one input of a scope, so a body declares at most one.
+        crate::inferred_inputs::one_declared_input(&body)?;
         // The first scope to take coordinates infers them from the names
         // its body reads, as a top-level program does; polydat refuses
         // any other name a module reads and nothing declares. Strict mode
@@ -158,6 +160,9 @@ impl ScopeKernel {
         let kernel = module
             .instantiate_under(parent, image.engine(), &[])
             .map_err(|e| e.to_string())?;
+        if infer {
+            crate::inferred_inputs::one_inferred_input(kernel.as_ref())?;
+        }
         let scope = Self {
             kernel,
             program,

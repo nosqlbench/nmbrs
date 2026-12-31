@@ -51,4 +51,4 @@ phases:
       - when: "metric('sysmon_ram_util', 'value') > 0.995"
     ops:
       step:
-        stmt: "cycle {cycle}"
+        stmt: "cycle {{cycle}}"

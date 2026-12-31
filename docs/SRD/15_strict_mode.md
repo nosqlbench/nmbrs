@@ -71,21 +71,44 @@ a mistake. Strict mode catches it at compile time.
 
 ---
 
-## Input Declaration (design target)
+## Input Declaration
 
-In non-strict mode, omitting `input cycle: u64` implies a
-single `cycle` input. In strict mode, inputs must be declared
-explicitly.
+In non-strict mode a scope's inputs are inferred from its polydat
+source: a name the source reads and nothing declares is an input. In
+strict mode every input is declared (`input <name>: u64`), and a name
+read and declared nowhere is refused, naming it.
 
-| Mode | Missing input declaration |
+| Mode | A name the source reads and nothing declares |
 |------|-------------------------------|
-| Non-strict | Implicit `input cycle: u64` |
-| Strict | Error: "inputs must be declared explicitly" |
+| Non-strict | An inferred input |
+| Strict | Refused: the input must be declared |
 
-**Rationale:** Implicit defaults hide assumptions. A module that
-works with `cycle` might silently break when composed with a
-multi-input kernel. Explicit declaration makes the interface
-contract visible.
+No name is given an input by default (amendment 2026-12-31; ruling of
+the same date). An earlier form of this section had a non-strict
+workload imply `input cycle: u64`. That gave one wire name a meaning no
+other name had, and it is withdrawn: with nothing declared, a workload
+that reads `turn` has the input `turn`, one that reads `cycle` has the
+input `cycle`, and one that reads neither has none. Which scope takes
+an inferred input, what counts as polydat source, and how many inputs a
+scope may infer are in SRD-10 §"Names a Scope Reads".
+
+A program that reads no input has none to declare, in either mode.
+
+**Open (2026-12-31).** polydat's strict compile refuses any program
+that carries no `input` line, one that reads no input included
+("strict mode: no `input` declaration"), which its own grammar document
+does not ask for (polydat_grammar.md §4: a strict program declares
+every input, and a name read and declared nowhere is refused). So a
+strict run stops at the first scope built without an `input` line: the
+workload root of a workload that declares none, and the scope a stop
+condition's predicate is compiled in, which never has one. The removed
+default had hidden the first of these, since every scope then carried a
+declared input. The change is polydat's to make (request pending);
+nmbrs adds no declaration of its own to pass the check.
+
+**Rationale:** Inference keeps a small workload small. Declaration
+makes the interface contract visible and turns a misspelt name into a
+refusal, which is why strict mode requires it.
 
 ---
 
@@ -633,7 +656,7 @@ but otherwise allowed in non-strict mode.
 | Strict | Error: "use a deterministic alternative" |
 
 **Rationale:** Non-deterministic nodes break the core invariant
-that the same `(cycle, template)` produces the same output. In
+that the same `(ordinal, template)` produces the same output. In
 strict mode, their use must be explicitly acknowledged.
 
 ---

@@ -61,7 +61,7 @@ async fn n_executions_share_one_session_with_separable_exec_ids() {
     let specs: Vec<ExecutionSpec> = (0..3)
         .map(|i| ExecutionSpec {
             args: vec![
-                format!("op=ex{i}-{{cycle}}"),
+                format!("op=ex{i}-{{{{cycle}}}}"),
                 "cycles=3".into(),
                 "adapter=stdout".into(),
             ],

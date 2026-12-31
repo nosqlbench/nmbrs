@@ -81,7 +81,7 @@ phases:
     rate: 20
     ops:
       one:
-        stmt: \"c {cycle}\"
+        stmt: \"c {{cycle}}\"
 ";
 
 #[cfg(target_os = "linux")]
@@ -304,7 +304,7 @@ phases:
     cycles: 1000
     ops:
       row:
-        stmt: "row {cycle} padded so that a thousand of these take some tens of kilobytes on disk"
+        stmt: "row {{cycle}} padded so that a thousand of these take some tens of kilobytes on disk"
   after:
     cycles: 1
     ops:

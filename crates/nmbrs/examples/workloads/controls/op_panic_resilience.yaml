@@ -49,7 +49,7 @@ phases:
     rate: "2000"
     ops:
       step:
-        stmt: "step {cycle}"
+        stmt: "step {{cycle}}"
         # First-class testkit misbehaviour: unwind out of `execute` on ~2% of
         # cycles. The fiber-boundary catch must survive every one.
         result-panic-rate: 0.02

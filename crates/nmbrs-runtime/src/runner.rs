@@ -4981,45 +4981,39 @@ fn collect_iter_vars_recursive(
 ///   * `const NAME := …`   — final binding
 ///   * `NAME := …`         — ordinary `:=` output binding
 ///
-/// The collector also mirrors the workload-root kernel's auto-input
-/// behaviour (see `bindings.rs::compile_workload_kernel`): when no
-/// Polydat source anywhere in the workload declares any `input` slot,
-/// the runtime injects `input cycle: u64` so `{cycle}` resolves at
-/// op-template substitution time. Reflecting that injection in the
-/// validator allow-set prevents false-positive rejection of
-/// `{cycle}` placeholders in workloads with no explicit `bindings:`
-/// block (e.g. inline `op="tick={cycle}"`).
+/// It also collects the names the workload's polydat source reads (a
+/// `bindings:` body, an inline `{{expr}}`, an `if:`): one that nothing
+/// declares is an input its scope may infer (SRD-10 §"Names a Scope
+/// Reads"), so a `{name}` that refers to it names something that can
+/// exist. No name is added that the workload does not itself declare or
+/// read: a bare `{name}` nothing declares and no source reads is refused.
 fn collect_polydat_binding_names(
     workload: &nmbrs_workload::model::Workload,
 ) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
     use nmbrs_workload::model::BindingsDef;
 
-    let mut any_input_decl = false;
-    let mut scan_bindings =
-        |bindings: &BindingsDef, sink: &mut std::collections::HashSet<String>| {
-            match bindings {
-                BindingsDef::PolydatSource(s) => {
-                    scan_polydat_binding_lhs(sink, s);
-                    if s.lines().any(|l| l.trim_start().starts_with("input ")) {
-                        any_input_decl = true;
-                    }
-                }
-                BindingsDef::Map(m) => {
-                    // Legacy nosqlbench-style chains (`Hash(); Mod(...)`)
-                    // are translated into Polydat bindings at runtime by
-                    // `compile_bindings_with_opts`; the keys of the map
-                    // become the wire names those translations produce.
-                    // The validator's allow-set must reflect those names
-                    // so referencing `{user_id}` in op text — where
-                    // `user_id: Hash(); Mod(...)` is the binding key —
-                    // doesn't trip the undeclared-placeholder guard.
-                    for name in m.keys() {
-                        sink.insert(name.clone());
-                    }
+    let scan_bindings = |bindings: &BindingsDef, sink: &mut std::collections::HashSet<String>| {
+        match bindings {
+            BindingsDef::PolydatSource(s) => {
+                scan_polydat_binding_lhs(sink, s);
+                sink.extend(crate::source_reads::of_source(s));
+            }
+            BindingsDef::Map(m) => {
+                // Legacy nosqlbench-style chains (`Hash(); Mod(...)`)
+                // are translated into Polydat bindings at runtime by
+                // `compile_bindings_with_opts`; the keys of the map
+                // become the wire names those translations produce.
+                // The validator's allow-set must reflect those names
+                // so referencing `{user_id}` in op text — where
+                // `user_id: Hash(); Mod(...)` is the binding key —
+                // doesn't trip the undeclared-placeholder guard.
+                for name in m.keys() {
+                    sink.insert(name.clone());
                 }
             }
-        };
+        }
+    };
 
     scan_bindings(&workload.bindings, &mut out);
     // Top-level `workload.ops` carry their own `bindings:` blocks
@@ -5029,20 +5023,16 @@ fn collect_polydat_binding_names(
     // inline-rewrite-generated wire name.
     for op in &workload.ops {
         scan_bindings(&op.bindings, &mut out);
+        out.extend(crate::source_reads::of_op(op));
     }
     for phase in workload.phases.values() {
         scan_bindings(&phase.bindings, &mut out);
         for op in &phase.ops {
             scan_bindings(&op.bindings, &mut out);
+            out.extend(crate::source_reads::of_op(op));
         }
     }
 
-    // Runtime mirror: workload-root kernel auto-injects
-    // `input cycle: u64` when no `input` line is declared anywhere.
-    // Surface that injection to the validator.
-    if !any_input_decl {
-        out.insert("cycle".to_string());
-    }
     out
 }
 

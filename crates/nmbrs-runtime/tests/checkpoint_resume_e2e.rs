@@ -62,7 +62,7 @@ phases:
     adapter: stdout
     ops:
       ins:
-        stmt: "INSERT INTO t (id) VALUES ({cycle})"
+        stmt: "INSERT INTO t (id) VALUES ({{cycle}})"
 "#;
     std::fs::write(&workload_path, workload_body).expect("write workload");
 

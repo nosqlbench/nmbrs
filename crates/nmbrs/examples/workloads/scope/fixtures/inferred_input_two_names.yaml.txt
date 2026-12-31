@@ -1,0 +1,15 @@
+# A fixture for inferred_input.yaml: the op's source reads `turn` and
+# `lane`, and nothing declares either. A scope infers one input, the one
+# that takes each op's ordinal, so the workload is refused, naming both.
+
+scenarios:
+  default:
+    - a
+
+phases:
+  a:
+    cycles: 1
+    ops:
+      one:
+        adapter: stdout
+        stmt: "at={{turn + (lane * 1000)}}"

@@ -1,0 +1,68 @@
+#!/usr/bin/env nmbrs
+# inferred_input.yaml — a scope's input is inferred from the polydat
+# source that reads it, under whatever name the source uses
+# (SRD-10 "Names a Scope Reads").
+#
+# This workload declares no `input`. The phase `by_turn` reads `turn`
+# in its bindings and the phase `by_row` reads `row` in an inline
+# expression. Nothing declares either name, so each is the input of
+# the scope that reads it and takes each op's ordinal: 0, 1, 2, …
+# No name is an input by default, and none means more than another:
+# `cycle` would read the same in either place.
+#
+# What infers an input is polydat source: a `bindings:` body, an
+# inline `{{expr}}`, an `if:`. A bare `{name}` in op text is a
+# reference to a name that exists, so beside the source that reads
+# `turn`, `{turn}` is that input.
+#
+# The fixtures beside this file show what is refused:
+#   - a bare `{name}` that nothing declares and no source reads
+#   - a scope whose source reads two names that nothing declares
+#   - a scope that declares two inputs
+#   - under a scope that has an input, a name nothing declares
+# A run supplies one value to a scope's input for each op, so a second
+# input, inferred or declared, would read 0 on every op.
+#
+#   nmbrs run workload=inferred_input.yaml
+
+scenarios:
+  default:
+    - by_turn
+    - by_row
+
+phases:
+  by_turn:
+    cycles: 3
+    bindings: |
+      tenfold := turn * 10
+    ops:
+      show:
+        adapter: stdout
+        stmt: "turn={turn} tenfold={tenfold}"
+
+  by_row:
+    cycles: 3
+    ops:
+      show:
+        adapter: stdout
+        stmt: "row={row} next={{row + 1}}"
+
+#@ case each_scope_infers_the_input_its_source_reads
+#@   run
+#@   expect turn=0 tenfold=0
+#@   expect turn=2 tenfold=20
+#@   expect row=0 next=1
+#@   expect row=2 next=3
+#@   expect 2 completed, 0 failed
+#@ case a_reference_to_no_name_is_refused
+#@   check fixtures/inferred_input_bare_reference.yaml.txt
+#@   expect-fail undeclared placeholder `\{row\}`
+#@ case a_second_inferred_input_is_refused
+#@   check fixtures/inferred_input_two_names.yaml.txt
+#@   expect-fail its source reads `lane` and `turn`, which nothing declares
+#@ case a_second_declared_input_is_refused
+#@   check fixtures/inferred_input_two_declared.yaml.txt
+#@   expect-fail it declares the inputs `turn` and `lane`
+#@ case a_name_is_not_inferred_under_a_scope_that_has_an_input
+#@   check fixtures/inferred_input_under_declared.yaml.txt
+#@   expect-fail `lane` read by

@@ -66,8 +66,9 @@ node output. Three patterns, all interchangeable from the
 workload's side:
 
 - **Input**. An external value the runner pushes on every
-  cycle (e.g. `cycle`). Declared via `input ...: u64` and
-  wired via `{input:name}`.
+  cycle: the op's ordinal, under the name the scope's input has.
+  Declared via `input ...: u64`, or inferred (§"Names a Scope
+  Reads"), and wired via `{input:name}`.
 - **Binding output**. A named Polydat expression compiled into the
   kernel (e.g. `dim := vector_dim("example")`). Read
   via `{bind:name}` or `{name}`.
@@ -222,16 +223,49 @@ that nothing declares, as `u64` coordinates in name order (polydat
 for that shape only). A predicate (a stop condition) only reads its
 scope's names and takes no coordinates, and strict mode infers none.
 
-**Open (2026-12-30): the workload root's default coordinate.** A
-workload root whose source declares no `input` is given one by nmbrs,
-`input cycle: u64` (`bindings.rs`, mirrored by the load-time
-placeholder check in `runner.rs`), so every scope beneath a workload
-root has a parent with coordinates and the inference above is not
-reached there. That default is the one place this path gives a wire
-name a meaning in code that no other name has: with nothing declared,
-an op reads `{cycle}` and is refused `{turn}`. Whether the default
-stays, and what an op placeholder that nothing declares means without
-it, is not decided here.
+**No name is an input by default** (amendment 2026-12-31, closing the
+note of 2026-12-30 that stood here). Until this amendment a workload
+root whose source declared no `input` was given `input cycle: u64` by
+nmbrs, so with nothing declared an op read `{cycle}` and was refused
+`{turn}`. That default is removed, with the load-time check that
+mirrored it. The workload root is a scope like any other: built under
+the session's scope, which has no coordinates, it is the first that can
+take them, and it takes the names its own source reads and nothing
+declares. A root that reads none has none, and the first scope beneath
+it whose source reads one takes it. The rule names no wire: the check
+of any passage about inputs is whether it reads the same with `turn`
+written in place of whatever name it uses.
+`scope/inferred_input.yaml` declares no input and reads `turn` in one
+phase and `row` in another; the fixtures beside it are the refusals
+described below.
+
+**What infers an input is polydat source.** A `bindings:` body and an
+inline expression in op text (`{{turn + 1}}`, and `{{turn}}` alone) are
+polydat source, and a name they read that nothing declares is inferred.
+A bare `{name}` in op text is a reference to a name that exists: a
+binding, a declared or inferred input, a param, a `for` variable, a
+capture. One that names nothing is refused when the workload is loaded,
+as a misspelt name is. So `stmt: "row {turn}"` with nothing else in the
+workload is refused, and `stmt: "row {{turn}}"`, or the same op beside
+`bindings: "input turn: u64"`, runs.
+
+**A scope has at most one input of its own.** nmbrs supplies one value
+to a scope's coordinates for each op, the op's ordinal. polydat's rule
+at the host boundary is that a host which does not supply an inferred
+slot gets a reported mismatch and never a default (polydat_grammar.md
+§4), and a second input is a slot nmbrs does not supply: left alone it
+would read 0 on every op. A scope whose source reads two or more names
+that nothing declares is therefore refused when it is built, naming
+them, and its author declares the one that is the input and binds or
+corrects the rest. A scope whose source declares two or more inputs
+(`input (turn: u64, lane: u64)`) is refused the same way, for the same
+reason: the second is bound, or declared `extern` where something else
+writes it. Sibling ops under a phase that has no input are scopes of
+their own, so each may infer its own input, under its own name, and
+each takes the op's ordinal.
+
+**Strict mode infers nothing** (SRD-15 §"Input Declaration"): every
+input is declared.
 
 ---
 
@@ -265,7 +299,7 @@ through its projections (`ordinal`, `partitions`, and `cursor` for one
 declared `over` a partition); its bare name is not a value (amendment
 2026-12-15, polydat 0.15). Through polydat 0.14 a bare `base` compiled
 to a separately inferred `u64` input, not the cursor, so it read
-whatever coordinate the runtime put — the cycle — and ignored any
+whatever coordinate the runtime put — the op's ordinal — and ignored any
 partition the cursor was narrowed to; 0.15 refuses it as an unknown
 wire.
 Accessor functions like `vector_at` use that ordinal to look up

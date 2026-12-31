@@ -194,8 +194,11 @@ pub(super) fn check_params_and_placeholders(
                  add to the `params:` block, or check for a typo. Recognised \
                  sources for `{{name}}` placeholders: workload `params:`, \
                  runner/adapter built-ins, scenario-tree iter-vars from \
-                 `for_each:`/`for_combinations:`, and wire names from Polydat \
-                 `bindings:`.",
+                 `for_each:`/`for_combinations:`, and the names Polydat \
+                 `bindings:` declare or read. A `{{name}}` refers to a name \
+                 that exists; for an input that nothing declares, write it as \
+                 an expression (`{{{{name}}}}`) or declare it in `bindings:` \
+                 (`input name: u64`).",
                 plural = if undeclared.len() == 1 { "" } else { "s" },
                 names = undeclared
                     .iter()

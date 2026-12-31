@@ -61,7 +61,7 @@ async fn concurrent_executions_capture_their_own_output_and_pass_their_checks() 
     let specs: Vec<ExecutionSpec> = (0..n)
         .map(|i| ExecutionSpec {
             args: vec![
-                format!("op=ex{i}-{{cycle}}"),
+                format!("op=ex{i}-{{{{cycle}}}}"),
                 "cycles=3".into(),
                 "adapter=stdout".into(),
             ],

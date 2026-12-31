@@ -26,14 +26,14 @@ phases:
     rate: 30
     ops:
       one:
-        stmt: "a {cycle}"
+        stmt: "a {{cycle}}"
   b:
     adapter: stdout
     cycles: 60
     rate: 60
     ops:
       one:
-        stmt: "b {cycle}"
+        stmt: "b {{cycle}}"
 report:
   document:
     title: "Report for {shown_name}"

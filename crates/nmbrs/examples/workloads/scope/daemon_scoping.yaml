@@ -116,7 +116,7 @@ phases:
     cycles: 10
     ops:
       write:
-        stmt: "INSERT INTO demo (id) VALUES ({cycle});"
+        stmt: "INSERT INTO demo (id) VALUES ({{cycle}});"
 
   compact:
     adapter: testkit

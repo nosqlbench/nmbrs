@@ -1,0 +1,16 @@
+# A fixture for inferred_input.yaml: `{row}` is a reference, and nothing
+# declares `row` and no polydat source reads it, so it names nothing and
+# the workload is refused. `{{row}}` is the expression form, which reads
+# `row` as the op's input.
+
+scenarios:
+  default:
+    - a
+
+phases:
+  a:
+    cycles: 1
+    ops:
+      one:
+        adapter: stdout
+        stmt: "row={row}"

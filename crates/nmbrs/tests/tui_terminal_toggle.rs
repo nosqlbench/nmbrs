@@ -48,7 +48,7 @@ fn slow_stdout_workload() -> (TempDir, PathBuf) {
         r#"ops:
   hello:
     rate: 10
-    raw: "tick={cycle}"
+    raw: "tick={{cycle}}"
 "#,
     )
     .expect("write workload yaml");
@@ -67,7 +67,7 @@ fn paced_silent_workload() -> (TempDir, PathBuf) {
         &yaml_path,
         r#"ops:
   hello:
-    raw: "tick={cycle}"
+    raw: "tick={{cycle}}"
     rate: "5/s"
 "#,
     )

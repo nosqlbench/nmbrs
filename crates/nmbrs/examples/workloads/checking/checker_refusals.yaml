@@ -33,7 +33,7 @@ phases:
     cycles: 3
     ops:
       one:
-        stmt: "checked {cycle}"
+        stmt: "checked {{cycle}}"
 
 # This workload runs, like any example.
 #@ case the_workload_itself_runs
