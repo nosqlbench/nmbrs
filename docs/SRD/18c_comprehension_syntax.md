@@ -340,7 +340,23 @@ way polydat's own `for` statement does:
   itself and is not evaluated this way.
 
 The error is the scenario node's, with its YAML location, like
-every other refusal of the comprehension.
+every other refusal of the comprehension. The location is the line
+of the node's own clause: the loader keeps each iteration node's
+clause as the file has it, and the clause is looked for in the
+scenario the node is in before the rest of the file, so a clause two
+scenarios share is found in the one that failed.
+
+### A clause that does not parse is refused at load (amendment 2026-12-31, implemented)
+
+A `for:` / `for_each:` clause, or a `for_combinations:` entry, that
+does not parse makes no scenario node. The workload is refused when
+it is loaded, in every mode, with the clause and why it does not
+parse. Running the rest would be a run without the phases under that
+node. The refusal comes before any check that reads the scenario
+tree (declared and referenced params, phase names), since a tree
+with a node missing would be checked as something the author did not
+write: the error read would be that check's, for a name the missing
+node would have bound.
 
 ---
 

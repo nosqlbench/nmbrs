@@ -1894,25 +1894,6 @@ async fn run_execution(
         }
     }
 
-    // "Never Ignore Silently" — scenario-parse errors are
-    // ALWAYS fatal regardless of strict mode. The parser used
-    // to silently drop unknown scenario-node keys (e.g.
-    // `iterate:` misspellings, stray `phases:` siblings),
-    // which led to downstream "phase 'iterate' not found"
-    // confusion masking the real bug. The parser now collects
-    // every malformed-node case here and we refuse to dispatch.
-    if !workload.scenario_parse_errors.is_empty() {
-        return Err(format!(
-            "scenario parse error{plural} — workload is malformed:\n  - {msgs}",
-            plural = if workload.scenario_parse_errors.len() == 1 {
-                ""
-            } else {
-                "s"
-            },
-            msgs = workload.scenario_parse_errors.join("\n  - "),
-        ));
-    }
-
     // SRD-46 + SRD-15: surface report-block warnings collected
     // by the parser. Strict mode promotes to a hard error so a
     // workload with `defaults`-collisions or empty groups can't

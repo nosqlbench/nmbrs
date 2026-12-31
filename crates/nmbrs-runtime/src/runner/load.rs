@@ -7,7 +7,7 @@
 use super::*;
 
 mod checks;
-use checks::check_params_and_placeholders;
+use checks::{check_params_and_placeholders, refuse_malformed_scenarios};
 
 /// One execution's workload and the settings read from its arguments:
 /// everything a run knows before it touches its session.
@@ -396,6 +396,11 @@ pub(super) fn load_execution(args: &[String]) -> Result<LoadedExecution, String>
             crate::phase_errors::FORCED_RETRY_RULE
         );
     }
+
+    // Before any check that reads the scenario tree: a node the
+    // parser could not make is missing from it, and what a later
+    // check says of the tree would be said of the wrong one.
+    refuse_malformed_scenarios(&workload)?;
 
     check_params_and_placeholders(
         &args,

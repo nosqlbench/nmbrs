@@ -7,6 +7,28 @@
 
 use super::super::*;
 
+/// Refuse a workload whose scenarios the parser could not make whole.
+///
+/// The parser collects every scenario node it cannot make: an unknown
+/// node key, an iteration clause that does not parse. Such a node is
+/// missing from the tree, so a run of the rest would be without the
+/// phases under it, and what a later check says of the tree ("phase
+/// not found", "undeclared placeholder") would hide the cause. These
+/// are refused in every mode, before any check that reads the tree.
+pub(super) fn refuse_malformed_scenarios(
+    workload: &nmbrs_workload::model::Workload,
+) -> Result<(), String> {
+    let errors = &workload.scenario_parse_errors;
+    if errors.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "scenario parse error{plural} — workload is malformed:\n  - {msgs}",
+        plural = if errors.len() == 1 { "" } else { "s" },
+        msgs = errors.join("\n  - "),
+    ))
+}
+
 /// Check the command line's params against what the runner, the adapters
 /// and the workload accept, and the workload's `{name}` placeholders
 /// against what can supply them. Reads only the text and the arguments,

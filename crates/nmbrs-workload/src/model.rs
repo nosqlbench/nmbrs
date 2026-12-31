@@ -1855,6 +1855,13 @@ pub enum ScenarioNode {
         /// node attach to its rows.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         anchor: Option<String>,
+        /// The iteration clause as the workload's text has it: the
+        /// `for:` string, the first entry of a list of them, or the
+        /// first source of a map. An error from this node is located
+        /// in the file by this text, and it has no other use. Empty
+        /// where the node was not read from text.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        clause: String,
     },
     /// Execute children while condition is true (test after).
     DoWhile {

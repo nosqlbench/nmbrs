@@ -695,15 +695,14 @@ fn parse_scenarios(
     scenarios
 }
 
-/// Wrapper around the legacy `parse_scenario_nodes` that
-/// accumulates `unknown-key` errors against a per-call sink.
-/// Used by `parse_scenarios` so the top-level builder can
-/// inspect the result and refuse to dispatch a malformed
-/// workload (per "Never Ignore Silently"). The legacy
-/// non-erroring shape is still exposed for the in-file
-/// recursive callers that pre-date the error contract;
-/// those paths quietly drop the unknown-key information,
-/// but the top-level entry now sees it.
+/// Wrapper around `parse_scenario_nodes` that accumulates
+/// `unknown-key` errors against a per-call sink. Used by
+/// `parse_scenarios` so the top-level builder can inspect the
+/// result and refuse to dispatch a malformed workload (per
+/// "Never Ignore Silently"). `parse_scenario_nodes` puts its own
+/// fatal errors in the same sink: an iteration clause that does
+/// not parse. Its recursive calls do not make the unknown-key
+/// check, which is made here for a scenario's own nodes.
 fn parse_scenario_nodes_with_errors(
     val: &JVal,
     scenario_name: &str,
@@ -717,7 +716,7 @@ fn parse_scenario_nodes_with_errors(
             .collect(),
         JVal::Object(obj) => {
             if has_recognised_scenario_key(obj) {
-                return parse_scenario_nodes(val, params);
+                return parse_scenario_nodes(val, params, errors);
             }
             // No recognized scenario-node key. Two legitimate
             // shapes can land here:
@@ -759,9 +758,9 @@ fn parse_scenario_nodes_with_errors(
             }
             // All values are strings — legacy command-string
             // form. Route through the legacy catch-all.
-            parse_scenario_nodes(val, params)
+            parse_scenario_nodes(val, params, errors)
         }
-        _ => parse_scenario_nodes(val, params),
+        _ => parse_scenario_nodes(val, params, errors),
     }
 }
 
@@ -840,17 +839,21 @@ fn parse_continue_if(val: Option<&JVal>) -> Option<ContinueIfSpec> {
 
 /// `params` are the workload's params as written, which a `set:` node's
 /// values are coerced to.
-fn parse_scenario_nodes(val: &JVal, params: &HashMap<String, String>) -> Vec<ScenarioNode> {
+fn parse_scenario_nodes(
+    val: &JVal,
+    params: &HashMap<String, String>,
+    errors: &mut Vec<String>,
+) -> Vec<ScenarioNode> {
     match val {
         JVal::String(s) => vec![ScenarioNode::Phase(s.clone())],
         JVal::Array(arr) => arr
             .iter()
-            .flat_map(|item| parse_scenario_nodes(item, params))
+            .flat_map(|item| parse_scenario_nodes(item, params, errors))
             .collect(),
         JVal::Object(obj) => {
             let children = obj
                 .get("phases")
-                .map(|phases| parse_scenario_nodes(phases, params))
+                .map(|phases| parse_scenario_nodes(phases, params, errors))
                 .unwrap_or_default();
             let counter = obj
                 .get("counter")
@@ -864,6 +867,16 @@ fn parse_scenario_nodes(val: &JVal, params: &HashMap<String, String>) -> Vec<Sce
             // appear, `for_each` wins so misconfigured workloads
             // don't silently change shape.
             if let Some(for_each_val) = obj.get("for_each").or_else(|| obj.get("for")) {
+                // The clause as the file has it, by which an error from
+                // the node is located.
+                let clause: String = match for_each_val {
+                    JVal::String(spec) => Some(spec.as_str()),
+                    JVal::Array(arr) => arr.iter().find_map(|item| item.as_str()),
+                    JVal::Object(map) => map.values().find_map(|source| source.as_str()),
+                    _ => None,
+                }
+                .unwrap_or_default()
+                .to_string();
                 // for_each supports three YAML shapes (string,
                 // array, object) that collapse into one of three
                 // semantic variants (Cartesian / Union / single-
@@ -949,9 +962,14 @@ fn parse_scenario_nodes(val: &JVal, params: &HashMap<String, String>) -> Vec<Sce
                                     .get("anchor")
                                     .and_then(|v| v.as_str())
                                     .map(String::from),
+                                clause,
                             }],
+                            // A clause that does not parse is the
+                            // workload's error. Leaving the node out
+                            // would run the rest without the phases
+                            // under it.
                             Err(e) => {
-                                eprintln!("warning: comprehension: {e}");
+                                errors.push(format!("iteration `for`: {e}"));
                                 vec![]
                             }
                         }
@@ -995,7 +1013,7 @@ fn parse_scenario_nodes(val: &JVal, params: &HashMap<String, String>) -> Vec<Sce
                                 // routes through the standard parse
                                 // path so list entries can be
                                 // heterogeneous.
-                                _ => parse_scenario_nodes(item, params),
+                                _ => parse_scenario_nodes(item, params, errors),
                             }
                         })
                         .collect(),
@@ -1014,7 +1032,7 @@ fn parse_scenario_nodes(val: &JVal, params: &HashMap<String, String>) -> Vec<Sce
                 // Cartesian via the name-repetition detection rule
                 // — same semantics as the legacy direct
                 // `Comprehension::cartesian(...)` path.
-                let specs = parse_combination_specs(combo_val);
+                let specs = parse_combination_specs(combo_val, errors);
                 let inline = specs
                     .iter()
                     .map(|(v, e)| format!("{v} in {e}"))
@@ -1031,9 +1049,13 @@ fn parse_scenario_nodes(val: &JVal, params: &HashMap<String, String>) -> Vec<Sce
                         children,
                         continue_if: parse_continue_if(obj.get("continue_if")),
                         anchor: obj.get("anchor").and_then(|v| v.as_str()).map(String::from),
+                        clause: specs
+                            .first()
+                            .map(|(_, source)| source.clone())
+                            .unwrap_or_default(),
                     }],
                     Err(e) => {
-                        eprintln!("warning: for_combinations: {e}");
+                        errors.push(format!("`for_combinations`: {e}"));
                         vec![]
                     }
                 }
@@ -1266,11 +1288,13 @@ pub fn resolve_scenario_includes(
                 children,
                 continue_if,
                 anchor,
+                clause,
             } => Ok(ScenarioNode::Comprehension {
                 comprehension: comprehension.clone(),
                 children: resolve_nodes(children, input, out, stack)?,
                 continue_if: continue_if.clone(),
                 anchor: anchor.clone(),
+                clause: clause.clone(),
             }),
             ScenarioNode::DoWhile {
                 condition,
@@ -1332,7 +1356,12 @@ pub fn resolve_scenario_includes(
 /// ```yaml
 /// for_combinations: "profile in profiles, k in {k_values}"
 /// ```
-fn parse_combination_specs(val: &JVal) -> Vec<(String, String)> {
+// TODO(SRD-18c): the construction model declares `for_combinations` as
+// a map only (`construction.rs`), so the list and inline arms below are
+// not reached through `parse_workload`, while this doc comment and a
+// table in SRD-18 still show the inline form. One of the two is to go:
+// the forms from here and the specs, or the limit from the model.
+fn parse_combination_specs(val: &JVal, errors: &mut Vec<String>) -> Vec<(String, String)> {
     match val {
         // Map form: { "profile": "expr", "k": "expr" }
         JVal::Object(map) => map
@@ -1347,16 +1376,16 @@ fn parse_combination_specs(val: &JVal) -> Vec<(String, String)> {
             .iter()
             .filter_map(|item| {
                 let s = item.as_str()?;
-                clause_pairs_of(s)
+                clause_pairs_of(s, errors)
             })
             .flatten()
             .collect(),
         // Inline form: "profile in expr, k in expr"
         // Split on commas that are NOT inside parentheses (respects
         // function calls like `matching_profiles('{dataset}', '{prefix}')`).
-        JVal::String(s) => clause_pairs_of(s).unwrap_or_default(),
+        JVal::String(s) => clause_pairs_of(s, errors).unwrap_or_default(),
         _ => {
-            eprintln!("warning: for_combinations value must be a map, list, or string");
+            errors.push("`for_combinations` must be a map, a list or a string".to_string());
             Vec::new()
         }
     }
@@ -1364,37 +1393,45 @@ fn parse_combination_specs(val: &JVal) -> Vec<(String, String)> {
 
 /// Parse clause text (`"var in expr"`, or a comma-separated list of
 /// them) through polydat's spec entry and read the `(var, expr)` pairs
-/// back off the algebra, warning and yielding `None` on a parse error.
-fn clause_pairs_of(text: &str) -> Option<Vec<(String, String)>> {
+/// back off the algebra. A parse error is put in `errors`, the
+/// workload's fatal scenario errors, and yields `None`.
+fn clause_pairs_of(text: &str, errors: &mut Vec<String>) -> Option<Vec<(String, String)>> {
     match parse_inline(text) {
         Ok(comp) => {
             let mut pairs = Vec::new();
-            collect_clause_pairs(&comp, &mut pairs);
+            collect_clause_pairs(&comp, &mut pairs, errors);
             Some(pairs)
         }
         Err(e) => {
-            eprintln!("warning: for_combinations: {e}");
+            errors.push(format!("`for_combinations`: {e}"));
             None
         }
     }
 }
 
-/// Every leaf clause of `c`, in order, as `(var, source text)`.
-fn collect_clause_pairs(c: &Comprehension, out: &mut Vec<(String, String)>) {
+/// Every leaf clause of `c`, in order, as `(var, source text)`. A
+/// clause with no text form is put in `errors`.
+fn collect_clause_pairs(
+    c: &Comprehension,
+    out: &mut Vec<(String, String)>,
+    errors: &mut Vec<String>,
+) {
     match c {
         Comprehension::Clause { name, source } => match source.to_text() {
             Some(text) => out.push((name.clone(), text)),
-            None => eprintln!("warning: for_combinations: clause '{name}' has no text form"),
+            None => errors.push(format!(
+                "`for_combinations`: clause '{name}' has no text form"
+            )),
         },
         Comprehension::Cartesian { children }
         | Comprehension::Zip { children, .. }
         | Comprehension::Union { children } => {
             for child in children {
-                collect_clause_pairs(child, out);
+                collect_clause_pairs(child, out, errors);
             }
         }
         Comprehension::Filter { child, .. } | Comprehension::Order { child, .. } => {
-            collect_clause_pairs(child, out);
+            collect_clause_pairs(child, out, errors);
         }
     }
 }

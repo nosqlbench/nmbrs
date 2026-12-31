@@ -1333,6 +1333,7 @@ mod tests {
             children,
             continue_if: None,
             anchor: None,
+            clause: String::new(),
         }
     }
 

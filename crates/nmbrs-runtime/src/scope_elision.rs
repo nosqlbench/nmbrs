@@ -331,6 +331,7 @@ mod tests {
                 comprehension: comp,
                 children: vec![ScenarioNode::Phase("p".into())],
                 continue_if: None,
+                clause: String::new(),
             }],
         );
         mark_with(&mut tree, &BindingsDef::default(), &HashMap::new(), &phases);

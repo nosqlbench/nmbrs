@@ -393,13 +393,9 @@ impl WorkloadSource {
     /// text and return its 1-indexed (line, column). Returns
     /// `None` if `needle` doesn't appear (e.g. it was
     /// dynamically constructed and isn't a substring of the
-    /// authored YAML).
+    /// authored YAML), and for an empty needle.
     pub fn locate(&self, needle: &str) -> Option<(usize, usize)> {
-        let idx = self.text.find(needle)?;
-        let prefix = &self.text[..idx];
-        let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
-        let col = prefix.rfind('\n').map(|nl| idx - nl).unwrap_or(idx + 1);
-        Some((line, col))
+        crate::source_locate::locate(&self.text, needle)
     }
 }
 
@@ -418,7 +414,23 @@ pub(crate) fn enrich_with_yaml_location(ctx: &ExecCtx, needle: &str, err: String
     if err.starts_with(&format!("{}:", src.path)) {
         return err;
     }
-    let Some((line, col)) = src.locate(needle) else {
+    // The same text can be in the file more than once (two scenarios
+    // with one `for:` clause), so it is looked for first in the block
+    // of the scenario the walk is in: the innermost one on the path.
+    let scenario = ctx
+        .scene_tree_path
+        .iter()
+        .rev()
+        .find_map(|segment| match segment {
+            crate::checkpoint::PathSegment::Scenario(name)
+            | crate::checkpoint::PathSegment::ScenarioInclude(name) => Some(name.as_str()),
+            _ => None,
+        });
+    let found = match scenario {
+        Some(name) => crate::source_locate::locate_in_scenario(&src.text, name, needle),
+        None => src.locate(needle),
+    };
+    let Some((line, col)) = found else {
         return err;
     };
     format!("{}:{line}:{col}: {err}", src.path)
@@ -1885,6 +1897,7 @@ fn execute_node<'a>(
                 children,
                 continue_if,
                 anchor: _,
+                clause,
             } => {
                 let label = crate::scope_tree::ScopeKind::Comprehension {
                     comprehension: comprehension.clone(),
@@ -1934,14 +1947,12 @@ fn execute_node<'a>(
                 // applied to a Union samples across the union
                 // as a whole (PR 9c-4 spec amendment).
                 let coord_names = comprehension.coordinate_names();
-                // TODO: the iteration node keeps no position in the
-                // workload file, so an error from it is located by the
-                // first place its first variable's name appears in the
-                // text. For a short name that is some earlier word, and
-                // the line reported is then wrong. Keeping the clause's
-                // text on the node (as a phase's `for_each` does) would
-                // locate it.
-                let needle = coord_names.first().cloned().unwrap_or_default();
+                // An error from this node is located in the file by the
+                // clause's own text, as a phase's `for_each` is. A node
+                // that was not read from text has none, and its error
+                // is given no line: the name of a variable would be
+                // found at whichever earlier word contains it.
+                let needle = clause.clone();
                 let steps = match runtime_iterate(
                     ctx,
                     &canonical,
