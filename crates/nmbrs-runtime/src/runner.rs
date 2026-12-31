@@ -937,8 +937,8 @@ fn build_session_metrics(
         sched_builder = sched_builder.add_reporter(interval, BoxedReporter(reporter));
     }
 
-    let scheduler = sched_builder.build(Box::new(move || {
-        nmbrs_metrics::component::capture_tree(&session_for_capture, base_interval)
+    let scheduler = sched_builder.build(Box::new(move |deliver| {
+        nmbrs_metrics::component::capture_tree(&session_for_capture, base_interval, deliver)
     }));
     let stop_handle = Arc::new(scheduler.start());
 

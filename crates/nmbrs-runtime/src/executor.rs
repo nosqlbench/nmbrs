@@ -7058,10 +7058,17 @@ async fn run_phase_inner(
         _ => None,
     };
     {
-        let mut final_delta = phase_component
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .capture_delta_auto(std::time::Duration::from_secs(1));
+        // The phase's component is stopped before its last capture is
+        // taken (SRD-42 §"Captures of a component arrive in the order
+        // they were taken"). A scheduler tick that is capturing it has
+        // handed that capture on by the time the stop is made, and a
+        // later tick passes a stopped component by, so the capture
+        // below reaches the cadence reporter after every other of this
+        // phase and is the last sample its series holds.
+        let mut final_delta = nmbrs_metrics::component::stop_and_capture(
+            &phase_component,
+            std::time::Duration::from_secs(1),
+        );
         // SRD-40b §11 / SRD-42 §"Component lifecycle: scope_close
         // flush" — this delta is the phase's last-tick contribution
         // before teardown. Mark it partial so the cadence stream
@@ -7115,12 +7122,6 @@ async fn run_phase_inner(
         }
 
         ctx.cadence_reporter.close_path(&labels);
-    }
-
-    // Transition to Stopped
-    {
-        let mut pc = phase_component.write().unwrap_or_else(|e| e.into_inner());
-        pc.set_state(ComponentState::Stopped);
     }
 
     let phase_duration = phase_start.elapsed().as_secs_f64();

@@ -728,30 +728,43 @@ fn strip_name_label(labels: &Labels) -> Labels {
 /// Components with no registered instruments still close the path so
 /// any in-flight prebuffer at that label set (e.g. ingests routed via
 /// a sibling layer) flushes through the cascade.
+///
+/// The component is stopped before its last capture is taken, so that
+/// capture is the last the reporter is given of it (SRD-42 §"Captures
+/// of a component arrive in the order they were taken").
 pub fn scope_close(
     component: &Arc<RwLock<Component>>,
     cadence_reporter: &crate::cadence_reporter::CadenceReporter,
     interval: Duration,
 ) {
-    // Read-capture the delta first, then take a write guard to
-    // transition state. Read guard is released between the two so
-    // the write doesn't deadlock.
     let (labels, delta) = {
-        let g = component.read().unwrap_or_else(|e| e.into_inner());
+        let mut g = component.write().unwrap_or_else(|e| e.into_inner());
         if g.state != ComponentState::Running {
             return;
         }
+        g.set_state(ComponentState::Stopped);
         let delta = g.capture_delta(interval);
         (g.effective_labels.clone(), delta)
     };
 
     cadence_reporter.scope_close(&labels, delta);
+}
 
-    // Transition to Stopped so a subsequent capture pass skips this
-    // component (capture_tree only walks Running) and a second
-    // scope_close call is a no-op.
+/// Stop a component and take its last capture, stamped with the time
+/// since its previous one ([`Component::capture_delta_auto`]).
+///
+/// The component is stopped first, under its write guard. That guard
+/// waits out a [`capture_tree`] visit of this component that is under
+/// way, and such a visit hands its capture on before it lets go of the
+/// component. A visit that comes later passes a stopped component by.
+/// So what this returns is the component's last capture, and every
+/// earlier capture of it has already been handed on: the caller hands
+/// this one on after them (SRD-42 §"Captures of a component arrive in
+/// the order they were taken").
+pub fn stop_and_capture(component: &Arc<RwLock<Component>>, fallback: Duration) -> MetricSet {
     let mut g = component.write().unwrap_or_else(|e| e.into_inner());
-    g.state = ComponentState::Stopped;
+    g.set_state(ComponentState::Stopped);
+    g.capture_delta_auto(fallback)
 }
 
 // =========================================================================
@@ -986,15 +999,29 @@ pub fn detach(parent: &Arc<RwLock<Component>>, child: &Arc<RwLock<Component>>) {
 ///
 /// Returns one `(effective_labels, snapshot)` pair per captured
 /// component. Draining semantics — used by the scheduler tick.
-pub fn capture_tree(root: &Arc<RwLock<Component>>, interval: Duration) -> Vec<(Labels, MetricSet)> {
+///
+/// Each capture is given to `deliver` as it is taken, before the walk
+/// lets go of the component it was taken from. A component's teardown
+/// takes that component's write guard to stop it before its own last
+/// capture ([`stop_and_capture`]), so no teardown comes between a
+/// capture here and its delivery: whoever `deliver` hands captures to
+/// receives a component's captures in the order they were taken, its
+/// last one last. `deliver` must not block and must take no component's
+/// lock.
+pub fn capture_tree(
+    root: &Arc<RwLock<Component>>,
+    interval: Duration,
+    deliver: &mut dyn FnMut(&Labels, &MetricSet),
+) -> Vec<(Labels, MetricSet)> {
     let mut results = Vec::new();
-    capture_recursive(root, interval, &mut results);
+    capture_recursive(root, interval, deliver, &mut results);
     results
 }
 
 fn capture_recursive(
     node: &Arc<RwLock<Component>>,
     interval: Duration,
+    deliver: &mut dyn FnMut(&Labels, &MetricSet),
     results: &mut Vec<(Labels, MetricSet)>,
 ) {
     // Take a read guard, snapshot the values we need, drop the
@@ -1007,6 +1034,7 @@ fn capture_recursive(
     if state == ComponentState::Running {
         let snapshot = guard.capture_delta(interval);
         if !snapshot.is_empty() {
+            deliver(&effective_labels, &snapshot);
             results.push((effective_labels.clone(), snapshot));
         }
         // Reified control gauges — one per declared control that
@@ -1016,13 +1044,14 @@ fn capture_recursive(
             .controls
             .snapshot_gauges(&effective_labels, Instant::now());
         if !control_gauges.is_empty() {
+            deliver(&effective_labels, &control_gauges);
             results.push((effective_labels, control_gauges));
         }
     }
 
     drop(guard);
     for child in &children {
-        capture_recursive(child, interval, results);
+        capture_recursive(child, interval, deliver, results);
     }
 }
 
@@ -1280,7 +1309,7 @@ mod tests {
             install_counter(&mut c, "test_counter", 99);
         }
 
-        let captured = capture_tree(&root, Duration::from_secs(1));
+        let captured = capture_tree(&root, Duration::from_secs(1), &mut |_, _| {});
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].0.get("phase"), Some("load"));
     }
@@ -1307,7 +1336,7 @@ mod tests {
             install_counter(&mut p, "test_counter", 10);
         }
 
-        let captured = capture_tree(&root, Duration::from_secs(1));
+        let captured = capture_tree(&root, Duration::from_secs(1), &mut |_, _| {});
         assert_eq!(captured.len(), 1);
         let eff = &captured[0].0;
         assert_eq!(eff.get("session"), Some("s1"));
@@ -1565,7 +1594,7 @@ mod tests {
             .await
             .unwrap();
 
-        let captured = capture_tree(&root, Duration::from_secs(1));
+        let captured = capture_tree(&root, Duration::from_secs(1), &mut |_, _| {});
         let mut found_value: Option<f64> = None;
         for (labels, set) in &captured {
             if labels.get("phase") != Some("rampup") {

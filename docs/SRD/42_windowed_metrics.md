@@ -802,6 +802,38 @@ instruments' data lives in the stream; future window
 aggregations include the partial-annotated samples
 transparently.
 
+### Captures of a component arrive in the order they were taken
+
+A component is captured from two places: the scheduler's tick,
+which walks every running component, and the component's own
+teardown, which takes its last capture. Both hand what they
+captured to the cadence reporter. The reporter receives one
+component's captures in the order they were taken, and the
+teardown's capture last:
+
+- **A tick hands each capture on as it takes it**, before its
+  walk lets go of the component the capture came from
+  (`component::capture_tree` and its `deliver`). It does not
+  hold captures back to hand on after the walk.
+- **A teardown stops the component before it takes the last
+  capture** (`component::stop_and_capture`). Stopping takes the
+  component's write guard, which waits for a tick that is
+  capturing it to hand that capture on. A tick that comes later
+  passes a stopped component by.
+
+So nothing of a component reaches the reporter after its last
+capture, and the path's `scope_close` is its final window.
+
+Without this, a tick's capture could be handed on after the
+teardown's, which was taken later. The reporter had by then
+closed the path, so it published the older capture as a window
+of its own, after the final one. A cumulative counter's last
+stored sample was then lower than the one before it (three
+cycles, then two), and a reader of the last sample saw a phase
+that had lost a cycle. It showed only on a busy host, where a
+tick was held up between its capture and its hand-off
+(`tests/capture_order.rs`).
+
 ---
 
 ## Snapshot data model — OpenMetrics-aligned

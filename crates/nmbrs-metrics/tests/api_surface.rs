@@ -626,14 +626,14 @@ async fn capture_tree_visits_only_running_components() {
         p.set_state(ComponentState::Stopped);
         install_test_counter(&mut p, "ops", 1);
     }
-    let captured = capture_tree(&root, Duration::from_secs(1));
+    let captured = capture_tree(&root, Duration::from_secs(1), &mut |_, _| {});
     assert_eq!(captured.len(), 0);
 
     {
         let mut p = phase.write().unwrap();
         p.set_state(ComponentState::Running);
     }
-    let captured = capture_tree(&root, Duration::from_secs(1));
+    let captured = capture_tree(&root, Duration::from_secs(1), &mut |_, _| {});
     assert_eq!(captured.len(), 1);
 }
 
@@ -661,10 +661,12 @@ async fn scheduler_feeds_cadence_reporter_and_delivers_to_external_reporter() {
         .base_interval(Duration::from_millis(100))
         .with_cadence_reporter(cr.clone())
         .add_reporter(Duration::from_millis(100), CountingReporter { count: ec })
-        .build(Box::new(move || {
+        .build(Box::new(move |deliver| {
             let mut s = MetricSet::new(Duration::from_millis(100));
             s.insert_counter("ops", Labels::default(), 1, Instant::now());
-            vec![(Labels::of("phase", "x"), s)]
+            let labels = Labels::of("phase", "x");
+            deliver(&labels, &s);
+            vec![(labels, s)]
         }));
 
     let stop = handle.start();

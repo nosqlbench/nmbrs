@@ -44,7 +44,17 @@ pub trait Reporter: Send + 'static {
 ///
 /// Returns one `(effective_labels, delta_snapshot)` per RUNNING
 /// component that has instruments with data.
-pub type CaptureFunc = Box<dyn Fn() -> Vec<(Labels, MetricSet)> + Send>;
+///
+/// It is given what takes each capture for the cadence reporter, and
+/// calls that with a capture before a later capture of the same
+/// component can be taken or handed on anywhere else
+/// ([`crate::component::capture_tree`] does). That is what keeps a
+/// component's captures in order at the reporter (SRD-42 §"Captures of
+/// a component arrive in the order they were taken"): a capture kept
+/// back and handed on after the walk could be passed by the
+/// component's last one.
+pub type CaptureFunc =
+    Box<dyn Fn(&mut dyn FnMut(&Labels, &MetricSet)) -> Vec<(Labels, MetricSet)> + Send>;
 
 /// A node in the schedule tree that accumulates and coalesces snapshots.
 struct ScheduleNode {
@@ -393,18 +403,17 @@ impl SchedulerHandle {
                         let _ = io_tx.send(snapshot);
                     }
 
-                    // Capture per-component deltas from the tree.
-                    let component_snapshots = (capture)();
-
-                    // Feed each per-component delta into the cadence reporter
-                    // (single writer of windowed snapshots — a non-blocking
-                    // crossbeam send, kept on the timing thread as part of
-                    // capture).
-                    if let Some(ref cr) = cadence_reporter {
-                        for (labels, snapshot) in &component_snapshots {
+                    // Capture per-component deltas from the tree. Each is
+                    // fed into the cadence reporter (single writer of windowed
+                    // snapshots) as it is taken: a non-blocking crossbeam
+                    // send, made before the capture walk lets go of the
+                    // component, so a component's last capture at its
+                    // teardown cannot reach the reporter ahead of this one.
+                    let component_snapshots = (capture)(&mut |labels, snapshot| {
+                        if let Some(ref cr) = cadence_reporter {
                             cr.ingest(labels, snapshot.clone());
                         }
-                    }
+                    });
 
                     // Merge component snapshots into one combined snapshot for
                     // the scheduler-tree reporters (CSV / SQLite / etc.), stamp
@@ -429,12 +438,11 @@ impl SchedulerHandle {
                 // Final capture before shutdown: ensures short-lived phases
                 // that completed between ticks get their data to reporters.
                 {
-                    let component_snapshots = (capture)();
-                    if let Some(ref cr) = cadence_reporter {
-                        for (labels, snapshot) in &component_snapshots {
+                    let component_snapshots = (capture)(&mut |labels, snapshot| {
+                        if let Some(ref cr) = cadence_reporter {
                             cr.ingest(labels, snapshot.clone());
                         }
-                    }
+                    });
                     let all_snapshots: Vec<MetricSet> = component_snapshots
                         .into_iter()
                         .map(|(_, snapshot)| snapshot)
@@ -655,10 +663,22 @@ mod tests {
         }
     }
 
-    fn mock_capture() -> Vec<(Labels, MetricSet)> {
+    /// Hand each capture of a source that keeps no order of its own to
+    /// `deliver`, as a [`CaptureFunc`] must.
+    fn delivered(
+        captures: Vec<(Labels, MetricSet)>,
+        deliver: &mut dyn FnMut(&Labels, &MetricSet),
+    ) -> Vec<(Labels, MetricSet)> {
+        for (labels, snapshot) in &captures {
+            deliver(labels, snapshot);
+        }
+        captures
+    }
+
+    fn mock_capture(deliver: &mut dyn FnMut(&Labels, &MetricSet)) -> Vec<(Labels, MetricSet)> {
         let mut s = MetricSet::new(Duration::from_millis(100));
         s.insert_counter("ops", Labels::default(), 10, Instant::now());
-        vec![(Labels::of("phase", "test"), s)]
+        delivered(vec![(Labels::of("phase", "test"), s)], deliver)
     }
 
     fn empty_snapshot(interval: Duration) -> MetricSet {
@@ -806,11 +826,14 @@ mod tests {
             .base_interval(Duration::from_millis(50))
             .add_reporter(Duration::from_millis(50), CountingReporter { count: fc })
             .add_reporter(Duration::from_millis(200), CountingReporter { count: sc })
-            .build(Box::new(|| {
-                vec![(
-                    Labels::of("phase", "test"),
-                    empty_snapshot(Duration::from_millis(50)),
-                )]
+            .build(Box::new(|deliver| {
+                delivered(
+                    vec![(
+                        Labels::of("phase", "test"),
+                        empty_snapshot(Duration::from_millis(50)),
+                    )],
+                    deliver,
+                )
             }));
 
         let stop = handle.start();
@@ -850,11 +873,14 @@ mod tests {
             .with_cadence_tree(tree)
             .add_reporter(Duration::from_millis(100), CountingReporter { count: sc })
             .add_reporter(Duration::from_millis(400), CountingReporter { count: lc })
-            .build(Box::new(|| {
-                vec![(
-                    Labels::of("phase", "test"),
-                    empty_snapshot(Duration::from_millis(100)),
-                )]
+            .build(Box::new(|deliver| {
+                delivered(
+                    vec![(
+                        Labels::of("phase", "test"),
+                        empty_snapshot(Duration::from_millis(100)),
+                    )],
+                    deliver,
+                )
             }));
 
         let stop = handle.start();
@@ -898,11 +924,14 @@ mod tests {
             .base_interval(Duration::from_millis(50))
             .with_cadence_tree(tree)
             .add_reporter(Duration::from_millis(1500), CountingReporter { count: lc })
-            .build(Box::new(|| {
-                vec![(
-                    Labels::of("phase", "test"),
-                    empty_snapshot(Duration::from_millis(50)),
-                )]
+            .build(Box::new(|deliver| {
+                delivered(
+                    vec![(
+                        Labels::of("phase", "test"),
+                        empty_snapshot(Duration::from_millis(50)),
+                    )],
+                    deliver,
+                )
             }));
 
         let stop = handle.start();
@@ -921,7 +950,7 @@ mod tests {
         let reporter = Arc::new(CadenceReporter::new(tree));
         let handle = SchedulerBuilder::new()
             .with_cadence_reporter(reporter.clone())
-            .build(Box::new(Vec::new));
+            .build(Box::new(|_| Vec::new()));
 
         // Flush without starting — simulates lifecycle retirement
         let labels = Labels::of("phase", "done");
