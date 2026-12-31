@@ -1,0 +1,19 @@
+# A fixture for inferred_input.yaml: two ops of one phase each read a
+# different name that nothing declares. Each op is a scope of its own,
+# but both take the same ordinal, so the ops of a phase share one
+# inferred input and the second name is refused, naming both ops.
+
+scenarios:
+  default:
+    - a
+
+phases:
+  a:
+    cycles: 2
+    ops:
+      first:
+        adapter: stdout
+        stmt: "first {{turn}}"
+      second:
+        adapter: stdout
+        stmt: "second {{lane}}"

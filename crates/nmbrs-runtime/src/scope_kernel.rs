@@ -43,6 +43,11 @@ pub struct ScopeKernel {
     /// [`Self::inclusion_chain`] reads. Empty for a scope built under no
     /// scope kernel (a root, a fixture).
     around: Vec<Arc<PolydatProgram>>,
+    /// Whether the scope's coordinates were inferred from the names its
+    /// body reads ([`Self::build_under`]) and not declared. A scope
+    /// made outside the tree's construction (a root compiled directly, a
+    /// fixture) reports none.
+    inferred: bool,
 }
 
 impl std::fmt::Debug for ScopeKernel {
@@ -79,6 +84,7 @@ impl From<PolydatKernel> for ScopeKernel {
             kernel: Box::new(kernel),
             module: None,
             around: Vec::new(),
+            inferred: false,
         }
     }
 }
@@ -96,6 +102,7 @@ impl ScopeKernel {
                 image,
                 module: None,
                 around: Vec::new(),
+                inferred: false,
             },
             None => Self::from(interpreter),
         }
@@ -132,8 +139,6 @@ impl ScopeKernel {
             infers_coordinates,
         } = matter;
         let strict = options.strict;
-        // A run fills one input of a scope, so a body declares at most one.
-        crate::inferred_inputs::one_declared_input(&body)?;
         // The first scope to take coordinates infers them from the names
         // its body reads, as a top-level program does; polydat refuses
         // any other name a module reads and nothing declares. Strict mode
@@ -169,6 +174,7 @@ impl ScopeKernel {
             image,
             module: Some(module),
             around: Vec::new(),
+            inferred: infer,
         };
         if strict {
             let fell_through = scope.silent_fall_throughs();
@@ -229,7 +235,23 @@ impl ScopeKernel {
             image: self.image.clone(),
             module: self.module.clone(),
             around: self.around.clone(),
+            inferred: self.inferred,
         }
+    }
+
+    /// The input this scope inferred from the names its body reads:
+    /// the one coordinate of a scope that was first to take coordinates
+    /// and declared none (SRD-10 §"Names a Scope Reads"). `None` for a
+    /// scope that declared its inputs, took its parent's, or has none.
+    pub fn inferred_input(&self) -> Option<String> {
+        if !self.inferred {
+            return None;
+        }
+        self.kernel
+            .input_names()
+            .into_iter()
+            .take(self.kernel.coord_count())
+            .next()
     }
 
     /// The statements that bind `name` for each cycle, from the nearest
@@ -505,6 +527,9 @@ fn declare_chain_coordinates(
         .collect();
     BodyFragment::PolydatSource(format!("{pragmas}{declarations}{rest}"))
 }
+
+#[cfg(test)]
+mod inferred_input_tests;
 
 #[cfg(test)]
 mod tests {

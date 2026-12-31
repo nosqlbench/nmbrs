@@ -249,20 +249,30 @@ as a misspelt name is. So `stmt: "row {turn}"` with nothing else in the
 workload is refused, and `stmt: "row {{turn}}"`, or the same op beside
 `bindings: "input turn: u64"`, runs.
 
-**A scope has at most one input of its own.** nmbrs supplies one value
-to a scope's coordinates for each op, the op's ordinal. polydat's rule
-at the host boundary is that a host which does not supply an inferred
-slot gets a reported mismatch and never a default (polydat_grammar.md
-§4), and a second input is a slot nmbrs does not supply: left alone it
-would read 0 on every op. A scope whose source reads two or more names
-that nothing declares is therefore refused when it is built, naming
-them, and its author declares the one that is the input and binds or
-corrects the rest. A scope whose source declares two or more inputs
-(`input (turn: u64, lane: u64)`) is refused the same way, for the same
-reason: the second is bound, or declared `extern` where something else
-writes it. Sibling ops under a phase that has no input are scopes of
-their own, so each may infer its own input, under its own name, and
-each takes the op's ordinal.
+**A scope infers at most one input** (rulings of 2026-12-31). nmbrs
+supplies one value to a scope's coordinates for each op, the op's
+ordinal. polydat's rule at the host boundary is that a host which does
+not supply an inferred slot gets a reported mismatch and never a
+default (polydat_grammar.md §4), and a second inferred input is a slot
+nmbrs does not supply: left alone it would read 0 on every op. A scope
+whose source reads two or more names that nothing declares is therefore
+refused when it is built, naming them, and its author declares the one
+that is the input and binds or corrects the rest.
+
+The ops of one phase share that one inferred input. Each op is a scope
+of its own, so under a phase that has no input two ops could each infer
+a name of their own, and both would take the ordinal; a stray second
+name would then pass unreported. So when one op of a phase infers
+`turn` and another infers `lane`, the second is refused before the run
+starts, naming both ops. This is what a flat workload already does,
+whose ops' source shares the root scope. Ops of different phases are
+under different scopes, and each phase may use its own name.
+
+The limit is on inference only. An input a scope *declares* is its
+author's statement, and a second declared input
+(`input (turn: u64, lane: u64)`) is taken as written. A run writes the
+ordinal to the first; the second reads what is written to it, which is
+0 where nothing writes it.
 
 **Strict mode infers nothing** (SRD-15 §"Input Declaration"): every
 input is declared.

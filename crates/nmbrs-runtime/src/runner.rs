@@ -2847,6 +2847,9 @@ async fn run_execution(
             })
             .collect();
 
+        // The input each scope's ops inferred, by the scope the ops are
+        // built under, with the op that inferred it first.
+        let mut ops_inferred: HashMap<usize, (String, String)> = HashMap::new();
         for install_spec in install_specs {
             let idx = match &install_spec {
                 InstallSpec::ForComprehension { idx, .. } => *idx,
@@ -2857,18 +2860,20 @@ async fn run_execution(
             // Nearest installed ancestor — skips Scenario /
             // IncludedScenario nodes that don't install kernels
             // (those are pass-through structural).
-            let parent_kernel = {
+            let (parent_idx, parent_kernel) = {
                 let mut cursor = scope_tree.nodes[idx].parent;
-                let mut found: Option<std::sync::Arc<crate::scope_kernel::ScopeKernel>> = None;
+                let mut found: Option<(usize, std::sync::Arc<crate::scope_kernel::ScopeKernel>)> =
+                    None;
                 while let Some(p) = cursor {
                     if let Some(k) = scope_tree.nodes[p].cached_kernel.get() {
-                        found = Some(k.clone());
+                        found = Some((p, k.clone()));
                         break;
                     }
                     cursor = scope_tree.nodes[p].parent;
                 }
                 found.expect("workload root always has an installed kernel")
             };
+            let is_op_template = matches!(install_spec, InstallSpec::OpTemplate { .. });
             let parent_manifest = extract_manifest(parent_kernel.program());
             let context = format!("scope idx {idx} ({})", scope_tree.nodes[idx].kind.label(),);
 
@@ -2971,6 +2976,34 @@ async fn run_execution(
                     )
                 }
             };
+
+            // The ops of one scope share one inferred input: each op is
+            // a scope of its own and could infer a name of its own, but
+            // every one of them takes the same ordinal, so a second name
+            // is refused here as it is where ops share one scope.
+            let result = result.and_then(|kernel| {
+                if is_op_template && let Some(name) = kernel.inferred_input() {
+                    let label = scope_tree.nodes[idx].kind.label();
+                    match ops_inferred.entry(parent_idx) {
+                        std::collections::hash_map::Entry::Vacant(first) => {
+                            first.insert((name, label));
+                        }
+                        std::collections::hash_map::Entry::Occupied(first) => {
+                            let (first_name, first_label) = first.get();
+                            if *first_name != name {
+                                return Err(format!(
+                                    "{context}: its source reads `{name}`, which nothing \
+                                     declares, and {first_label} beside it reads `{first_name}` \
+                                     the same way. The ops of a phase share one inferred input, \
+                                     the one that takes each op's ordinal. Read one name in \
+                                     both, or declare or bind the other."
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(kernel)
+            });
 
             match result {
                 Ok(kernel) => {
