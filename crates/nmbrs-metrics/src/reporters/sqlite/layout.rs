@@ -176,6 +176,14 @@ pub fn refuse_recording_into(db: &Path) -> Result<(), String> {
     }
 }
 
+/// The SQL condition that the series `alias` (a row of
+/// `metric_instance`) is a series of the whole session, in either
+/// layout: it has no execution in this build's, and the earlier one
+/// held it under execution 0, which no execution is numbered.
+pub fn series_of_the_session(alias: &str) -> String {
+    format!("({alias}.exec_id IS NULL OR {alias}.exec_id = 0)")
+}
+
 /// What is said when a store in the earlier layout is asked to record.
 pub(super) fn recording_refusal(store: &str) -> String {
     format!(

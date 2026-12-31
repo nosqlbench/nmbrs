@@ -299,7 +299,10 @@ series' sample windows. This is the store's one account of when a
 phase ran; the reports' `span()` reads the same samples. A series and
 an activation of one session are matched by time alone: a frame is a
 stretch of the clock, and the session's series belong to no one
-execution of it. Where a store holds several sessions
+execution of it. A reader that asks for one execution
+([SRD-77](77_working_sessions_and_refine.md) §Invariants, 6) is asking
+for that execution's activations: the session's series is read for
+each of them, whichever execution it is. Where a store holds several sessions
 ([SRD-116 §13](116_report_presentation.md)), whose clocks may
 overlap, an activation frames only the series of its own session.
 

@@ -86,12 +86,13 @@ pub enum ExecutionSelection {
     All,
     /// Only the newest execution of each session that recorded the
     /// family (its max `exec_id`); instances that only ran in older
-    /// executions are excluded. A family no execution recorded, which
-    /// a session holds as series of its own (SRD-77 §Invariants, 6),
-    /// is read whole.
+    /// executions are excluded. A series of the whole session, which
+    /// no execution recorded (SRD-77 §Invariants, 6), is read over the
+    /// span of the session's newest execution.
     Latest,
     /// One specific `exec_id`, of each session. A series of the whole
-    /// session is of no execution, and is not selected.
+    /// session is read over the span of that execution: the samples
+    /// that cover any of the time it ran in.
     Specific(u64),
 }
 
@@ -248,14 +249,28 @@ impl MetricAccess for SqliteDataSource {
 impl SqliteDataSource {
     /// The series matching every matcher, each with the samples whose
     /// timestamp is in `[start_ms, end_ms]`, as they are stored. The
-    /// execution selection that is applied in SQL is applied here;
-    /// `LatestPerInstance` is the caller's.
+    /// execution selection that is applied in SQL is applied here, a
+    /// series of the whole session being read over the selected
+    /// execution's span; `LatestPerInstance` is the caller's.
     fn fetch(
         &self,
         conn: &Connection,
         matchers: &[Matcher],
         start_ms: i64,
         end_ms: i64,
+    ) -> Result<Vec<Stored>, DataSourceError> {
+        self.fetch_with(conn, matchers, start_ms, end_ms, SessionSeries::OverSpan)
+    }
+
+    /// [`Self::fetch`], with how the series of the whole session are
+    /// taken when one execution is selected.
+    fn fetch_with(
+        &self,
+        conn: &Connection,
+        matchers: &[Matcher],
+        start_ms: i64,
+        end_ms: i64,
+        session_series: SessionSeries,
     ) -> Result<Vec<Stored>, DataSourceError> {
         // 1. Resolve __name__ to (family_id, family_name, stat_column).
         //    Without a name matcher we can't build a meaningful
@@ -329,19 +344,7 @@ impl SqliteDataSource {
             .and_then(|m| m.value.parse::<i64>().ok())
             .map(|n| format!("AND mi.exec_id = {n} "))
             .unwrap_or_default();
-        let exec_filter = match self.selection {
-            ExecutionSelection::Specific(n) => format!("AND mi.exec_id = {n} "),
-            // `IS`, so that a family whose series have no execution
-            // (their column is NULL, and so is the newest) is read: a
-            // session-wide family is the session's, whichever execution
-            // is newest. A store in the earlier layout holds such a
-            // series under execution 0, which compares the same way.
-            ExecutionSelection::Latest => "AND mi.exec_id IS \
-                (SELECT MAX(newest.exec_id) FROM metric_instance newest \
-                 WHERE newest.family_id = ?1 AND newest.session = mi.session) "
-                .to_string(),
-            ExecutionSelection::All | ExecutionSelection::LatestPerInstance => String::new(),
-        };
+        let exec_filter = selection::condition(self.selection, session_series);
         let exec_filter = format!("{exec_filter}{exec_label_filter}");
         let sql = format!(
             "SELECT mi.id, sv.timestamp_ms, {stat_expr}, sv.interval_ms \
@@ -453,11 +456,14 @@ mod catalog;
 mod names;
 mod phases;
 mod regexp;
+mod selection;
 mod series;
 
 pub use names::default_column_for_type;
 use names::*;
 use regexp::*;
+pub use selection::ExecutionRead;
+use selection::SessionSeries;
 pub use series::parse_labels_spec;
 use series::*;
 

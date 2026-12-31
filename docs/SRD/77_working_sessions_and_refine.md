@@ -494,7 +494,22 @@ surface usable.
      holds it with no execution: there is no execution id that
      stands for "none" and no execution row written to hold such a
      series. Readers pair it with phases by time, within its
-     session ([SRD-118](118_host_measurement.md)).
+     session ([SRD-118](118_host_measurement.md)), and with an
+     execution the same way. A reader that asks for one execution
+     (`--execution <n>`, `executions: <n>`) reads the series over
+     the stretch of the clock that execution ran in: from its start
+     to its end, or to no end while it runs. The samples read are
+     those that cover any of that stretch, a sample covering the
+     time from `timestamp − interval` to `timestamp`. `latest` reads
+     it over the span of the session's newest execution, and `all`
+     reads it whole. So does the default of a query or a report,
+     which is the newest execution of each series. The default of
+     the `nmbrs metrics` listings (`list`, `last`, `match`,
+     `groups`) is `latest`. An execution the session did not run
+     has no span, and nothing of the series is read for it. Every
+     reader takes this rule from one place
+     (`nmbrs_metrics::queryapi::sqlite::selection`): a command that
+     writes its own statements does not decide it again.
    - **The session's key/value rows are keyed by session and
      key.** A session's id, the origin of its clock and the report
      tables stored in it are that session's rows, so a view of

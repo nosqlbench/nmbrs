@@ -46,6 +46,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::metrics_selected::Selected;
+
 /// Session-resolution flags consumed by the umbrella before
 /// the subcommand parser sees them. Listed here so the
 /// completion tree can offer them without re-typing the set.
@@ -1188,18 +1190,11 @@ fn last_specs(args: &[String]) {
              instance at 5M rows)."
         );
     }
-    let exec_filter = exec_flag.resolve(&db);
-    let (sql, params): (&str, Vec<i64>) = match exec_filter {
-        Some(id) => (
-            "SELECT id, spec FROM metric_instance WHERE exec_id = ?1 ORDER BY spec",
-            vec![id as i64],
-        ),
-        None => (
-            "SELECT id, spec FROM metric_instance ORDER BY spec",
-            Vec::new(),
-        ),
-    };
-    let mut stmt = match conn.prepare(sql) {
+    // What one execution reads is the store reader's to say
+    // (`metrics_selected`): its own series, and the session's over
+    // its span.
+    let selected = Selected::new(exec_flag.resolve(&db));
+    let mut stmt = match conn.prepare(&selected.series_sql("mi.id, mi.spec")) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("nmbrs metrics last: query: {e}");
@@ -1207,11 +1202,13 @@ fn last_specs(args: &[String]) {
         }
     };
     let rows: Vec<(i64, String)> = stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
         .map(|it| it.flatten().collect())
         .unwrap_or_default();
+    let last_sample_sql = selected.samples_of_one_sql(
+        "sv.timestamp_ms, sv.count, sv.mean, sv.p50, sv.p99",
+        "ORDER BY sv.timestamp_ms DESC LIMIT 1",
+    );
     let scopes = load_scope_annotations(&conn);
     let mut shown = 0usize;
     for (id, spec) in &rows {
@@ -1224,13 +1221,9 @@ fn last_specs(args: &[String]) {
         shown += 1;
         #[allow(clippy::type_complexity)]
         let row: Result<(i64, Option<i64>, Option<f64>, Option<f64>, Option<f64>), _> = conn
-            .query_row(
-                "SELECT timestamp_ms, count, mean, p50, p99 \
-             FROM sample_value WHERE instance_id = ?1 \
-             ORDER BY timestamp_ms DESC LIMIT 1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            );
+            .query_row(&last_sample_sql, [id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            });
         let scope = scopes
             .get(id)
             .map(|a| format!("  [{a}]"))
@@ -1325,16 +1318,10 @@ fn match_specs(args: &[String]) {
     // SRD-77 — push the execution qualifier into the SQL
     // boundary. The default flag (`Latest`) emits the
     // multi-exec banner here; the operator can override via
-    // `--execution=<n>` / `--all-executions`.
-    let exec_filter = exec_flag.resolve(&db);
-    let (sql, params): (&str, Vec<i64>) = match exec_filter {
-        Some(id) => (
-            "SELECT spec FROM metric_instance WHERE exec_id = ?1 ORDER BY spec",
-            vec![id as i64],
-        ),
-        None => ("SELECT spec FROM metric_instance ORDER BY spec", Vec::new()),
-    };
-    let mut stmt = match conn.prepare(sql) {
+    // `--execution=<n>` / `--all-executions`. The series of one
+    // execution are its own and the session's (`metrics_selected`).
+    let selected = Selected::new(exec_flag.resolve(&db));
+    let mut stmt = match conn.prepare(&selected.series_sql("mi.spec")) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("nmbrs metrics match: query: {e}");
@@ -1342,9 +1329,7 @@ fn match_specs(args: &[String]) {
         }
     };
     let rows: Vec<String> = stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), |r| {
-            r.get::<_, String>(0)
-        })
+        .query_map([], |r| r.get::<_, String>(0))
         .map(|it| it.flatten().collect())
         .unwrap_or_default();
 
@@ -1562,18 +1547,14 @@ fn groups_command(args: &[String]) {
     // that ran 1000 samples weighs 1000× a phase with one
     // sample. That's the right shape for the recall /
     // latency questions this is designed to answer.
-    // SRD-77 — push the execution qualifier into the
-    // metric_instance SELECT so the aggregation only sees
-    // instances from the qualified execution(s).
-    let exec_filter = exec_flag.resolve(&db);
-    let (instances_sql, instances_params): (&str, Vec<i64>) = match exec_filter {
-        Some(id) => (
-            "SELECT mi.id, mi.spec FROM metric_instance mi WHERE mi.exec_id = ?1",
-            vec![id as i64],
-        ),
-        None => ("SELECT mi.id, mi.spec FROM metric_instance mi", Vec::new()),
-    };
-    let mut stmt = match conn.prepare(instances_sql) {
+    // SRD-77 — push the execution qualifier into the statements, so
+    // the aggregation sees the series and samples of the qualified
+    // execution(s): its own, and the session's over its span
+    // (`metrics_selected`).
+    let selected = Selected::new(exec_flag.resolve(&db));
+    let group_samples_sql =
+        selected.samples_of_one_sql("COALESCE(sv.count, 1), sv.mean, sv.min, sv.max", "");
+    let mut stmt = match conn.prepare(&selected.series_sql("mi.id, mi.spec")) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("nmbrs metrics groups: query: {e}");
@@ -1581,9 +1562,7 @@ fn groups_command(args: &[String]) {
         }
     };
     let instances: Vec<(i64, String)> = stmt
-        .query_map(rusqlite::params_from_iter(instances_params.iter()), |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
         .map(|it| it.flatten().collect())
         .unwrap_or_default();
 
@@ -1610,13 +1589,7 @@ fn groups_command(args: &[String]) {
         // observation count (a histogram bucket can carry many
         // observations in one sample row); fall back to 1 for
         // gauges that only have a `mean` value.
-        let mut sql = match conn.prepare(
-            "SELECT COALESCE(count, 1), \
-                    mean, \
-                    min, \
-                    max \
-             FROM sample_value WHERE instance_id = ?1",
-        ) {
+        let mut sql = match conn.prepare(&group_samples_sql) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("nmbrs metrics groups: prepare: {e}");
@@ -2097,19 +2070,11 @@ fn list(args: &[String], show_values_in: bool) {
     // execution selector. Default is Latest with multi-exec
     // banner; `--execution=<n>` narrows; `--all-executions`
     // pulls across every recorded execution.
-    let exec_filter = exec_flag.resolve(&db);
-    let (sql, params): (&str, Vec<i64>) = match exec_filter {
-        Some(id) => (
-            "SELECT mi.id, mi.spec FROM metric_instance mi \
-             WHERE mi.exec_id = ?1 ORDER BY mi.spec",
-            vec![id as i64],
-        ),
-        None => (
-            "SELECT mi.id, mi.spec FROM metric_instance mi ORDER BY mi.spec",
-            Vec::new(),
-        ),
-    };
-    let mut stmt = match conn.prepare(sql) {
+    // The series of one execution are its own and the session's,
+    // and the session's are summarized over its span
+    // (`metrics_selected`).
+    let selected = Selected::new(exec_flag.resolve(&db));
+    let mut stmt = match conn.prepare(&selected.series_sql("mi.id, mi.spec")) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("nmbrs metrics: query: {e}");
@@ -2117,9 +2082,7 @@ fn list(args: &[String], show_values_in: bool) {
         }
     };
     let rows: Vec<(i64, String)> = stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
         .map(|it| it.flatten().collect())
         .unwrap_or_default();
 
@@ -2153,7 +2116,7 @@ fn list(args: &[String], show_values_in: bool) {
     // own per-instance query storm).
     let summaries: std::collections::HashMap<i64, ValueSummary> = if show_values {
         let ids: std::collections::HashSet<i64> = kept.iter().map(|(id, _)| *id).collect();
-        load_all_value_summaries(&conn, &ids)
+        load_all_value_summaries(&conn, &ids, selected)
     } else {
         Default::default()
     };
@@ -3088,10 +3051,13 @@ impl LeafKind {
 /// Rows stream grouped by `instance_id`; each group finalizes through
 /// the same per-kind statistics as the old per-instance path.
 /// Instances in `ids` with no sample rows get the kind-appropriate
-/// empty summary.
+/// empty summary. The samples read are those of `selected`: a series
+/// of the whole session is summarized over the selected execution's
+/// span.
 fn load_all_value_summaries(
     conn: &rusqlite::Connection,
     ids: &std::collections::HashSet<i64>,
+    selected: Selected,
 ) -> std::collections::HashMap<i64, ValueSummary> {
     use std::collections::HashMap;
 
@@ -3169,11 +3135,11 @@ fn load_all_value_summaries(
         }
     };
 
-    let mut stmt = match conn.prepare(
-        "SELECT instance_id, timestamp_ms, count, mean, \
-                p50, p99, min, max, stddev \
-         FROM sample_value ORDER BY instance_id, timestamp_ms",
-    ) {
+    let mut stmt = match conn.prepare(&selected.samples_of_all_sql(
+        "sv.instance_id, sv.timestamp_ms, sv.count, sv.mean, \
+         sv.p50, sv.p99, sv.min, sv.max, sv.stddev",
+        "ORDER BY sv.instance_id, sv.timestamp_ms",
+    )) {
         Ok(s) => s,
         Err(_) => {
             backfill(&mut out);
@@ -3771,7 +3737,7 @@ mod tests {
         .unwrap();
 
         let ids: std::collections::HashSet<i64> = [10, 20, 30, 40].into_iter().collect();
-        let out = load_all_value_summaries(&conn, &ids);
+        let out = load_all_value_summaries(&conn, &ids, Selected::new(None));
 
         let g = &out[&10];
         assert_eq!(g.count_kind, CountKind::Samples);

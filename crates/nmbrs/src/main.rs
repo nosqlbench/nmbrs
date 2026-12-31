@@ -31,6 +31,7 @@ mod inspector;
 mod metrics_assert;
 mod metrics_cache;
 mod metrics_cmd;
+mod metrics_selected;
 mod metricsql_cmd;
 mod palette;
 mod plot;
