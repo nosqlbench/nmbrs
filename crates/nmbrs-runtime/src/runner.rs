@@ -1345,6 +1345,11 @@ impl SessionHost {
             }
             _ => crate::session::Session::new_with_args(scenario_for_session, &args)?,
         };
+        // SRD-77 §Invariants, 6 — a session whose store was recorded
+        // in an earlier layout is read, and is not recorded into.
+        // Asked here, before anything is written to the session: its
+        // log, its traces or its store.
+        nmbrs_metrics::reporters::sqlite::layout::refuse_recording_into(&session.metrics_path())?;
         let session_log_path = session.output_dir.join("session.log");
         if let Err(e) = crate::observer::set_log_file(&session_log_path) {
             crate::diag!(
@@ -1401,14 +1406,14 @@ impl SessionHost {
         // below returns it to rollback-journal mode.
         let sqlite_reporter =
             nmbrs_metrics::reporters::sqlite::SqliteReporter::open_live(&sqlite_path)
-                .map(|mut r| {
-                    r.set_metadata("session", &session.id);
+                .and_then(|mut r| {
+                    r.record_session(&session.id)?;
                     crate::diag!(
                         crate::observer::LogLevel::Info,
                         "metrics: {}",
                         sqlite_path.display()
                     );
-                    r
+                    Ok(r)
                 })
                 .map_err(|e| {
                     crate::diag!(

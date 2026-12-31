@@ -870,20 +870,24 @@ nmbrs report all workload=suite.yaml \
 - **The sessions are read from copies.** Each db is copied, with its
   write-ahead log when it has one, into a working directory that the
   render removes when it ends; the copies are read into the one db
-  the renderers read. A session is never opened where it is, because
+  the renderers read. Each copy is first brought to the store layout
+  this build writes, so sessions recorded in the earlier layout and in
+  this one are read together
+  ([SRD-77](77_working_sessions_and_refine.md) §Invariants, 6); it is
+  the copy that is converted. A session is never opened where it is, because
   opening a db that was written in WAL mode creates files beside it
   even for a reader. This is the whole of "read-only": nothing is
   written into a session or beside it.
 - **The report is the first session's**, as it stored it, unless
   `workload=<file>` names the report to render.
-- **No session's record is written over another's.** What the view
-  does not yet hold for every session is the first session's alone:
-  stored report items and execution metadata, exemplars, phase errors
-  and lifecycle events. The session-level key/value table has no
-  session in its key, so the first session's values stand there and a
-  later session adds only keys the view lacks. Open: carrying each of
-  these for every session, which for the key/value table needs a
-  session in its key.
+- **No session's record is written over another's.** Every session's
+  key/value rows (its id as it recorded it, the origin of its clock,
+  the tables stored in it) are in the view under its name: the table
+  is keyed by session and key. What the view does not yet hold for
+  every session is the first session's alone: execution metadata,
+  which holds the stored report items, and exemplars, phase errors
+  and lifecycle events. Open: carrying each of these for every
+  session.
 - **A param must have one value.** `{name}` in an item is replaced
   when every session recorded the same value for it. When they
   differ, the item that uses it is a report error naming the param

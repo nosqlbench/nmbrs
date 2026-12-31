@@ -56,7 +56,7 @@ impl Sandbox {
         set.insert_counter("turns_total", lane("b").with("tier", "10m"), 20, sealed);
         set.insert_counter("turns_total", lane("c"), 30, sealed);
         let mut writer = SqliteReporter::new(&db).expect("open");
-        writer.set_metadata("session", "s1");
+        writer.record_session("s1").unwrap();
         writer.report(&set);
         db
     }

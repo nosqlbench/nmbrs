@@ -6,12 +6,16 @@
 //! Feature-gated behind `sqlite`.
 
 #[cfg(feature = "sqlite")]
+pub mod layout;
+
+#[cfg(feature = "sqlite")]
 mod inner {
     use std::collections::HashMap;
     use std::path::Path;
 
     use rusqlite::{Connection, params};
 
+    use super::layout::{self, StoreLayout};
     use crate::labels::Labels;
     use crate::scheduler::Reporter;
     use crate::snapshot::{Metric, MetricFamily, MetricSet, MetricType, MetricValue};
@@ -69,14 +73,7 @@ mod inner {
         if !rows.is_empty() {
             return (exec_id, rows);
         }
-        let legacy: Vec<(String, String)> = conn
-            .prepare("SELECT key, value FROM session_metadata WHERE key LIKE ?1 ORDER BY key")
-            .and_then(|mut s| {
-                s.query_map([key_like], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .map(|it| it.filter_map(Result::ok).collect())
-            })
-            .unwrap_or_default();
-        (None, legacy)
+        (None, layout::stored_values_like(conn, key_like))
     }
 
     /// Latest-execution single value for an exact `key`. Same
@@ -90,14 +87,7 @@ mod inner {
             |r| r.get::<_, String>(0),
         )
         .ok()
-        .or_else(|| {
-            conn.query_row(
-                "SELECT value FROM session_metadata WHERE key = ?1",
-                [key],
-                |r| r.get::<_, String>(0),
-            )
-            .ok()
-        })
+        .or_else(|| layout::stored_value(conn, key))
     }
 
     pub struct SqliteReporter {
@@ -119,15 +109,21 @@ mod inner {
         /// `session = utc − session_epoch_utc_nanos`.
         anchor_instant: std::time::Instant,
         anchor_utc_nanos: i64,
-        /// The session's durable epoch (session_metadata key
-        /// `session_epoch_utc_nanos`; INSERT-only — resume/refine
-        /// never move it).
-        session_epoch_utc_nanos: i64,
+        /// The origin of each session's clock, as this connection has
+        /// resolved it ([`Self::session_epoch`]). The durable value is
+        /// the session's `session_epoch_utc_nanos` row, which is only
+        /// ever inserted: resume and refine never move it.
+        session_epochs: HashMap<String, i64>,
+        /// The layout of the store this is open on. A store in the
+        /// earlier layout is read through this and not recorded into
+        /// (SRD-77 §Invariants, 6).
+        layout: StoreLayout,
         /// SRD-93 M4 — `instance_id → (session, exec_id, spec)`,
         /// populated beside `instance_cache` so flush-boundary exit
-        /// events resolve join-free. Same lifetime as the cache: a
-        /// cold reopen repopulates on the re-sight (miss) path.
-        instance_meta: HashMap<i64, (String, i64, String)>,
+        /// events resolve join-free. `exec_id` is `None` for a series
+        /// of the whole session. Same lifetime as the cache: a cold
+        /// reopen repopulates on the re-sight (miss) path.
+        instance_meta: HashMap<i64, (String, Option<i64>, String)>,
         /// Instance ids the current `report()` batch touched — the
         /// exit-event target set when the batch carries a lifecycle
         /// close reason.
@@ -147,6 +143,11 @@ mod inner {
         /// at shutdown stays one self-contained rollback-journal
         /// file, and a database whose session is still running stays
         /// in WAL mode.
+        ///
+        /// A store in the earlier layout ([`StoreLayout::Earlier`]) is
+        /// opened as it is, for reading: its tables are not changed,
+        /// and [`Self::set_session_metadata`] and
+        /// [`Self::record_session`] refuse it.
         pub fn new(path: impl AsRef<Path>) -> Result<Self, String> {
             // `synchronous=NORMAL` and `foreign_keys=ON` are settings
             // of this connection only; neither is stored in the file.
@@ -154,7 +155,26 @@ mod inner {
                 path,
                 "PRAGMA synchronous=NORMAL;\
                  PRAGMA foreign_keys=ON;",
+                false,
             )
+        }
+
+        /// Open a report's working copy of a session's store, and
+        /// bring it to the layout this build writes (the [`layout`]
+        /// module says what that changes in a copy recorded in the
+        /// earlier one).
+        ///
+        /// For a copy only. A recorded session's own store is never
+        /// converted (SRD-77 §Invariants, 6): it is opened with
+        /// [`Self::new`], which reads it as it is.
+        pub fn open_working_copy(path: impl AsRef<Path>) -> Result<Self, String> {
+            let path = path.as_ref();
+            {
+                let conn =
+                    Connection::open(path).map_err(|e| format!("failed to open SQLite: {e}"))?;
+                layout::bring_copy_to_current(&conn)?;
+            }
+            Self::new(path)
         }
 
         /// Open the session database at `path` as the writer of a
@@ -169,6 +189,10 @@ mod inner {
         /// through [`SqliteShutdownGuard`]), which merges the log
         /// into the main file and returns it to rollback-journal
         /// mode. Exactly one opener per session uses this.
+        ///
+        /// A store in the earlier layout is refused, and left as it
+        /// was found: a session recorded in it is not recorded into
+        /// again (SRD-77 §Invariants, 6).
         pub fn open_live(path: impl AsRef<Path>) -> Result<Self, String> {
             // synchronous=NORMAL: fsync only on WAL checkpoint, not
             // every transaction.
@@ -178,14 +202,24 @@ mod inner {
                  PRAGMA synchronous=NORMAL;\
                  PRAGMA wal_autocheckpoint=1000;\
                  PRAGMA foreign_keys=ON;",
+                true,
             )
         }
 
         /// Shared body of [`Self::new`] and [`Self::open_live`]: open
-        /// the file, apply `pragmas`, create the schema and resolve
-        /// the session epoch.
-        fn open(path: impl AsRef<Path>, pragmas: &str) -> Result<Self, String> {
+        /// the file, find its layout, apply `pragmas` and create the
+        /// schema where the store has none. `live` says the opener is
+        /// a session's writer.
+        fn open(path: impl AsRef<Path>, pragmas: &str, live: bool) -> Result<Self, String> {
+            let path = path.as_ref();
             let conn = Connection::open(path).map_err(|e| format!("failed to open SQLite: {e}"))?;
+            // The layout is asked before any setting is applied: the
+            // journal mode is stored in the file, and a store that is
+            // refused is left as it was found.
+            let found = StoreLayout::of(&conn).map_err(|e| format!("'{}': {e}", path.display()))?;
+            if live && found == StoreLayout::Earlier {
+                return Err(layout::recording_refusal(&path.display().to_string()));
+            }
             // SRD-77 — `foreign_keys=ON`, in both pragma sets, enables
             // the schema's FK constraints on
             // `metric_instance(session, exec_id)` →
@@ -194,17 +228,16 @@ mod inner {
             // sqlite; must be enabled per-connection.
             conn.execute_batch(pragmas)
                 .map_err(|e| format!("failed to set SQLite pragmas: {e}"))?;
-            let mut reporter = Self::from_connection(conn)?;
+            let mut reporter = Self::from_connection(conn, found)?;
             reporter.create_schema()?;
-            reporter.session_epoch_utc_nanos =
-                Self::resolve_session_epoch(&reporter.conn, reporter.anchor_utc_nanos);
             Ok(reporter)
         }
 
         /// Shared constructor tail: capture the SRD-93 M2 monotonic
-        /// anchor pair at open. The epoch field is finalized by the
-        /// caller after `create_schema` (session_metadata must exist).
-        fn from_connection(conn: Connection) -> Result<Self, String> {
+        /// anchor pair at open. `layout` is the layout the store was
+        /// found in; [`Self::create_schema`] makes an empty one this
+        /// build's.
+        fn from_connection(conn: Connection, layout: StoreLayout) -> Result<Self, String> {
             let anchor_instant = std::time::Instant::now();
             let anchor_utc_nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -216,50 +249,114 @@ mod inner {
                 instance_cache: HashMap::new(),
                 anchor_instant,
                 anchor_utc_nanos,
-                session_epoch_utc_nanos: anchor_utc_nanos,
+                session_epochs: HashMap::new(),
+                layout,
                 instance_meta: HashMap::new(),
                 batch_touched: std::collections::HashSet::new(),
             })
         }
 
-        /// SRD-93 M2 — the session's durable epoch. Existing key
-        /// wins (the epoch NEVER moves once set); a legacy db
-        /// without the key derives it from the earliest recorded
-        /// execution start; a fresh db anchors at open. Whatever is
-        /// resolved is persisted INSERT-only.
-        fn resolve_session_epoch(conn: &Connection, anchor_utc_nanos: i64) -> i64 {
-            if let Ok(v) = conn.query_row(
-                "SELECT CAST(value AS INTEGER) FROM session_metadata \
-                 WHERE key = 'session_epoch_utc_nanos'",
-                [],
-                |r| r.get::<_, i64>(0),
-            ) {
-                return v;
+        /// SRD-93 M2 — the origin of `session`'s clock, in UTC nanos.
+        ///
+        /// The value the store holds for the session wins: the origin
+        /// never moves once it is set. A session with none stored
+        /// takes the start of its earliest recorded execution, and
+        /// one with no execution takes this connection's anchor. What
+        /// is resolved is stored as the session's row, by insert only.
+        /// A store in the earlier layout is not written to, and the
+        /// origin is derived each time it is opened.
+        fn session_epoch(&mut self, session: &str) -> i64 {
+            if let Some(&known) = self.session_epochs.get(session) {
+                return known;
             }
-            let derived: Option<i64> = conn
-                .query_row(
-                    "SELECT MIN(started_at_nanos) FROM executions \
-                 WHERE started_at_nanos > 0",
-                    [],
-                    |r| r.get(0),
-                )
-                .ok()
-                .flatten();
-            let epoch = derived.unwrap_or(anchor_utc_nanos);
-            let _ = conn.execute(
-                "INSERT OR IGNORE INTO session_metadata (key, value) \
-                 VALUES ('session_epoch_utc_nanos', ?1)",
-                params![epoch.to_string()],
-            );
+            let stored = layout::session_value(&self.conn, session, layout::EPOCH_KEY)
+                .and_then(|value| value.parse::<i64>().ok());
+            let epoch = stored.unwrap_or_else(|| {
+                let derived: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT MIN(started_at_nanos) FROM executions \
+                         WHERE session = ?1 AND started_at_nanos > 0",
+                        params![session],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                    .flatten();
+                let epoch = derived.unwrap_or(self.anchor_utc_nanos);
+                if self.layout == StoreLayout::Current {
+                    self.conn
+                        .execute(
+                            "INSERT OR IGNORE INTO session_metadata (session, key, value) \
+                             VALUES (?1, ?2, ?3)",
+                            params![session, layout::EPOCH_KEY, epoch.to_string()],
+                        )
+                        .unwrap_or_else(|e| {
+                            crate::diag::warn(&format!(
+                                "warning: sqlite session clock origin write: {e}"
+                            ));
+                            0
+                        });
+                }
+                epoch
+            });
+            self.session_epochs.insert(session.to_string(), epoch);
             epoch
         }
 
+        /// The UTC nanos of now, on this connection's monotonic anchor.
+        fn utc_now(&self) -> i64 {
+            self.anchor_utc_nanos + self.anchor_instant.elapsed().as_nanos() as i64
+        }
+
         /// SRD-93 A5 — one event-time stamp pair `(utc_nanos,
-        /// session_nanos)`, both derived from the same monotonic
-        /// anchor so the two columns always agree.
-        fn clock_now(&self) -> (i64, i64) {
-            let utc = self.anchor_utc_nanos + self.anchor_instant.elapsed().as_nanos() as i64;
-            (utc, utc - self.session_epoch_utc_nanos)
+        /// session_nanos)` for an event of `session`, both derived
+        /// from the same monotonic anchor so the two columns always
+        /// agree.
+        fn clock_now(&mut self, session: &str) -> (i64, i64) {
+            let utc = self.utc_now();
+            (utc, utc - self.session_epoch(session))
+        }
+
+        /// Record that the store holds `session`: its id, and the
+        /// origin of its clock where the store has none for it yet.
+        ///
+        /// Called when a session's directory is created and when its
+        /// writer opens the store. Both rows are inserted only, so a
+        /// resume or a refine leaves them as they are. A store in the
+        /// earlier layout is refused.
+        pub fn record_session(&mut self, session: &str) -> Result<(), String> {
+            if self.layout != StoreLayout::Current {
+                return Err(layout::recording_refusal("this store"));
+            }
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO session_metadata (session, key, value) \
+                     VALUES (?1, 'session', ?1)",
+                    params![session],
+                )
+                .map_err(|e| format!("sqlite session row write: {e}"))?;
+            self.session_epoch(session);
+            Ok(())
+        }
+
+        /// The sessions the store holds: the ones recorded into it
+        /// ([`Self::record_session`]) and the ones its executions
+        /// name, in name order.
+        pub fn sessions(&self) -> Vec<String> {
+            let named = if layout::key_value_is_by_session(&self.conn) {
+                "SELECT session FROM session_metadata UNION SELECT session FROM executions"
+            } else {
+                "SELECT value FROM session_metadata WHERE key = 'session' \
+                 UNION SELECT session FROM executions"
+            };
+            self.conn
+                .prepare(&format!("SELECT * FROM ({named}) ORDER BY 1"))
+                .and_then(|mut statement| {
+                    statement
+                        .query_map([], |r| r.get::<_, Option<String>>(0))
+                        .map(|rows| rows.flatten().flatten().filter(|s| !s.is_empty()).collect())
+                })
+                .unwrap_or_default()
         }
 
         /// The wall-clock millisecond of `at`, on the same monotonic
@@ -286,10 +383,8 @@ mod inner {
             // shape.
             conn.execute_batch("PRAGMA foreign_keys=ON;")
                 .map_err(|e| format!("failed to set foreign_keys pragma: {e}"))?;
-            let mut reporter = Self::from_connection(conn)?;
+            let mut reporter = Self::from_connection(conn, StoreLayout::Empty)?;
             reporter.create_schema()?;
-            reporter.session_epoch_utc_nanos =
-                Self::resolve_session_epoch(&reporter.conn, reporter.anchor_utc_nanos);
             Ok(reporter)
         }
 
@@ -357,20 +452,36 @@ mod inner {
             }
         }
 
-        /// Store a session-INVARIANT metadata key-value pair. Use
+        /// Store a key/value row of `session`: something that is true
+        /// of the session whichever execution reads it. Use
         /// [`Self::set_execution_metadata`] for anything that varies
-        /// per execution (the common case) so a `refine`'s newer
-        /// execution doesn't clobber a prior execution's value.
-        pub fn set_metadata(&mut self, key: &str, value: &str) {
+        /// per execution (the common case), so that a `refine`'s newer
+        /// execution keeps its own value beside an earlier one's.
+        ///
+        /// A row written again replaces itself: what is stored here is
+        /// configuration (a report table's definition), and not what a
+        /// run measured (SRD-77 §Invariants, 6). The session's id and
+        /// the origin of its clock are written by
+        /// [`Self::record_session`], by insert only.
+        ///
+        /// A store in the earlier layout is refused.
+        pub fn set_session_metadata(
+            &mut self,
+            session: &str,
+            key: &str,
+            value: &str,
+        ) -> Result<(), String> {
+            if self.layout != StoreLayout::Current {
+                return Err(layout::recording_refusal("this store"));
+            }
             self.conn
                 .execute(
-                    "INSERT OR REPLACE INTO session_metadata (key, value) VALUES (?1, ?2)",
-                    params![key, value],
+                    "INSERT OR REPLACE INTO session_metadata (session, key, value) \
+                     VALUES (?1, ?2, ?3)",
+                    params![session, key, value],
                 )
-                .unwrap_or_else(|e| {
-                    crate::diag::warn(&format!("warning: sqlite metadata write: {e}"));
-                    0
-                });
+                .map(|_| ())
+                .map_err(|e| format!("sqlite session key/value write: {e}"))
         }
 
         /// Store a per-execution metadata key-value pair under
@@ -395,24 +506,12 @@ mod inner {
                 });
         }
 
-        /// `PRAGMA user_version` levels — the single source of truth for how
-        /// far a db has been initialised. Monotonic: a db only moves up. Bump
-        /// the relevant constant when the layout changes so an existing db
-        /// re-runs just the missing migration on its next open.
-        ///
-        /// - 1: v1 tables. A write-time open leaves the db here — indexes
-        ///   are DEFERRED off the hot write path (per-row B-tree
-        ///   maintenance is what amplifies WAL volume).
-        /// - 2: v1 tables + all v1 read indexes.
-        /// - [`Self::SCHEMA_VERSION`] (3): v2 tables — adds the SRD-93
-        ///   `instance_scope_event` lifecycle table + the session-time
-        ///   views. A v1/v2 db converges on its next read-write open
-        ///   (all DDL is IF NOT EXISTS).
-        /// - [`Self::INDEXED_VERSION`] (4): v2 tables + read indexes,
-        ///   built by [`Self::ensure_read_indexes`] at shutdown / by a
-        ///   read-write maintenance opener.
-        const SCHEMA_VERSION: i64 = 3;
-        const INDEXED_VERSION: i64 = 4;
+        // The store's `PRAGMA user_version` levels, and the layout each
+        // one names, are the `layout` module's. A write-time open leaves
+        // a new store at `layout::TABLES`: its read indexes are deferred
+        // off the hot write path (per-row B-tree maintenance is what
+        // amplifies WAL volume), and are built at shutdown, which stamps
+        // `layout::INDEXED`.
 
         /// The `phase_outcomes` columns added after the table first
         /// shipped: SRD-107's `params_consumed`, SRD-129's `goal` and
@@ -466,7 +565,9 @@ mod inner {
 
         /// All read-path indexes, `IF NOT EXISTS` so a partially-indexed db
         /// converges. Built by [`Self::ensure_read_indexes`] — never on the
-        /// hot write path. Add an index here AND bump [`Self::INDEXED_VERSION`].
+        /// hot write path. The indexes are the same in both layouts
+        /// ([`StoreLayout`]). Add an index here AND a level for it in the
+        /// `layout` module.
         const READ_INDEX_DDL: &'static str = "\
             CREATE INDEX IF NOT EXISTS idx_instance_label_kv \
                 ON instance_label(key, value, instance_id);\
@@ -483,73 +584,65 @@ mod inner {
             CREATE INDEX IF NOT EXISTS idx_phase_outcomes_ended \
                 ON phase_outcomes(ended_at_nanos);";
 
-        /// Build the read-path indexes iff the db isn't already at
-        /// [`Self::INDEXED_VERSION`], then stamp it. Idempotent and
-        /// self-healing: a db left at [`Self::SCHEMA_VERSION`] (deferred
-        /// indexes, or a crash before shutdown) is completed the next time a
-        /// read-write opener calls this, and bumping `INDEXED_VERSION` for a
-        /// new index migrates old dbs on their next such open. Called at
-        /// shutdown ([`Self::consolidate_wal`]) so the durable db is fully
-        /// indexed for external (non-runtime) readers. Takes a bare
-        /// `&Connection` (not `&self`) so any read-write opener can complete
-        /// the indexing.
+        /// Build the read-path indexes iff the store does not have them,
+        /// then stamp the level that says so, which is its layout's
+        /// ([`StoreLayout::indexed_level`]). Idempotent and self-healing: a
+        /// store left without them (deferred indexes, or a crash before
+        /// shutdown) is completed the next time a read-write opener calls
+        /// this. Called at shutdown ([`Self::consolidate_wal`]) so the
+        /// durable db is fully indexed for external (non-runtime) readers.
+        /// Takes a bare `&Connection` (not `&self`) so any read-write opener
+        /// can complete the indexing. The indexes are over tables that are
+        /// the same in both layouts, so a store in the earlier one is
+        /// indexed like any other.
         pub(crate) fn ensure_read_indexes(conn: &Connection) -> Result<(), String> {
-            let version: i64 = conn
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .map_err(|e| format!("failed to read index version: {e}"))?;
-            if version >= Self::INDEXED_VERSION {
+            if layout::is_indexed(layout::level(conn)?) {
+                return Ok(());
+            }
+            let found = StoreLayout::of(conn)?;
+            if found == StoreLayout::Empty {
                 return Ok(());
             }
             conn.execute_batch(Self::READ_INDEX_DDL)
                 .map_err(|e| format!("index creation failed: {e}"))?;
-            // Stamp what is now TRUE of this db: indexed-v2 (4) only
-            // if the v2 tables are present; a caller that indexed a
-            // v1-table db records indexed-v1 (2) so the next
-            // read-write open still runs the v2 table DDL.
-            let stamp = if version >= Self::SCHEMA_VERSION {
-                Self::INDEXED_VERSION
-            } else {
-                2
-            };
-            conn.execute_batch(&format!("PRAGMA user_version = {stamp};"))
+            conn.execute_batch(&format!("PRAGMA user_version = {};", found.indexed_level()))
                 .map_err(|e| format!("failed to stamp index version: {e}"))?;
             Ok(())
         }
 
-        /// Create the TABLES once per database — no indexes; those are deferred
-        /// to [`Self::ensure_read_indexes`]. A db already at [`Self::SCHEMA_VERSION`]
-        /// or beyond is assumed to have its tables, so the DDL — notably the
-        /// SRD-44 resume/refine reopen that appends in place — is skipped as
-        /// wasted parse + catalog work.
+        /// Create the TABLES of a store that has none — no indexes; those
+        /// are deferred to [`Self::ensure_read_indexes`]. A store that has
+        /// its tables keeps them as they are, in whichever layout it was
+        /// recorded: the SRD-44 resume and SRD-77 refine reopen appends in
+        /// place, and a store in the earlier layout is only read.
+        ///
+        /// The tables and the level that names their layout are written in
+        /// one transaction, so a store never has tables and no level.
         fn create_schema(&mut self) -> Result<(), String> {
             // The added-column migration (SRD-107, SRD-129) runs on
-            // EVERY read-write open, BEFORE the version early-return:
-            // version stamps predate the columns, so gating on them
-            // would skip upgrading dbs already at the current version.
+            // EVERY read-write open, before the layout early-return:
+            // level stamps predate the columns, so gating on them
+            // would skip upgrading dbs already at the current level.
             // One PRAGMA probe (and at most one ALTER per column, once
             // per db) per open.
             Self::ensure_phase_outcomes_added_columns(&self.conn)?;
-            let version: i64 = self
-                .conn
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .map_err(|e| format!("failed to read schema version: {e}"))?;
-            if version >= Self::SCHEMA_VERSION {
+            if self.layout != StoreLayout::Empty {
                 return Ok(());
             }
-            self.conn
-                .execute_batch(
-                    // SRD-77 — `executions` MUST be defined before any
-                    // table that FK-references it; the FK on
-                    // metric_instance(session, exec_id) below targets
-                    // this table. One row per `nmbrs run` / `nmbrs
-                    // refine` / `nmbrs resume` invocation that reached
-                    // the runner. `verb` records the launching CLI
-                    // verb; `scope` records the `--scope=` setting for
-                    // refine (NULL elsewhere). `workload_yaml_snapshot`
-                    // stores the workload yaml verbatim so an operator
-                    // can reconstruct what THIS execution ran without
-                    // needing the workload file to still exist on disk.
-                    "CREATE TABLE IF NOT EXISTS executions (
+            let ddl = [
+                "BEGIN;",
+                // SRD-77 — `executions` MUST be defined before any
+                // table that FK-references it; the FK on
+                // metric_instance(session, exec_id) below targets
+                // this table. One row per `nmbrs run` / `nmbrs
+                // refine` / `nmbrs resume` invocation that reached
+                // the runner. `verb` records the launching CLI
+                // verb; `scope` records the `--scope=` setting for
+                // refine (NULL elsewhere). `workload_yaml_snapshot`
+                // stores the workload yaml verbatim so an operator
+                // can reconstruct what THIS execution ran without
+                // needing the workload file to still exist on disk.
+                "CREATE TABLE IF NOT EXISTS executions (
                     session                 TEXT    NOT NULL,
                     exec_id                 INTEGER NOT NULL,
                     verb                    TEXT    NOT NULL,
@@ -569,40 +662,10 @@ mod inner {
                     help TEXT,
                     UNIQUE(name, type)
                 );
-                -- Denormalised metric_instance: identity IS
-                -- the OpenMetrics-canonical sample spec
-                -- (`name{k=\"v\",…}`, sorted by key, OpenMetrics
-                -- escape rules). No `label_set` indirection,
-                -- no `hash` — two label dicts equal as a
-                -- mapping produce equal `spec` text and
-                -- therefore the same row. See
-                -- [`Labels::to_canonical_spec`].
-                CREATE TABLE IF NOT EXISTS metric_instance (
-                    id INTEGER PRIMARY KEY,
-                    family_id INTEGER NOT NULL REFERENCES metric_family(id),
-                    spec TEXT NOT NULL UNIQUE,
-                    -- SRD-77 — every metric instance MUST be
-                    -- tied to a concrete session + execution.
-                    -- These columns denormalize the values that
-                    -- already appear as `session` / `exec_id`
-                    -- labels in the spec text; promoting them to
-                    -- first-class columns lets the FK below
-                    -- ENFORCE the relationship structurally,
-                    -- instead of trusting writers to keep the
-                    -- spec well-formed. sample_value transits
-                    -- to executions through this column pair via
-                    -- instance_id (already FK'd to
-                    -- metric_instance). Pre-SRD-77 rows get the
-                    -- sentinel session=''/exec_id=0 — the
-                    -- migration `ALTER TABLE` adds the columns
-                    -- with that default, and the FK is added
-                    -- only when no legacy rows remain.
-                    session TEXT NOT NULL DEFAULT '',
-                    exec_id INTEGER NOT NULL DEFAULT 0,
-                    FOREIGN KEY (session, exec_id)
-                        REFERENCES executions(session, exec_id)
-                        DEFERRABLE INITIALLY DEFERRED
-                );
+                ",
+                // The series: `layout::series_table`.
+                &layout::series_table("metric_instance"),
+                "
                 -- Per-instance label rows. Holds `__name__`
                 -- alongside every other label so queries that
                 -- filter `WHERE key='__name__'` work the same
@@ -680,16 +743,10 @@ mod inner {
                     -- path here is permissive.
                     labels_spec TEXT NOT NULL
                 );
-                -- Session-INVARIANT metadata only (the session id).
-                -- Anything that varies per execution (start/end time,
-                -- workload/scenario, params, report & summary defs)
-                -- lives in `execution_metadata`, keyed by exec_id —
-                -- a flat `(key)` PK here would let a `refine`'s newer
-                -- execution silently clobber a prior execution's value.
-                CREATE TABLE IF NOT EXISTS session_metadata (
-                    key TEXT PRIMARY KEY,
-                    value TEXT
-                );
+                ",
+                // A session's key/value rows: `layout::session_key_value_table`.
+                &layout::session_key_value_table("session_metadata"),
+                "
                 -- SRD-77 — per-execution metadata. Keyed by
                 -- (session, exec_id, key) so each execution in a
                 -- refined session keeps its own values; readers pick
@@ -807,64 +864,32 @@ mod inner {
                     retryable    INTEGER NOT NULL,
                     PRIMARY KEY (session, exec_id, phase_name, phase_labels, seq)
                 );
-                -- SRD-93 M1 — instance scope lifecycle: exactly one
-                -- enter and at most one exit row per (instance,
-                -- execution). Append-only, O(instance-lifetime)
-                -- writes at the flush boundary — never O(pulse).
-                -- `instance_id` piggybacks the existing
-                -- normalization (no label_set indirection in this
-                -- schema); `spec` is retained denormalized exactly
-                -- as exemplar.labels_spec so the event feed is
-                -- self-describing without joins. Dual temporal
-                -- columns per SRD-93 A5: UTC epoch nanos + nanos of
-                -- session time (both stamped at event time from the
-                -- writer's monotonic anchor). enter reason:
-                -- 'first_sample'; exit reasons: 'scope_close' |
-                -- 'shutdown'. An enter with no exit after session
-                -- end is a truthful crash/interrupt marker (A7).
-                CREATE TABLE IF NOT EXISTS instance_scope_event (
-                    instance_id      INTEGER NOT NULL REFERENCES metric_instance(id),
-                    session          TEXT    NOT NULL,
-                    exec_id          INTEGER NOT NULL,
-                    event            TEXT    NOT NULL CHECK (event IN ('enter','exit')),
-                    reason           TEXT    NOT NULL,
-                    at_utc_nanos     INTEGER NOT NULL,
-                    at_session_nanos INTEGER NOT NULL,
-                    spec             TEXT    NOT NULL,
-                    PRIMARY KEY (instance_id, exec_id, event)
-                ) WITHOUT ROWID;
-                -- SRD-93 M2 — session time over the legacy tables is
-                -- a pure derivation from the durable epoch; views
-                -- instead of columns so the hot tables don't change.
-                CREATE VIEW IF NOT EXISTS v_executions_session AS
-                    SELECT e.*,
-                           e.started_at_nanos - (SELECT CAST(value AS INTEGER)
-                               FROM session_metadata
-                               WHERE key = 'session_epoch_utc_nanos')
-                               AS started_at_session_nanos,
-                           e.ended_at_nanos - (SELECT CAST(value AS INTEGER)
-                               FROM session_metadata
-                               WHERE key = 'session_epoch_utc_nanos')
-                               AS ended_at_session_nanos
-                    FROM executions e;
-                CREATE VIEW IF NOT EXISTS v_phase_outcomes_session AS
-                    SELECT p.*,
-                           p.started_at_nanos - (SELECT CAST(value AS INTEGER)
-                               FROM session_metadata
-                               WHERE key = 'session_epoch_utc_nanos')
-                               AS started_at_session_nanos,
-                           p.ended_at_nanos - (SELECT CAST(value AS INTEGER)
-                               FROM session_metadata
-                               WHERE key = 'session_epoch_utc_nanos')
-                               AS ended_at_session_nanos
-                    FROM phase_outcomes p;",
-                )
-                .map_err(|e| format!("schema creation failed: {e}"))?;
-            // Tables done — stamp SCHEMA_VERSION so a reopen skips the table
-            // DDL. Indexes are deferred (a higher version) to `ensure_indexes`.
+                ",
+                // SRD-93 M1 — a series' scope events, one `enter` and at
+                // most one `exit`, appended at the flush boundary — never
+                // O(pulse). Dual temporal columns per SRD-93 A5: UTC
+                // epoch nanos and nanos of session time, both stamped at
+                // event time from the writer's monotonic anchor. enter
+                // reason: 'first_sample'; exit reasons: 'scope_close' |
+                // 'shutdown'. An enter with no exit after session end is
+                // a truthful crash/interrupt marker (A7).
+                &layout::scope_event_table("instance_scope_event"),
+                // SRD-93 M2 — session time over `executions` and
+                // `phase_outcomes` is a derivation from the session's
+                // clock origin; views instead of columns so the hot
+                // tables don't change.
+                layout::SESSION_TIME_VIEWS,
+                // The level that names this layout, in the transaction
+                // that makes the tables. The read indexes are deferred (a
+                // higher level) to `ensure_read_indexes`.
+                &format!("PRAGMA user_version = {};", layout::TABLES),
+                "COMMIT;",
+            ]
+            .concat();
             self.conn
-                .execute_batch(&format!("PRAGMA user_version = {};", Self::SCHEMA_VERSION))
-                .map_err(|e| format!("failed to stamp schema version: {e}"))?;
+                .execute_batch(&ddl)
+                .map_err(|e| format!("schema creation failed: {e}"))?;
+            self.layout = StoreLayout::Current;
             Ok(())
         }
 
@@ -1485,16 +1510,15 @@ mod inner {
                 self.batch_touched.insert(id);
                 return id;
             }
-            // SRD-77 — extract session + exec_id from the
-            // canonical labels and write them as first-class
-            // columns. The FK on (session, exec_id) →
-            // executions enforces that every metric instance
-            // is structurally tied to a real execution. The
-            // labels already carry these values (set by
-            // Component::root at session-open); promoting them
-            // to columns gives the storage layer a constraint
-            // surface rather than trusting writers to keep
-            // the spec well-formed.
+            // SRD-77 — what the series is anchored to, read from its
+            // canonical labels and written as columns: its session, and
+            // its execution when it has one. The labels already carry
+            // these values (set by Component::root at session-open);
+            // the columns give the store a constraint to hold them to.
+            // A series with no `exec_id` label was measured for the
+            // whole session, and is anchored to the session alone
+            // (SRD-77 §Invariants, 6): its column is NULL, and no row
+            // of `executions` is written for it.
             //
             // Reserved-word guard: `"latest"` is a CLI-side
             // virtual qualifier ("the most recent execution")
@@ -1502,6 +1526,13 @@ mod inner {
             // carry it (which would only happen via a
             // bug — the resolver should translate it before
             // any write), refuse the insert and warn.
+            if self.layout != StoreLayout::Current {
+                crate::diag::warn(&format!(
+                    "metric_instance insert rejected: {}",
+                    layout::recording_refusal("this store")
+                ));
+                return 0;
+            }
             let session = canonical.get("session").unwrap_or("");
             if session == "latest" {
                 crate::diag::warn(
@@ -1512,54 +1543,66 @@ mod inner {
                 );
                 return 0;
             }
-            let exec_id_raw = canonical.get("exec_id").unwrap_or("");
-            if exec_id_raw == "latest" {
-                crate::diag::warn(
-                    "metric_instance insert rejected: \
-                     exec_id=\"latest\" is a reserved CLI \
-                     qualifier and must be resolved to a \
-                     concrete integer before write.",
-                );
-                return 0;
-            }
-            let exec_id: i64 = exec_id_raw.parse::<i64>().unwrap_or(0);
-            // SRD-77 FK-parent guard. The deferred FK
-            // `metric_instance(session, exec_id) → executions` is
-            // verified at the snapshot COMMIT (`Reporter::report`),
-            // NOT at this insert. A metric can reach the reporter for
-            // a `(session, exec_id)` whose `executions` row is not
-            // present yet:
-            //   - the cadence scheduler starts (runner.rs:680) before
-            //     `insert_execution_start` runs (runner.rs:1850), so
-            //     an early tick can commit a metric first;
+            let exec_id: Option<i64> = match canonical.get("exec_id") {
+                None => None,
+                Some("latest") => {
+                    crate::diag::warn(
+                        "metric_instance insert rejected: \
+                         exec_id=\"latest\" is a reserved CLI \
+                         qualifier and must be resolved to a \
+                         concrete integer before write.",
+                    );
+                    return 0;
+                }
+                Some(raw) => match raw.parse::<i64>() {
+                    Ok(id) => Some(id),
+                    Err(_) => {
+                        crate::diag::warn(&format!(
+                            "metric_instance insert rejected: exec_id=\"{raw}\" \
+                             is not an execution's number."
+                        ));
+                        return 0;
+                    }
+                },
+            };
+            // SRD-77 FK-parent guard, for a series of an execution. The
+            // deferred FK `metric_instance(session, exec_id) →
+            // executions` is verified at the snapshot COMMIT
+            // (`Reporter::report`), NOT at this insert. A metric can
+            // reach the reporter for an execution whose `executions`
+            // row is not present yet:
+            //   - the cadence scheduler starts before
+            //     `insert_execution_start` runs, so an early tick can
+            //     commit a metric first;
             //   - SRD-88 concurrent executions share one connection and
             //     stagger, so one execution's metric can be captured
             //     while another still holds the write path;
-            //   - session-tier metrics carry `session` but no `exec_id`
-            //     label, so `exec_id` falls back to the sentinel 0,
-            //     which never gets an `insert_execution_start` row;
             //   - a skipped/failed `insert_execution_start` (its block
             //     only warns) leaves the row absent entirely.
             // Any of these made the deferred FK fail at COMMIT, which
-            // rolled back and DROPPED THE WHOLE SNAPSHOT. Write a
-            // minimal idempotent placeholder so the parent always
-            // exists at commit; `insert_execution_start` upserts the
-            // real verb/started_at/snapshots over the `pending`/0
-            // placeholder (INSERT OR IGNORE never clobbers a row that
-            // is already present, so a real row is left untouched).
-            self.conn
-                .execute(
-                    "INSERT OR IGNORE INTO executions \
-                 (session, exec_id, verb, started_at_nanos) \
-                 VALUES (?1, ?2, 'pending', 0)",
-                    params![session, exec_id],
-                )
-                .unwrap_or_else(|e| {
-                    crate::diag::warn(&format!(
-                        "warning: executions FK-parent placeholder insert failed: {e}"
-                    ));
-                    0
-                });
+            // rolled back and DROPPED THE WHOLE SNAPSHOT. The
+            // execution's row is therefore opened here when it is not
+            // there yet (`pending`, start 0), and
+            // `insert_execution_start` completes that same row with the
+            // real verb/started_at/snapshots (INSERT OR IGNORE never
+            // touches a row that is already present). The row is the
+            // execution's own; none is written for a series that has no
+            // execution.
+            if let Some(exec_id) = exec_id {
+                self.conn
+                    .execute(
+                        "INSERT OR IGNORE INTO executions \
+                         (session, exec_id, verb, started_at_nanos) \
+                         VALUES (?1, ?2, 'pending', 0)",
+                        params![session, exec_id],
+                    )
+                    .unwrap_or_else(|e| {
+                        crate::diag::warn(&format!(
+                            "warning: executions FK-parent placeholder insert failed: {e}"
+                        ));
+                        0
+                    });
+            }
             self.conn
                 .execute(
                     "INSERT OR IGNORE INTO metric_instance \
@@ -1602,8 +1645,8 @@ mod inner {
                 // the documented single chokepoint, and `report()`'s
                 // transaction is already open around it. A cold-cache
                 // re-sight (SRD-44 resume / SRD-77 refine reopen) is
-                // a no-op via the (instance, exec, event) PK (A7).
-                let (at_utc, at_session) = self.clock_now();
+                // a no-op via the (instance, event) PK (A7).
+                let (at_utc, at_session) = self.clock_now(session);
                 self.conn
                     .execute(
                         "INSERT OR IGNORE INTO instance_scope_event \
@@ -3123,18 +3166,27 @@ mod inner {
                 _ => None,
             };
             if let Some(reason) = exit_reason {
-                let (at_utc, at_session) = self.clock_now();
-                for id in self.batch_touched.iter() {
-                    let Some((session, exec_id, spec)) = self.instance_meta.get(id) else {
-                        continue;
-                    };
+                // One instant for the batch; each event's session time
+                // is that instant on its own session's clock.
+                let at_utc = self.utc_now();
+                let exiting: Vec<(i64, String, Option<i64>, String)> = self
+                    .batch_touched
+                    .iter()
+                    .filter_map(|id| {
+                        self.instance_meta.get(id).map(|(session, exec_id, spec)| {
+                            (*id, session.clone(), *exec_id, spec.clone())
+                        })
+                    })
+                    .collect();
+                for (id, session, exec_id, spec) in exiting {
+                    let at_session = at_utc - self.session_epoch(&session);
                     self.conn
                         .execute(
                             "INSERT OR IGNORE INTO instance_scope_event \
                          (instance_id, session, exec_id, event, reason, \
                           at_utc_nanos, at_session_nanos, spec) \
                          VALUES (?1, ?2, ?3, 'exit', ?4, ?5, ?6, ?7)",
-                            params![*id, session, exec_id, reason, at_utc, at_session, spec],
+                            params![id, session, exec_id, reason, at_utc, at_session, spec],
                         )
                         .unwrap_or_else(|e| {
                             crate::diag::warn(&format!("warning: scope-event insert failed: {e}"));
@@ -3203,9 +3255,13 @@ mod inner {
             // capture instruments a hook omitted on the drain pass. A
             // crash never reaches this line, so its unpaired enters
             // remain the truthful record (A7). Set-based; stamped from
-            // the same clock as every other event.
-            {
-                let (at_utc, at_session) = self.clock_now();
+            // the same clock as every other event, each exit's session
+            // time being the instant on its own session's clock. Every
+            // session with an enter has its clock origin stored, since
+            // the origin is resolved to stamp the enter; the
+            // connection's anchor stands in for one that is missing.
+            if self.layout == StoreLayout::Current {
+                let at_utc = self.utc_now();
                 let _ = self
                     .conn
                     .execute(
@@ -3213,14 +3269,18 @@ mod inner {
                      (instance_id, session, exec_id, event, reason, \
                       at_utc_nanos, at_session_nanos, spec) \
                      SELECT e.instance_id, e.session, e.exec_id, 'exit', \
-                            'shutdown', ?1, ?2, e.spec \
+                            'shutdown', ?1, \
+                            ?1 - COALESCE((SELECT CAST(m.value AS INTEGER) \
+                                 FROM session_metadata m \
+                                 WHERE m.session = e.session \
+                                   AND m.key = 'session_epoch_utc_nanos'), ?2), \
+                            e.spec \
                      FROM instance_scope_event e \
                      WHERE e.event = 'enter' AND NOT EXISTS ( \
                          SELECT 1 FROM instance_scope_event x \
                          WHERE x.instance_id = e.instance_id \
-                           AND x.exec_id = e.exec_id \
                            AND x.event = 'exit')",
-                        params![at_utc, at_session],
+                        params![at_utc, self.anchor_utc_nanos],
                     )
                     .map_err(|e| {
                         crate::diag::warn(&format!("sqlite scope-event terminal sweep failed: {e}"))
@@ -3493,12 +3553,12 @@ mod inner {
 
         #[test]
         fn legacy_session_metadata_reports_carry_no_exec_id() {
-            // Pre-split dbs stored report defs in `session_metadata`
-            // with no `exec_id`; the reader falls back and reports
-            // `None` (a single-execution db — no scoping possible or
-            // needed).
+            // Report defs stored among a session's key/value rows carry
+            // no `exec_id`; the reader falls back to them and reports
+            // `None` (no execution to scope to).
             let mut r = super::SqliteReporter::in_memory().unwrap();
-            r.set_metadata("report.legacy", "plot legacy");
+            r.set_session_metadata("s", "report.legacy", "plot legacy")
+                .unwrap();
             let (exec_id, rows) = latest_execution_with_metadata_like(&r.conn, "report.%");
             assert_eq!(exec_id, None);
             assert_eq!(
@@ -4664,11 +4724,13 @@ mod inner {
         /// executions` FK is checked at `Reporter::report`'s COMMIT; a
         /// metric can reach the reporter before/without its
         /// `insert_execution_start` (the scheduler's first ticks race
-        /// session-open at runner.rs:680 vs :1850; concurrent SRD-88
-        /// executions stagger; session-tier metrics carry `session` but
-        /// no `exec_id` → exec_id 0, which never gets a start row). Before
+        /// session-open; concurrent SRD-88 executions stagger). Before
         /// the FK-parent guard in `upsert_instance` this dropped the WHOLE
         /// snapshot (COMMIT → "FOREIGN KEY constraint failed" → ROLLBACK).
+        ///
+        /// A session-tier metric carries `session` and no `exec_id`. It
+        /// has no execution, so it asks for no `executions` row and none
+        /// is written for it (SRD-77 §Invariants, 6).
         #[test]
         fn snapshot_commits_when_execution_row_is_absent() {
             // (a)/(c)/(d): a concrete exec_id whose executions row was
@@ -4706,7 +4768,7 @@ mod inner {
             assert_eq!(placeholder, ("no_exec_row".into(), 7, "pending".into(), 0));
 
             // (b): a session-tier metric carrying `session` but NO
-            // `exec_id` label — exec_id resolves to the sentinel 0.
+            // `exec_id` label — it is anchored to its session alone.
             let mut r2 = SqliteReporter::in_memory().unwrap();
             let mut snap2 = MetricSet::new(Duration::from_secs(1));
             snap2.insert_gauge(
@@ -4720,9 +4782,21 @@ mod inner {
                 .conn
                 .query_row("SELECT COUNT(*) FROM sample_value", [], |row| row.get(0))
                 .unwrap();
+            assert_eq!(samples2, 1, "session-tier metric MUST still commit");
+            let anchored: (String, Option<i64>) = r2
+                .conn
+                .query_row("SELECT session, exec_id FROM metric_instance", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(anchored, ("session_tier".to_string(), None));
+            let executions: i64 = r2
+                .conn
+                .query_row("SELECT COUNT(*) FROM executions", [], |row| row.get(0))
+                .unwrap();
             assert_eq!(
-                samples2, 1,
-                "session-tier metric (exec_id 0) MUST still commit"
+                executions, 0,
+                "no execution row stands for a series that has no execution"
             );
         }
 
@@ -4959,7 +5033,7 @@ mod inner {
             // run create_schema, and verify the FK-parent guard.
             let conn = rusqlite::Connection::open_in_memory().unwrap();
             conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-            let mut r = super::SqliteReporter::from_connection(conn).unwrap();
+            let mut r = super::SqliteReporter::from_connection(conn, StoreLayout::Empty).unwrap();
             r.create_schema().unwrap();
             // No executions row up front. The metric write must
             // provision a placeholder parent and commit the sample.
@@ -5053,7 +5127,7 @@ mod inner {
         #[test]
         fn read_indexes_are_deferred_until_shutdown() {
             // SRD-90: tables are created at write time, the read indexes are
-            // deferred off the hot write path. The db sits at SCHEMA_VERSION
+            // deferred off the hot write path. The db sits at `layout::TABLES`
             // with no read indexes until `consolidate_wal` builds them at
             // shutdown — so the durable db an external (non-runtime) reader
             // opens is always fully indexed.
@@ -5074,11 +5148,11 @@ mod inner {
                     .unwrap()
             };
             // Write time: tables only.
-            assert_eq!(user_version(&r), SqliteReporter::SCHEMA_VERSION);
+            assert_eq!(user_version(&r), layout::TABLES);
             assert_eq!(idx_count(&r), 0, "read indexes deferred at write time");
             // Shutdown builds them and bumps the marker.
             r.consolidate_wal();
-            assert_eq!(user_version(&r), SqliteReporter::INDEXED_VERSION);
+            assert_eq!(user_version(&r), layout::INDEXED);
             assert_eq!(idx_count(&r), 7, "all read indexes built at shutdown");
             // Idempotent + self-healing: a second call is a no-op.
             r.consolidate_wal();
@@ -5157,7 +5231,7 @@ mod inner {
                 .conn
                 .query_row(
                     "SELECT CAST(value AS INTEGER) FROM session_metadata \
-                 WHERE key = 'session_epoch_utc_nanos'",
+                 WHERE session = 's' AND key = 'session_epoch_utc_nanos'",
                     [],
                     |row| row.get(0),
                 )
@@ -5245,9 +5319,9 @@ mod inner {
             assert_eq!(unpaired, 0, "clean shutdown pairs everything");
         }
 
-        /// SRD-93 M2 — the durable epoch is INSERT-only: a reopen of
-        /// the same db (resume/refine) keeps the original value, so
-        /// session time never re-anchors mid-session.
+        /// SRD-93 M2 — a session's durable epoch is INSERT-only: a
+        /// reopen of the same db (resume/refine) keeps the original
+        /// value, so session time never re-anchors mid-session.
         #[test]
         fn session_epoch_survives_reopen() {
             let dir = std::env::temp_dir().join(format!(
@@ -5261,9 +5335,14 @@ mod inner {
             std::fs::create_dir_all(&dir).unwrap();
             let db = dir.join("metrics.db");
 
-            let first = SqliteReporter::new(&db).unwrap().session_epoch_utc_nanos;
+            let epoch_at_open = |db: &std::path::Path| {
+                let mut r = SqliteReporter::new(db).unwrap();
+                r.record_session("s").unwrap();
+                r.session_epoch("s")
+            };
+            let first = epoch_at_open(&db);
             std::thread::sleep(Duration::from_millis(10));
-            let second = SqliteReporter::new(&db).unwrap().session_epoch_utc_nanos;
+            let second = epoch_at_open(&db);
             assert_eq!(first, second, "the epoch must never move once set");
             let _ = std::fs::remove_dir_all(&dir);
         }

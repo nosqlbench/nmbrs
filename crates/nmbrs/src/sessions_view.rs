@@ -37,30 +37,33 @@
 //! session's name. Nothing one session recorded is written over what
 //! another did.
 //!
+//! Every session's key/value rows are in the view too, under its name:
+//! its id as it recorded it, the origin of its clock, and the report
+//! tables stored in it (SRD-77 §Invariants, 6).
+//!
 //! What the view does not itemize yet is the first session's alone, as
-//! its db had it: stored report items and execution metadata,
-//! exemplars, phase errors and lifecycle events. `session_metadata` is
-//! keyed by nothing but its key, so it cannot hold two sessions'
-//! values: the first session's stand, and a later session adds only
-//! the keys the view does not have.
+//! its db had it: execution metadata (which holds the stored report
+//! items), exemplars, phase errors and lifecycle events.
 //!
 //! TODO(SRD-116 §13): carry the tables that are keyed by session
 //! (`execution_metadata`, `phase_errors`, `instance_scope_event`) and
 //! by series (`exemplar`) for every session, under its name in the
-//! view. `session_metadata` needs a session in its key first; what it
-//! holds for a session (its id, the origin of its clock) is that
-//! session's fact, and the view has one slot for it.
+//! view.
 //!
 //! ## API
 //!
 //! [`write()`] takes a non-empty list of session dbs and the path to
-//! write the view to, and returns the name each session reads under. The dbs are attached where they are, so a caller hands it
-//! copies ([`crate::report_sessions::Snapshot`] makes them).
+//! write the view to, and returns the name each session reads under.
+//! The dbs are attached where they are, and each must be in the layout
+//! this build writes, so a caller hands it working copies
+//! ([`crate::report_sessions::Snapshot`] makes them, and brings each to
+//! that layout).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use nmbrs_metrics::labels::Labels;
+use nmbrs_metrics::reporters::sqlite::layout::{self, StoreLayout};
 use rusqlite::{Connection, params};
 
 mod names;
@@ -85,8 +88,7 @@ pub use names::SessionName;
 ///       and its samples, its `session` label being its session's name;
 ///    d. bring its phase outcomes, whose start and end times a report
 ///       reads (SRD-116 §15), under those names;
-///    e. bring the `session_metadata` keys the view does not have. A
-///       key it has keeps the value of the first session that gave it.
+///    e. bring its key/value rows, under those names.
 // The numbered/lettered ASCII outline in the doc above is a deliberate
 // multi-level list; clippy's markdown heuristic mis-measures the nested
 // continuation indent, so the lint is silenced here.
@@ -95,6 +97,18 @@ pub fn write(target: &Path, inputs: &[PathBuf]) -> Result<Vec<SessionName>, Stri
     let Some(first) = inputs.first() else {
         return Err("at least one session db is required".to_string());
     };
+    // The view is written in one layout, this build's, and every input
+    // is read in it. A store recorded in the earlier layout is read
+    // through a working copy that has been brought to this one.
+    for input in inputs {
+        if layout::layout_of_file(input)? != StoreLayout::Current {
+            return Err(format!(
+                "'{}' is not in the store layout this build writes; \
+                 sessions are read together from working copies in that layout",
+                input.display()
+            ));
+        }
+    }
     // Step 1: byte-copy the first input.
     std::fs::copy(first, target)
         .map_err(|e| format!("copy '{}' → '{}': {e}", first.display(), target.display()))?;
@@ -137,7 +151,9 @@ struct Instance {
     family: String,
     kind: String,
     spec: String,
-    exec_id: i64,
+    /// The execution that recorded it. `None` for a series of the whole
+    /// session.
+    exec_id: Option<i64>,
     /// Its label rows, `__name__` among them.
     labels: Vec<(String, String)>,
     /// The session it recorded: its `session` label, or its `session`
@@ -181,10 +197,10 @@ fn sql<T>(result: rusqlite::Result<T>) -> Result<T, String> {
 
 /// Every series of the db `schema` names (`main`, or an attached db).
 fn instances(conn: &Connection, schema: &str) -> Result<Vec<Instance>, String> {
-    // The label rows of every instance. A db from before labels were
-    // stored as rows has none, and its labels are read from the spec.
+    // The label rows of every instance. A series with no label rows
+    // has its labels read from its spec.
     let mut rows_of: HashMap<i64, Vec<(String, String)>> = HashMap::new();
-    if sql(has_column(conn, schema, "instance_label", "key"))? {
+    {
         let mut statement = sql(conn.prepare(&format!(
             "SELECT instance_id, key, value FROM {schema}.instance_label"
         )))?;
@@ -201,13 +217,8 @@ fn instances(conn: &Connection, schema: &str) -> Result<Vec<Instance>, String> {
         }
     }
 
-    let owner = if sql(has_column(conn, schema, "metric_instance", "exec_id"))? {
-        "mi.session, mi.exec_id"
-    } else {
-        "'', 0"
-    };
     let mut statement = sql(conn.prepare(&format!(
-        "SELECT mi.id, mi.spec, mf.name, mf.type, {owner} \
+        "SELECT mi.id, mi.spec, mf.name, mf.type, mi.session, mi.exec_id \
          FROM {schema}.metric_instance mi \
          JOIN {schema}.metric_family mf ON mi.family_id = mf.id \
          ORDER BY mi.id"
@@ -219,7 +230,7 @@ fn instances(conn: &Connection, schema: &str) -> Result<Vec<Instance>, String> {
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, String>(4)?,
-            r.get::<_, i64>(5)?,
+            r.get::<_, Option<i64>>(5)?,
         ))
     }))?;
     let mut out = Vec::new();
@@ -259,13 +270,11 @@ fn spec_labels(spec: &str, family: &str) -> Vec<(String, String)> {
     labels
 }
 
-/// The sessions the db `schema` names in its execution and phase rows.
+/// The sessions the db `schema` names in its execution and phase rows
+/// and in its key/value rows.
 fn sessions_named(conn: &Connection, schema: &str) -> Result<BTreeSet<String>, String> {
     let mut out = BTreeSet::new();
-    for table in ["executions", "phase_outcomes"] {
-        if !sql(has_column(conn, schema, table, "session"))? {
-            continue;
-        }
+    for table in ["executions", "phase_outcomes", "session_metadata"] {
         let mut statement =
             sql(conn.prepare(&format!("SELECT DISTINCT session FROM {schema}.{table}")))?;
         let rows = sql(statement.query_map([], |r| r.get::<_, String>(0)))?;
@@ -278,8 +287,13 @@ fn sessions_named(conn: &Connection, schema: &str) -> Result<BTreeSet<String>, S
 
 /// The execution a series is recorded under, present before the series
 /// is: the writer's own guard (`SqliteReporter::upsert_instance`), for
-/// a series whose execution row its db never wrote.
-fn ensure_execution(conn: &Connection, session: &str, exec_id: i64) -> Result<(), String> {
+/// a series whose execution row its db never wrote. A series of the
+/// whole session (`None`) has no execution, and no row is written for
+/// it.
+fn ensure_execution(conn: &Connection, session: &str, exec_id: Option<i64>) -> Result<(), String> {
+    let Some(exec_id) = exec_id else {
+        return Ok(());
+    };
     sql(conn.execute(
         "INSERT OR IGNORE INTO main.executions (session, exec_id, verb, started_at_nanos) \
          VALUES (?1, ?2, 'pending', 0)",
@@ -293,33 +307,34 @@ fn ensure_execution(conn: &Connection, session: &str, exec_id: i64) -> Result<()
 /// session's name as a label that label.
 ///
 /// The first input's sessions keep their ids, so the series this
-/// touches are the ones that recorded no `session` label.
+/// touches are the ones that recorded no `session` label. Key/value
+/// rows that name no session are given the name such series are.
 fn adopt_first(conn: &Connection, names: &mut Names) -> Result<BTreeMap<String, String>, String> {
     let list = instances(conn, "main")?;
     let mut recorded: BTreeSet<String> = list.iter().map(|i| i.recorded.clone()).collect();
     recorded.extend(sessions_named(conn, "main")?);
     let own = names.assign(&recorded);
 
-    let owned = sql(has_column(conn, "main", "metric_instance", "exec_id"))?;
     let tx = sql(conn.unchecked_transaction())?;
+    for (was, name) in &own {
+        if was != name {
+            sql(conn.execute(
+                "UPDATE main.session_metadata SET session = ?1 WHERE session = ?2",
+                params![name, was],
+            ))?;
+        }
+    }
     for instance in &list {
         let name = &own[&instance.recorded];
         if instance.carries(name) {
             continue;
         }
         let (spec, labels) = instance.named(name);
-        if owned {
-            ensure_execution(conn, name, instance.exec_id)?;
-            sql(conn.execute(
-                "UPDATE main.metric_instance SET spec = ?1, session = ?2 WHERE id = ?3",
-                params![spec, name, instance.id],
-            ))?;
-        } else {
-            sql(conn.execute(
-                "UPDATE main.metric_instance SET spec = ?1 WHERE id = ?2",
-                params![spec, instance.id],
-            ))?;
-        }
+        ensure_execution(conn, name, instance.exec_id)?;
+        sql(conn.execute(
+            "UPDATE main.metric_instance SET spec = ?1, session = ?2 WHERE id = ?3",
+            params![spec, name, instance.id],
+        ))?;
         for (key, value) in &labels {
             sql(conn.execute(
                 "INSERT OR REPLACE INTO main.instance_label (instance_id, key, value) \
@@ -332,9 +347,9 @@ fn adopt_first(conn: &Connection, names: &mut Names) -> Result<BTreeMap<String, 
     Ok(own)
 }
 
-/// The columns of a sample row that every db has.
+/// The columns of a sample row.
 const SAMPLE_COLUMNS: &str = "timestamp_ms, interval_ms, count, sum, min, max, mean, stddev, \
-                              p50, p75, p90, p95, p98, p99, p999";
+                              p50, p75, p90, p95, p98, p99, p999, created_ms";
 
 /// Bring the sessions of one more db into the view `merged` is open
 /// on.
@@ -370,24 +385,17 @@ fn add_session(
     recorded.extend(sessions_named(merged, "src")?);
     let own = names.assign(&recorded);
 
-    // An instance belongs to the execution that recorded it (SRD-77):
-    // its `session` and `exec_id` columns reference an `executions`
-    // row, which the schema requires. A db from before those columns
-    // existed has neither.
-    let owned = sql(has_column(merged, "main", "metric_instance", "exec_id"))?
-        && sql(has_column(merged, "src", "metric_instance", "exec_id"))?;
-
-    // Step b: its executions, each under its session's name.
-    if owned {
-        for (was, name) in &own {
-            sql(merged.execute(
-                "INSERT OR IGNORE INTO main.executions \
-                 (session, exec_id, verb, scope, started_at_nanos, ended_at_nanos, disposition) \
-                 SELECT ?1, exec_id, verb, scope, started_at_nanos, ended_at_nanos, disposition \
-                 FROM src.executions WHERE session = ?2",
-                params![name, was],
-            ))?;
-        }
+    // Step b: its executions, each under its session's name. A series
+    // an execution recorded names that execution's row (SRD-77), which
+    // the schema requires to be there.
+    for (was, name) in &own {
+        sql(merged.execute(
+            "INSERT OR IGNORE INTO main.executions \
+             (session, exec_id, verb, scope, started_at_nanos, ended_at_nanos, disposition) \
+             SELECT ?1, exec_id, verb, scope, started_at_nanos, ended_at_nanos, disposition \
+             FROM src.executions WHERE session = ?2",
+            params![name, was],
+        ))?;
     }
 
     // Step c: each series, as a series of its own.
@@ -397,17 +405,12 @@ fn add_session(
          DELETE FROM temp.merge_remap;",
     ))?;
     {
-        let mut insert = sql(merged.prepare(if owned {
+        let mut insert = sql(merged.prepare(
             "INSERT INTO main.metric_instance (family_id, spec, session, exec_id) \
              VALUES (\
                (SELECT id FROM main.metric_family WHERE name = ?1 AND type = ?2), \
-               ?3, ?4, ?5)"
-        } else {
-            "INSERT INTO main.metric_instance (family_id, spec) \
-             VALUES (\
-               (SELECT id FROM main.metric_family WHERE name = ?1 AND type = ?2), \
-               ?3)"
-        }))?;
+               ?3, ?4, ?5)",
+        ))?;
         let mut label = sql(merged.prepare(
             "INSERT INTO main.instance_label (instance_id, key, value) VALUES (?1, ?2, ?3)",
         ))?;
@@ -420,18 +423,14 @@ fn add_session(
             } else {
                 instance.named(name)
             };
-            let inserted = if owned {
-                ensure_execution(merged, name, instance.exec_id)?;
-                insert.execute(params![
-                    instance.family,
-                    instance.kind,
-                    spec,
-                    name,
-                    instance.exec_id
-                ])
-            } else {
-                insert.execute(params![instance.family, instance.kind, spec])
-            };
+            ensure_execution(merged, name, instance.exec_id)?;
+            let inserted = insert.execute(params![
+                instance.family,
+                instance.kind,
+                spec,
+                name,
+                instance.exec_id
+            ]);
             // The spec is a series' identity, and every series of the
             // view carries a session name no other session has. One
             // that is already there is a db whose own rows disagree.
@@ -447,17 +446,10 @@ fn add_session(
     }
 
     // Its samples, each under its series' row in the view.
-    let created = sql(has_column(merged, "main", "sample_value", "created_ms"))?
-        && sql(has_column(merged, "src", "sample_value", "created_ms"))?;
-    let columns = if created {
-        format!("{SAMPLE_COLUMNS}, created_ms")
-    } else {
-        SAMPLE_COLUMNS.to_string()
-    };
     sql(merged.execute(
         &format!(
-            "INSERT INTO main.sample_value (instance_id, {columns}) \
-             SELECT r.new_id, {columns} \
+            "INSERT INTO main.sample_value (instance_id, {SAMPLE_COLUMNS}) \
+             SELECT r.new_id, {SAMPLE_COLUMNS} \
              FROM src.sample_value sv JOIN temp.merge_remap r ON r.src_id = sv.instance_id"
         ),
         [],
@@ -466,60 +458,31 @@ fn add_session(
     // Step d: phase outcomes, when each phase of the source started and
     // ended, which a report reads as its phase times (SRD-116 §15). A
     // row is keyed by its session and execution, so two sessions' rows
-    // stand side by side. A db from before the times were stored has
-    // none to bring.
-    if sql(has_column(
-        merged,
-        "main",
-        "phase_outcomes",
-        "ended_at_nanos",
-    ))? && sql(has_column(
-        merged,
-        "src",
-        "phase_outcomes",
-        "ended_at_nanos",
-    ))? {
-        for (was, name) in &own {
-            sql(merged.execute(
-                "INSERT OR IGNORE INTO main.phase_outcomes \
-                 (session, exec_id, phase_name, phase_labels, status, duration_secs, \
-                  started_at_nanos, ended_at_nanos) \
-                 SELECT ?1, exec_id, phase_name, phase_labels, status, duration_secs, \
-                        started_at_nanos, ended_at_nanos \
-                 FROM src.phase_outcomes WHERE session = ?2",
-                params![name, was],
-            ))?;
-        }
+    // stand side by side.
+    for (was, name) in &own {
+        sql(merged.execute(
+            "INSERT OR IGNORE INTO main.phase_outcomes \
+             (session, exec_id, phase_name, phase_labels, status, duration_secs, \
+              started_at_nanos, ended_at_nanos) \
+             SELECT ?1, exec_id, phase_name, phase_labels, status, duration_secs, \
+                    started_at_nanos, ended_at_nanos \
+             FROM src.phase_outcomes WHERE session = ?2",
+            params![name, was],
+        ))?;
     }
 
-    // Step e: session_metadata, the keys the view does not have. The
-    // table has no session in its key, so one session's value is never
-    // put where another's is.
-    sql(merged.execute(
-        "INSERT OR IGNORE INTO main.session_metadata (key, value) \
-         SELECT key, value FROM src.session_metadata",
-        [],
-    ))?;
+    // Step e: its key/value rows, each under its session's name. A row
+    // is keyed by its session, so every session's rows are in the view
+    // and none stands where another's does.
+    for (was, name) in &own {
+        sql(merged.execute(
+            "INSERT INTO main.session_metadata (session, key, value) \
+             SELECT ?1, key, value FROM src.session_metadata WHERE session = ?2",
+            params![name, was],
+        ))?;
+    }
 
     sql(tx.commit())?;
     sql(merged.execute("DETACH DATABASE src", []))?;
     Ok(own)
-}
-
-/// Whether `table` of the db `schema` has the column `column`. A table
-/// the db does not have has no columns.
-fn has_column(
-    conn: &Connection,
-    schema: &str,
-    table: &str,
-    column: &str,
-) -> rusqlite::Result<bool> {
-    let mut statement = conn.prepare(&format!("PRAGMA {schema}.table_info({table})"))?;
-    let names = statement.query_map([], |r| r.get::<_, String>(1))?;
-    for name in names {
-        if name? == column {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }

@@ -86,9 +86,12 @@ pub enum ExecutionSelection {
     All,
     /// Only the newest execution of each session that recorded the
     /// family (its max `exec_id`); instances that only ran in older
-    /// executions are excluded.
+    /// executions are excluded. A family no execution recorded, which
+    /// a session holds as series of its own (SRD-77 §Invariants, 6),
+    /// is read whole.
     Latest,
-    /// One specific `exec_id`, of each session.
+    /// One specific `exec_id`, of each session. A series of the whole
+    /// session is of no execution, and is not selected.
     Specific(u64),
 }
 
@@ -328,7 +331,12 @@ impl SqliteDataSource {
             .unwrap_or_default();
         let exec_filter = match self.selection {
             ExecutionSelection::Specific(n) => format!("AND mi.exec_id = {n} "),
-            ExecutionSelection::Latest => "AND mi.exec_id = \
+            // `IS`, so that a family whose series have no execution
+            // (their column is NULL, and so is the newest) is read: a
+            // session-wide family is the session's, whichever execution
+            // is newest. A store in the earlier layout holds such a
+            // series under execution 0, which compares the same way.
+            ExecutionSelection::Latest => "AND mi.exec_id IS \
                 (SELECT MAX(newest.exec_id) FROM metric_instance newest \
                  WHERE newest.family_id = ?1 AND newest.session = mi.session) "
                 .to_string(),

@@ -329,7 +329,28 @@ pub(crate) fn summary_tables(
             // Case 5: persist + render.
             (Some(name), true, Some(spec_text)) => {
                 let cfg = parse_spec_or_exit(name, spec_text);
-                reporter.set_metadata(&format!("summary.{name}"), &cfg.raw);
+                // A stored table is a row of one session (SRD-77
+                // §Invariants, 6), so the store must say which.
+                //
+                // TODO(SRD-46): nothing reads a `summary.<name>` row
+                // back. A stored table is rendered from the report
+                // items of the session's newest execution
+                // (`read_stored_summaries`), which this does not write.
+                let stored = match reporter.sessions().as_slice() {
+                    [session] => {
+                        reporter.set_session_metadata(session, &format!("summary.{name}"), &cfg.raw)
+                    }
+                    [] => Err("the store names no session to keep the table for".to_string()),
+                    several => Err(format!(
+                        "the store holds {} sessions, and a stored table is one session's: \
+                         name one session's own db",
+                        several.len()
+                    )),
+                };
+                if let Err(e) = stored {
+                    eprintln!("nmbrs report table: --create: {e}");
+                    crate::report_sessions::exit(1);
+                }
                 eprintln!(
                     "created: summary.{name} → {} (in {})",
                     cfg.raw.lines().next().unwrap_or("").trim(),

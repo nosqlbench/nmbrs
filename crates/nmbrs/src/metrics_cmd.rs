@@ -1180,10 +1180,8 @@ fn last_specs(args: &[String]) {
             std::process::exit(2);
         }
     };
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap_or(0);
-    if version < 4 {
+    let level = nmbrs_metrics::reporters::sqlite::layout::level(&conn).unwrap_or(0);
+    if !nmbrs_metrics::reporters::sqlite::layout::is_indexed(level) {
         eprintln!(
             "nmbrs metrics last: db is unindexed (live or crashed \
              session) — each lookup is a linear scan (~0.2s per \
@@ -3333,6 +3331,10 @@ fn summary_from_values(
 ///   has ended: the truthful crash/interrupt marker (SRD-93 A7).
 /// - `in-scope` — enter without exit, execution still in flight.
 ///
+/// A series of the whole session has no execution (SRD-77
+/// §Invariants, 6). Its owner is the session, which has ended when
+/// none of its executions is still in flight.
+///
 /// A db that predates the table (or an errored query) yields an
 /// empty map — the annotation column simply doesn't render.
 fn load_scope_annotations(conn: &rusqlite::Connection) -> std::collections::HashMap<i64, String> {
@@ -3341,9 +3343,13 @@ fn load_scope_annotations(conn: &rusqlite::Connection) -> std::collections::Hash
                       MAX(CASE WHEN e.event = 'exit' THEN e.reason END), \
                       MAX(CASE WHEN e.event = 'exit' \
                           THEN e.at_session_nanos END), \
-                      MAX(x.ended_at_nanos IS NOT NULL) \
+                      MAX(CASE WHEN e.exec_id IS NULL \
+                          THEN NOT EXISTS (SELECT 1 FROM executions o \
+                               WHERE o.session = e.session \
+                                 AND o.ended_at_nanos IS NULL) \
+                          ELSE x.ended_at_nanos IS NOT NULL END) \
                FROM instance_scope_event e \
-               JOIN executions x \
+               LEFT JOIN executions x \
                  ON x.session = e.session AND x.exec_id = e.exec_id \
                GROUP BY e.instance_id";
     let Ok(mut stmt) = conn.prepare(sql) else {

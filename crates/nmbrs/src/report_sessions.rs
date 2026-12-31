@@ -133,10 +133,11 @@ impl Snapshot {
             if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
                 copy_file(&wal, &with_suffix(&copy, "-wal"))?;
             }
-            // The copy is brought to the schema this build reads, as a
-            // session's own db is when a render opens it. Here it is
-            // the copy that changes.
-            nmbrs_metrics::reporters::sqlite::SqliteReporter::new(&copy)
+            // The copy is brought to the layout this build writes,
+            // whichever layout the session was recorded in. It is the
+            // copy that changes: a recorded session's own store is
+            // never converted (SRD-77 §Invariants, 6).
+            nmbrs_metrics::reporters::sqlite::SqliteReporter::open_working_copy(&copy)
                 .map_err(|e| format!("open the copy of '{}': {e}", db.display()))?;
             self.session_dbs.push(copy);
         }

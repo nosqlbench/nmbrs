@@ -79,6 +79,14 @@ pub(super) fn select(
     // The series: every one of the family, in the query's range. The
     // session's series carry no execution, so `exec_id` is not asked
     // of them here; it is applied below with the activation's labels.
+    //
+    // TODO(SRD-118 §5.1): the source's own execution selection is
+    // still applied by `fetch`. Under `Specific`, and under `Latest`
+    // where a phase recorded the family itself, it leaves the
+    // session's series out, and the phases that recorded none of
+    // their own then read nothing. A series of the whole session
+    // should be read here whichever execution is selected, and
+    // paired with the selected execution's activations by time.
     let named: Vec<Matcher> = keep("__name__").collect();
     let (own, hosts): (Vec<Stored>, Vec<Stored>) = source
         .fetch(conn, &named, start_ms, end_ms)?

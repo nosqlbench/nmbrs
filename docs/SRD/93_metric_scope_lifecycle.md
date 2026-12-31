@@ -218,7 +218,9 @@ SRD-93 completes the scaffold instead of caching around it.
 CREATE TABLE IF NOT EXISTS instance_scope_event (
     instance_id      INTEGER NOT NULL REFERENCES metric_instance(id),
     session          TEXT    NOT NULL,
-    exec_id          INTEGER NOT NULL,
+    -- NULL for a series of the whole session, which has no execution
+    -- (SRD-77 §Invariants, 6).
+    exec_id          INTEGER,
     event            TEXT    NOT NULL CHECK (event IN ('enter','exit')),
     -- enter: 'first_sample'. exit: 'scope_close' | 'shutdown'.
     reason           TEXT    NOT NULL,
@@ -228,7 +230,9 @@ CREATE TABLE IF NOT EXISTS instance_scope_event (
     -- metric_instance.spec / exemplar.labels_spec — the event
     -- feed is self-describing without joins.
     spec             TEXT    NOT NULL,
-    PRIMARY KEY (instance_id, exec_id, event)
+    -- A series belongs to one execution or to none, so the series and
+    -- the event are the key.
+    PRIMARY KEY (instance_id, event)
 ) WITHOUT ROWID;
 ```
 
@@ -253,6 +257,31 @@ microseconds; adding one would be glut.
 | 2 | v1 tables + read indexes (existing `INDEXED_VERSION`) |
 | 3 | v2 tables — adds `instance_scope_event` (new `SCHEMA_VERSION`) |
 | 4 | v2 tables + read indexes (new `INDEXED_VERSION`) |
+| 5 | the tables of [SRD-77](77_working_sessions_and_refine.md) §Invariants, 6 |
+| 6 | those tables + read indexes |
+
+> **Levels 5 and 6 (2026-12-31).** Three tables changed with the
+> rulings recorded in SRD-77 §Invariants, 6. In `metric_instance` and
+> in `instance_scope_event`, a series of the whole session has no
+> execution: its `exec_id` is NULL, where levels 3 and 4 held it under
+> execution 0 with a row of `executions` written to stand for that
+> execution. `instance_scope_event` is keyed by the series and the
+> event. `session_metadata` is keyed by session and key, so the origin
+> of a session's clock (M2) is that session's row, and the two
+> session-time views read each row's own session's origin.
+>
+> A store is made at level 5, in the transaction that makes its
+> tables, and stamped 6 when its read indexes are built. A store at
+> level 3 or 4 is read as it is and stays at its own levels: it is
+> indexed to 4, never moved to 5, and never recorded into (SRD-77
+> §Invariants, 6). A store below level 3 is refused when it is opened;
+> the convergence described below this note, from levels 1 and 2, is
+> no longer done. The levels and the three tables are in
+> `nmbrs_metrics::reporters::sqlite::layout`.
+>
+> A build from before level 5 takes any level of 4 or more for its
+> own layout. It must not be used to record into a store at level 5
+> or 6.
 
 `create_schema` runs its (all-`IF NOT EXISTS`) DDL when
 `version < 3` and stamps 3; `ensure_read_indexes` runs when
@@ -265,8 +294,10 @@ forward-compatible.
 
 Two clocks, one derivation:
 
-- **Durable anchor.** At session creation the runtime writes
-  `session_metadata['session_epoch_utc_nanos']` = UTC epoch nanos,
+- **Durable anchor.** At session creation the runtime writes the
+  session's `session_metadata` row `session_epoch_utc_nanos` = UTC
+  epoch nanos (from level 5 the row is keyed by the session, so each
+  session a store holds has its own origin),
   with INSERT-only semantics (never replaced — a resume or refine
   reopening the session must not move the epoch; the existing
   `INSERT OR REPLACE` helper at `reporters/sqlite.rs:232` is not

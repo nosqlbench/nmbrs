@@ -606,12 +606,15 @@ pub fn init_empty_session(
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("create session dir {}: {e}", dir.display()))?;
     {
-        // `SqliteReporter::new` creates the schema; writing the
-        // invariant `session` key seeds session_metadata. Dropping
-        // the reporter flushes (writes auto-commit).
+        // `SqliteReporter::new` creates the schema; recording the
+        // session writes its id and the origin of its clock, which is
+        // this moment. Dropping the reporter flushes (writes
+        // auto-commit).
         let mut reporter = nmbrs_metrics::reporters::sqlite::SqliteReporter::new(&metrics_db)
             .map_err(|e| format!("create metrics.db at {}: {e}", metrics_db.display()))?;
-        reporter.set_metadata("session", id);
+        reporter
+            .record_session(id)
+            .map_err(|e| format!("create metrics.db at {}: {e}", metrics_db.display()))?;
     }
     point_latest_at(&dir);
     Ok(dir)

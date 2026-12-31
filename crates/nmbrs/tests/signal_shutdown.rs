@@ -10,7 +10,7 @@
 //! Two spawned-process cases:
 //! 1. one SIGTERM → level-1 graceful: the run drains and the shutdown
 //!    ceremony completes — WAL consolidated into a self-contained db
-//!    (`user_version = 2`, no `-wal` sidecar) with the execution row's
+//!    (at its layout's indexed level, no `-wal` sidecar) with the execution row's
 //!    disposition stamped;
 //! 2. three SIGTERMs while an op sleeps 60 s in the adapter → the
 //!    ladder climbs graceful → cancel-ops → force-exit, and the
@@ -152,12 +152,16 @@ fn sigterm_drives_graceful_shutdown_with_consolidated_db() {
     let conn =
         rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .expect("open consolidated db read-only");
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .expect("read user_version");
+    use nmbrs_metrics::reporters::sqlite::layout::{self, StoreLayout};
+    let level = layout::level(&conn).expect("read the store's level");
     assert_eq!(
-        version, 4,
-        "shutdown must leave the db at v2-tables + indexes (SRD-93 ladder)"
+        StoreLayout::of(&conn).expect("the store's layout"),
+        StoreLayout::Current,
+        "a new session's store is in this build's layout"
+    );
+    assert!(
+        layout::is_indexed(level),
+        "shutdown must leave the db with its read indexes built (SRD-93 ladder), level {level}"
     );
     let disposition: Option<String> = conn
         .query_row(

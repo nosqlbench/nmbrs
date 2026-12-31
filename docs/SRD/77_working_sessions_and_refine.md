@@ -476,6 +476,45 @@ surface usable.
 5. **`sessions/latest` always points at a valid session
    directory.** Stale / broken latest symlinks are an
    operational bug (separate work).
+6. **What a run records is fact, not a register** (rulings of
+   2026-12-31). A sample is only ever appended. Every series is
+   anchored to its session, and below the session tier to its
+   execution; nothing recorded for one session or execution is
+   written over what another recorded. Choosing among executions
+   (the newest of a series, within its session) is a reader's job
+   and is never done by removing rows.
+   - **The one exception** is checkpoint resume
+     ([SRD-44](44_workload_checkpointing.md) §"Metrics
+     invalidation on re-run"): a phase that re-runs on resume has
+     its earlier samples removed first and its outcome row
+     replaced. It is stated there and is not a pattern to repeat.
+   - **A session-wide series is anchored to its session alone.** A
+     series measured for the whole session (host measurement, a
+     tailed log) carries `session` and no `exec_id`, and the store
+     holds it with no execution: there is no execution id that
+     stands for "none" and no execution row written to hold such a
+     series. Readers pair it with phases by time, within its
+     session ([SRD-118](118_host_measurement.md)).
+   - **The session's key/value rows are keyed by session and
+     key.** A session's id, the origin of its clock and the report
+     tables stored in it are that session's rows, so a view of
+     several sessions carries each session's. A stored report
+     table written again replaces itself: it is configuration, not
+     a measurement.
+   - **A store recorded before these rulings is read, and is not
+     recorded into.** The store states its layout as a level
+     ([SRD-93](93_metric_scope_lifecycle.md) M1). The earlier layout
+     held a session-wide series under execution 0, with a row of
+     `executions` written to stand for that execution, and keyed
+     the session's key/value rows by key alone. This build reads
+     such a store as it is and converts nothing in it. It does not
+     record into it: `resume` and `refine` of a session whose store
+     is in the earlier layout are refused before anything is
+     written to the session, and the message says to start a new
+     session. A stored table cannot be added to such a store
+     either. What is converted is a report's working copy of the
+     store ([SRD-116](116_report_presentation.md) §13), so that
+     sessions recorded in either layout are read together in one.
 
 ---
 

@@ -106,8 +106,18 @@ fn read(view: &Path, selection: ExecutionSelection) -> Vec<(String, Vec<f64>)> {
 fn series_of_two_sessions_with_the_same_labels_stay_two_series() {
     let dir = scratch("same-labels");
     let inputs = vec![
-        db_with_gauge(&dir, "a", &[("session", "s1"), ("k", "10")], 0.80),
-        db_with_gauge(&dir, "b", &[("session", "s2"), ("k", "10")], 0.90),
+        db_with_gauge(
+            &dir,
+            "a",
+            &[("session", "s1"), ("exec_id", "1"), ("k", "10")],
+            0.80,
+        ),
+        db_with_gauge(
+            &dir,
+            "b",
+            &[("session", "s2"), ("exec_id", "1"), ("k", "10")],
+            0.90,
+        ),
     ];
     let (view, names) = view_of(&dir, &inputs);
 
@@ -115,11 +125,11 @@ fn series_of_two_sessions_with_the_same_labels_stay_two_series() {
         instances(&view),
         [
             (
-                "recall_mean{k=\"10\",session=\"s1\"}".to_string(),
+                "recall_mean{exec_id=\"1\",k=\"10\",session=\"s1\"}".to_string(),
                 "s1".to_string()
             ),
             (
-                "recall_mean{k=\"10\",session=\"s2\"}".to_string(),
+                "recall_mean{exec_id=\"1\",k=\"10\",session=\"s2\"}".to_string(),
                 "s2".to_string()
             ),
         ]
@@ -137,6 +147,109 @@ fn series_of_two_sessions_with_the_same_labels_stay_two_series() {
         2,
         "each session's execution comes with its series"
     );
+}
+
+/// Every session's key/value rows are in the view, under the name the
+/// session reads under: its id as it recorded it, the origin of its
+/// clock, and a table stored in it. Sessions that recorded one id keep
+/// their own rows apart (SRD-77 §Invariants, 6).
+#[test]
+fn every_sessions_key_value_rows_are_in_the_view() {
+    let dir = scratch("key-value");
+    let run = |file: &str, value: f64| {
+        let db = db_with_gauge(
+            &dir,
+            file,
+            &[("session", "run"), ("exec_id", "1"), ("k", "10")],
+            value,
+        );
+        let mut reporter = SqliteReporter::new(&db).unwrap();
+        reporter.record_session("run").unwrap();
+        reporter
+            .set_session_metadata("run", "summary.peak", file)
+            .unwrap();
+        db
+    };
+    let inputs = vec![run("p1", 0.80), run("p2", 0.90)];
+    let (view, _) = view_of(&dir, &inputs);
+
+    let conn = Connection::open(&view).unwrap();
+    let rows: Vec<(String, String, String)> = conn
+        .prepare(
+            "SELECT session, key, value FROM session_metadata \
+             WHERE key IN ('session', 'summary.peak') ORDER BY session, key",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    let row = |session: &str, key: &str, value: &str| {
+        (session.to_string(), key.to_string(), value.to_string())
+    };
+    assert_eq!(
+        rows,
+        [
+            row("run", "session", "run"),
+            row("run", "summary.peak", "p1"),
+            row("run~2", "session", "run"),
+            row("run~2", "summary.peak", "p2"),
+        ]
+    );
+    assert_eq!(
+        count(
+            &view,
+            "SELECT count(DISTINCT session) FROM session_metadata \
+             WHERE key = 'session_epoch_utc_nanos'"
+        ),
+        2,
+        "each session has the origin of its own clock"
+    );
+}
+
+/// A series measured for the whole session has no execution in the
+/// view either, and no execution row is written to stand for one.
+#[test]
+fn a_series_of_the_whole_session_has_no_execution_in_the_view() {
+    let dir = scratch("session-wide");
+    let inputs = vec![
+        db_with_gauge(&dir, "a", &[("session", "s1"), ("k", "10")], 0.80),
+        db_with_gauge(&dir, "b", &[("session", "s2"), ("k", "10")], 0.90),
+    ];
+    let (view, _) = view_of(&dir, &inputs);
+    assert_eq!(
+        count(
+            &view,
+            "SELECT count(*) FROM metric_instance WHERE exec_id IS NULL"
+        ),
+        2
+    );
+    assert_eq!(count(&view, "SELECT count(*) FROM executions"), 0);
+    assert_eq!(
+        read(&view, ExecutionSelection::LatestPerInstance),
+        [
+            ("s1".to_string(), vec![0.80]),
+            ("s2".to_string(), vec![0.90])
+        ]
+    );
+}
+
+/// The view is written in one layout. A store that states the earlier
+/// layout's level is refused as it is: it is read together with others
+/// through a working copy brought to this build's layout.
+#[test]
+fn a_store_in_the_earlier_layout_is_not_read_together_as_it_is() {
+    let dir = scratch("earlier-layout");
+    let inputs = vec![
+        db_with_gauge(&dir, "a", &[("session", "s1")], 0.80),
+        db_with_gauge(&dir, "b", &[("session", "s2")], 0.90),
+    ];
+    Connection::open(&inputs[1])
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 4;")
+        .unwrap();
+    let refused = write(&dir.join("view.db"), &inputs).unwrap_err();
+    assert!(refused.contains("store layout"), "{refused}");
 }
 
 /// Sessions whose series differ are in the view too, each series under
@@ -226,11 +339,15 @@ fn the_newest_execution_of_a_series_is_found_within_its_session() {
 #[test]
 fn sessions_that_recorded_one_id_are_read_apart() {
     let dir = scratch("one-id");
-    let inputs = vec![
-        db_with_gauge(&dir, "p1", &[("session", "run"), ("k", "10")], 0.80),
-        db_with_gauge(&dir, "p2", &[("session", "run"), ("k", "10")], 0.90),
-        db_with_gauge(&dir, "p3", &[("session", "run"), ("k", "10")], 0.95),
-    ];
+    let run = |file: &str, value: f64| {
+        db_with_gauge(
+            &dir,
+            file,
+            &[("session", "run"), ("exec_id", "1"), ("k", "10")],
+            value,
+        )
+    };
+    let inputs = vec![run("p1", 0.80), run("p2", 0.90), run("p3", 0.95)];
     for (db, started) in inputs.iter().zip([10_i64, 20, 30]) {
         Connection::open(db)
             .unwrap()
@@ -238,7 +355,7 @@ fn sessions_that_recorded_one_id_are_read_apart() {
                 "INSERT INTO phase_outcomes \
                  (session, exec_id, phase_name, phase_labels, status, duration_secs, \
                   started_at_nanos, ended_at_nanos) \
-                 VALUES ('run', 0, 'load', '', 'completed', 1.0, ?1, ?1 + 1)",
+                 VALUES ('run', 1, 'load', '', 'completed', 1.0, ?1, ?1 + 1)",
                 [started],
             )
             .unwrap();

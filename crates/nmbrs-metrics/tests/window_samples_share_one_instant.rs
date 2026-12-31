@@ -98,7 +98,7 @@ fn every_sample_of_a_window_carries_the_windows_instant() {
     let db = sb.db();
     {
         let mut writer = SqliteReporter::new(&db).expect("open");
-        writer.set_metadata("session", "s1");
+        writer.record_session("s1").unwrap();
         writer.report(&window(Instant::now(), 1));
     }
     let times = sample_times(&db);
@@ -113,7 +113,7 @@ fn two_windows_are_two_instants_the_time_between_their_seals_apart() {
     let second = first + Duration::from_secs(30);
     {
         let mut writer = SqliteReporter::new(&db).expect("open");
-        writer.set_metadata("session", "s1");
+        writer.record_session("s1").unwrap();
         writer.report(&window(first, 1));
         writer.report(&window(second, 2));
     }

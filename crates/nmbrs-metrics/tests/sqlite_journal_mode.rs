@@ -76,7 +76,7 @@ fn side_files(db: &Path) -> Vec<String> {
 /// write, consolidate, close.
 fn run_and_end_a_session(db: &Path) {
     let mut writer = SqliteReporter::open_live(db).expect("open live");
-    writer.set_metadata("session", "s1");
+    writer.record_session("s1").unwrap();
     assert_eq!(header_mode(db), WAL, "a live session's db is in WAL mode");
     writer.consolidate_wal();
 }
@@ -87,7 +87,7 @@ fn new_creates_a_db_in_rollback_mode() {
     let db = sb.db();
     {
         let mut reporter = SqliteReporter::new(&db).expect("open");
-        reporter.set_metadata("session", "s1");
+        reporter.record_session("s1").unwrap();
     }
     assert_eq!(header_mode(&db), ROLLBACK);
     assert!(side_files(&db).is_empty(), "{:?}", side_files(&db));
@@ -113,7 +113,9 @@ fn opening_an_ended_session_again_keeps_rollback_mode() {
     {
         let mut reporter = SqliteReporter::new(&db).expect("reopen");
         // A write, as `summary --create` makes one.
-        reporter.set_metadata("note", "written after the session ended");
+        reporter
+            .set_session_metadata("s1", "note", "written after the session ended")
+            .unwrap();
     }
     assert_eq!(header_mode(&db), ROLLBACK);
     assert!(side_files(&db).is_empty(), "{:?}", side_files(&db));
@@ -150,13 +152,17 @@ fn new_leaves_a_live_session_in_wal_mode() {
     let sb = Sandbox::new("live");
     let db = sb.db();
     let mut writer = SqliteReporter::open_live(&db).expect("open live");
-    writer.set_metadata("session", "s1");
+    writer.record_session("s1").unwrap();
     {
         let mut other = SqliteReporter::new(&db).expect("second opener");
-        other.set_metadata("note", "written beside the live writer");
+        other
+            .set_session_metadata("s1", "note", "written beside the live writer")
+            .unwrap();
     }
     assert_eq!(header_mode(&db), WAL);
-    writer.set_metadata("after", "the writer still writes");
+    writer
+        .set_session_metadata("s1", "after", "the writer still writes")
+        .unwrap();
     writer.consolidate_wal();
     drop(writer);
     assert_eq!(header_mode(&db), ROLLBACK);
