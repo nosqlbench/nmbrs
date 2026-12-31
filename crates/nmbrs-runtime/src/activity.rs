@@ -3173,11 +3173,23 @@ impl Activity {
         // watch, built under the supervisor's fork of the phase scope
         // and evaluated per tick below. Fire at most once per phase.
         let mut policy_tripped = false;
+        // Whether the phase's rate limiter was closed for a stop.
+        let mut rate_closed = false;
         loop {
             fiber_pool.reap_finished();
             let n = fiber_pool.tracked_count();
             if n == 0 {
                 break;
+            }
+            // A stop, from any source, releases the fibers waiting for
+            // the phase's rate: what they were waiting to send is not
+            // sent (SRD-83).
+            if !rate_closed
+                && activity.stopped()
+                && let Some(rl) = rate_limiter.as_ref()
+            {
+                rl.close();
+                rate_closed = true;
             }
             if let Some(governor) = throttle_governor.as_mut() {
                 governor.tick(
@@ -4861,8 +4873,16 @@ async fn executor_task(
             crate::polydat_nodes::runtime_context::set_task_cycle(cycle);
 
             let wait_start = Instant::now();
-            if let Some(ref rl) = rate_limiter {
-                rl.acquire().await;
+            if let Some(ref rl) = rate_limiter
+                && rl.acquire().await.is_none()
+            {
+                // The phase stopped while this op waited for its turn
+                // (SRD-83): it is not sent, and is no longer in flight.
+                activity
+                    .metrics
+                    .ops_finished
+                    .fetch_add(1, Ordering::Relaxed);
+                break;
             }
             let wait_nanos = wait_start.elapsed().as_nanos() as u64;
 

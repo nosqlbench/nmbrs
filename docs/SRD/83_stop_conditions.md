@@ -283,6 +283,18 @@ and the phase-end outcome records the chosen axes. A scenario shell's
 fired condition aborts in-flight siblings via the same cooperative path
 (SRD-82 Part 4).
 
+> **Amended 2026-12-30: a fiber waiting for the phase's rate is at a
+> boundary.** Nothing of the op it is waiting to send has been sent.
+> A stop, from any source, closes the phase's rate limiter: every
+> fiber waiting for its turn is released, and the op it was waiting
+> to send is not sent. So a phase that stops sends nothing after the
+> stop, and ends without waiting out a rate interval. Before this the
+> waiting fiber took its turn: a goal phase that asked once every five
+> seconds sent one more request and ended five seconds after its goal
+> held, and the phase's recorded end was that much later than the
+> event it waited for. An op waiting at a `rate:` of its own (the op
+> wrapper) is in flight, and drains as any op in flight does.
+
 > **Implemented 2026-06-16** (`nmbrs-runtime::stop_conditions`,
 > `workload_shell`, `activity`, `executor`). Each `StopCondition` carries
 > an `effect: Outcome`; `StopConditionSet::evaluate` returns

@@ -115,27 +115,35 @@ impl RateLimiter {
 
     /// Acquire one operation permit. Blocks (async) if rate-limited.
     ///
-    /// Returns the current backlog in ticks (waiting pool value).
+    /// Returns the current backlog in ticks (waiting pool value), or
+    /// `None` when the limiter is [closed](Self::close): the caller
+    /// has no permit and sends nothing.
     ///
     /// Reads `ticks_per_op` atomically, so a concurrent
     /// [`Self::reconfigure`] takes effect on the next call.
-    pub async fn acquire(&self) -> i64 {
+    pub async fn acquire(&self) -> Option<i64> {
         self.state.blocks.fetch_add(1, Ordering::Relaxed);
         let permits = self.state.ticks_per_op.load(Ordering::Relaxed);
 
         // Acquire permits from the semaphore — this is the blocking point.
         // forget() the permit so tokens are permanently consumed (not
         // returned on drop). The refill task is the only source of new
-        // permits.
-        let permit = self
-            .state
-            .active_pool
-            .acquire_many(permits)
-            .await
-            .expect("semaphore closed unexpectedly");
+        // permits. A closed semaphore answers every waiter at once.
+        let permit = self.state.active_pool.acquire_many(permits).await.ok()?;
         permit.forget();
 
-        self.state.waiting_pool.load(Ordering::Relaxed)
+        Some(self.state.waiting_pool.load(Ordering::Relaxed))
+    }
+
+    /// Close the limiter: every caller waiting in [`Self::acquire`] is
+    /// released with `None`, and so is every later call.
+    ///
+    /// What paces a phase's ops is closed when the phase stops
+    /// (SRD-83), so a fiber waiting for its turn is released at once
+    /// and the op it was waiting to send is not sent. Closing is
+    /// final, and closing twice is closing once.
+    pub fn close(&self) {
+        self.state.active_pool.close();
     }
 
     /// Current wait time in nanoseconds (backlog converted to nanos).

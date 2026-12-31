@@ -35,7 +35,10 @@
 //! let limiter = RateLimiter::start(RateSpec::new(1_000.0));
 //!
 //! for _ in 0..10_000 {
-//!     let backlog_ticks = limiter.acquire().await;
+//!     // `None` once the limiter is closed: nothing more is sent.
+//!     let Some(backlog_ticks) = limiter.acquire().await else {
+//!         break;
+//!     };
 //!     // ... do work ...
 //!     # let _ = backlog_ticks;
 //! }

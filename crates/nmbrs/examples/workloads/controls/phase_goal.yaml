@@ -12,6 +12,9 @@
 #            failure, and the run summary names it.
 #   stopped  the same rule with `effect: stop`. The phase is cut short
 #            of its end: `… stopped by`, stored as interrupted.
+#   paced    a goal on a phase that sends one op every half second.
+#            When the goal holds, the op waiting for its turn is not
+#            sent: the phase ends with exactly the ops the goal counted.
 #
 #   nmbrs run workload=phase_goal.yaml scenario=missed
 
@@ -29,6 +32,8 @@ scenarios:
       phases: [reach]
   stopped:
     - cut_short
+  paced:
+    - asks
 
 phases:
   reach:
@@ -51,6 +56,17 @@ phases:
       q:
         stmt: "SELECT 1;"
 
+  asks:
+    cycles: 400
+    concurrency: 1
+    rate: 2
+    stop_when:
+      - when: 'cycles_total >= 3'
+        effect: complete
+    ops:
+      q:
+        stmt: "SELECT 1;"
+
 #@ case a_goal_met_completes_the_phase
 #@   run scenario=met
 #@   expect 1 completed, 0 failed
@@ -69,3 +85,12 @@ phases:
 #@   run scenario=stopped
 #@   expect 1 completed, 0 failed
 #@   expect stop condition tripped in phase 'cut_short'
+#
+#@ case a_stop_sends_nothing_that_was_waiting_for_its_turn
+#@   run scenario=paced
+#@   expect 1 completed, 0 failed
+#@   expect goal met in phase 'asks'
+#@   metric cycles_total{phase="asks"}
+#@     at-least 3
+#@     at-most 3
+#@     series one
