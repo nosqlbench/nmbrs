@@ -459,5 +459,8 @@ pub(super) fn bring_copy_to_current(conn: &Connection) -> Result<(), String> {
     restored.map_err(|e| format!("convert the copy: {e}"))
 }
 
+mod newest;
+pub use newest::{newest_execution, newest_execution_in};
+
 #[cfg(test)]
 mod tests;

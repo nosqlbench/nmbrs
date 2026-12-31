@@ -289,18 +289,18 @@ impl ExecutionQualifier {
     }
 }
 
-/// Read the maximum `exec_id` recorded in the session's
-/// `phase_outcomes` table — i.e. "which execution_id is the
-/// most recent one in this session's history". Used by
-/// [`ExecutionQualifier::latest`] to resolve the latest-
-/// execution intent into a concrete id.
+/// The newest execution of the session in `session_dir`: the
+/// highest-numbered row of its `executions`, as the store's layout
+/// defines it for every reader
+/// ([`nmbrs_metrics::reporters::sqlite::layout::newest_execution_in`]).
+/// Used by [`ExecutionQualifier::latest`] to resolve the
+/// latest-execution intent into a concrete id.
 ///
 /// Returns `None` when:
 /// - The session dir doesn't exist
 /// - The sqlite file doesn't exist (no run captured yet)
-/// - The `phase_outcomes` table is empty or absent
-///
-/// `O(1)` against the PK index — no full scan.
+/// - The session ran no execution, or its store has no `executions`
+///   table
 pub fn latest_exec_id_for_session(session_dir: &std::path::Path) -> Option<u64> {
     let db_path = session_dir.join("metrics.db");
     if !db_path.exists() {
@@ -311,25 +311,7 @@ pub fn latest_exec_id_for_session(session_dir: &std::path::Path) -> Option<u64> 
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .ok()?;
-    let table_exists: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master \
-         WHERE type='table' AND name='phase_outcomes')",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .map(|n| n != 0)
-        .unwrap_or(false);
-    if !table_exists {
-        return None;
-    }
-    let max: Option<i64> = conn
-        .query_row("SELECT MAX(exec_id) FROM phase_outcomes", [], |r| {
-            r.get::<_, Option<i64>>(0)
-        })
-        .ok()
-        .flatten();
-    max.map(|v| v.max(0) as u64)
+    nmbrs_metrics::reporters::sqlite::layout::newest_execution_in(&conn)
 }
 
 impl RefinePlan {
@@ -709,21 +691,31 @@ mod tests {
         assert!(q.matches_all());
     }
 
-    /// `latest()` resolves to `Specific(max_exec_id)` when the
-    /// session db carries phase_outcomes — pins the "no
-    /// implicit aggregation default" invariant: even the
+    /// A session db with a row of `executions` for each of `ids`.
+    fn make_db_with_executions(dir: &Path, ids: &[u64]) {
+        let conn = rusqlite::Connection::open(dir.join("metrics.db")).unwrap();
+        conn.execute(
+            "CREATE TABLE executions (session TEXT NOT NULL, exec_id INTEGER NOT NULL, \
+             PRIMARY KEY (session, exec_id))",
+            [],
+        )
+        .unwrap();
+        for id in ids {
+            conn.execute(
+                "INSERT INTO executions (session, exec_id) VALUES ('s', ?1)",
+                [*id as i64],
+            )
+            .unwrap();
+        }
+    }
+
+    /// `latest()` resolves to the session's newest execution — pins
+    /// the "no implicit aggregation default" invariant: even the
     /// `latest` constructor narrows to one execution.
     #[test]
     fn execution_qualifier_latest_resolves_to_max_exec_id() {
         let tmp = tempfile::tempdir().unwrap();
-        make_db_with_outcomes(
-            tmp.path(),
-            &[
-                (1, "p1", "", "completed"),
-                (3, "p2", "", "completed"),
-                (2, "p3", "", "completed"),
-            ],
-        );
+        make_db_with_executions(tmp.path(), &[1, 3, 2]);
         let q = ExecutionQualifier::latest(tmp.path());
         assert_eq!(
             q.specific_id(),
@@ -752,10 +744,29 @@ mod tests {
         );
     }
 
-    /// Db with no `phase_outcomes` table at all (legacy /
-    /// pre-SRD-77 session) must STILL produce Specific(1) —
-    /// callers can't drift into aggregate just because the
-    /// table is missing.
+    /// The newest execution is the newest the session started. One
+    /// that has started and finished no phase yet is already it: the
+    /// phase outcomes are not what says which execution is newest.
+    #[test]
+    fn execution_qualifier_latest_is_an_execution_that_has_finished_no_phase() {
+        let tmp = tempfile::tempdir().unwrap();
+        make_db_with_executions(tmp.path(), &[1, 2]);
+        let conn = rusqlite::Connection::open(tmp.path().join("metrics.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE phase_outcomes (session TEXT, exec_id INTEGER, phase_name TEXT);
+             INSERT INTO phase_outcomes VALUES ('s', 1, 'p1');",
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(
+            ExecutionQualifier::latest(tmp.path()).specific_id(),
+            Some(2)
+        );
+    }
+
+    /// Db with no `executions` table at all must STILL produce
+    /// Specific(1) — callers can't drift into aggregate just
+    /// because the table is missing.
     #[test]
     fn execution_qualifier_latest_on_missing_table_yields_specific_1() {
         let tmp = tempfile::tempdir().unwrap();

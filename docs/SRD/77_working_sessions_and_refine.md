@@ -510,6 +510,20 @@ surface usable.
      reader takes this rule from one place
      (`nmbrs_metrics::queryapi::sqlite::selection`): a command that
      writes its own statements does not decide it again.
+   - **The latest execution is the session's newest** (ruling of
+     2026-12-31): the highest-numbered row of its `executions`. An
+     execution is in that table from the moment it starts, so one
+     that has started and has finished no phase is already the
+     latest. `latest` is `<n>` for that number, in each session: a
+     series that only an older execution recorded is not read under
+     it, and a session that ran no execution has none to read. The
+     newest execution of each series is another selection, with its
+     own name (`latest-per-instance`, the default of a query or a
+     report). Queries, reports, a report's phase times, the summary
+     table, `replay` and the `nmbrs metrics` listings all take the
+     definition from one place
+     (`nmbrs_metrics::reporters::sqlite::layout::newest_execution`).
+     No execution is numbered 0.
    - **The session's key/value rows are keyed by session and
      key.** A session's id, the origin of its clock and the report
      tables stored in it are that session's rows, so a view of

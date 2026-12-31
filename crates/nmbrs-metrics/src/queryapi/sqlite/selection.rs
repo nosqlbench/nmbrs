@@ -14,13 +14,21 @@
 //! |-----------|--------------------------------|-------------------------------|
 //! | `LatestPerInstance`, `All` | every one (the newest is picked after the read) | whole |
 //! | `Specific(n)` | those of execution `n` | the samples that cover any of execution `n`'s span |
-//! | `Latest` | those of the newest execution that recorded the family | the samples that cover any of the session's newest execution's span |
+//! | `Latest` | those of the session's newest execution | the samples that cover any of that execution's span |
+//!
+//! **The newest execution of a session** is the highest-numbered row
+//! of its `executions` ([`newest_execution`], defined with the store's
+//! layout). `Latest` is
+//! `Specific(n)` for that `n`, in each session: a family that only an
+//! older execution recorded is not read under it, and a session that
+//! ran no execution has none to read. This is the one definition, for
+//! every reader that asks for the latest.
 //!
 //! An execution's span is from its start to its end, or to no end while
 //! it runs. A sample covers the stretch from `timestamp − interval` to
-//! `timestamp`. A session that recorded no execution has no span to
-//! read over: `Specific(n)` then reads nothing of it, as of any series,
-//! and `Latest` reads its series whole.
+//! `timestamp`. No execution is numbered 0: the earlier store layout
+//! wrote a row numbered 0 to stand for the series of the whole session
+//! (`layout`), and it is not one.
 //!
 //! A phase-framed read (SRD-118 §5.1) pairs the session's series with
 //! phases itself, frame by frame, so it asks for them
@@ -33,6 +41,7 @@
 
 use super::ExecutionSelection;
 use crate::reporters::sqlite::layout;
+pub use crate::reporters::sqlite::layout::newest_execution;
 
 /// How a read takes the series of the whole session when one execution
 /// is selected.
@@ -55,38 +64,65 @@ fn covers_span(sv: &str) -> String {
     )
 }
 
+/// Which execution a read is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Of {
+    /// The execution with this number, in each session.
+    Numbered(u64),
+    /// Each session's newest execution.
+    Newest,
+}
+
 /// What a read of one execution takes from a store, as SQL conditions
 /// for a reader that writes its own statements.
 ///
-/// The two conditions are asked together: [`series`](Self::series) of
-/// each series, and [`sample`](Self::sample) of each of its samples.
+/// [`series`](Self::series) is asked of each series and
+/// [`sample`](Self::sample) of each of its samples, together.
+/// [`recorded_by`](Self::recorded_by) is asked of any other row that
+/// names its session and its execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionRead {
-    exec_id: u64,
+    of: Of,
 }
 
 impl ExecutionRead {
     /// A read of the execution `exec_id`, of each session in the store.
     pub fn of(exec_id: u64) -> Self {
-        Self { exec_id }
+        Self {
+            of: Of::Numbered(exec_id),
+        }
+    }
+
+    /// A read of each session's newest execution
+    /// ([`newest_execution`]).
+    pub fn newest() -> Self {
+        Self { of: Of::Newest }
+    }
+
+    /// The SQL expression for the number of the execution read, in the
+    /// session the SQL expression `session` names.
+    fn id(&self, session: &str) -> String {
+        match self.of {
+            Of::Numbered(n) => n.to_string(),
+            Of::Newest => newest_execution(session),
+        }
+    }
+
+    /// The condition that the row `row`, which names its `session` and
+    /// its `exec_id` (a phase's outcome, an execution's key/value row),
+    /// is of the execution read.
+    pub fn recorded_by(&self, row: &str) -> String {
+        format!("{row}.exec_id = {}", self.id(&format!("{row}.session")))
     }
 
     /// The condition that the series `mi` (a row of `metric_instance`)
     /// is one this read takes: one the execution recorded, or one of
     /// the whole session where the session ran the execution.
-    ///
-    /// An execution that started at 0 is not one: the earlier store
-    /// layout wrote such a row to stand for the series of the whole
-    /// session (`layout`), and it has no span.
     pub fn series(&self, mi: &str) -> String {
         let of_session = layout::series_of_the_session(mi);
-        let n = self.exec_id;
-        format!(
-            "((NOT {of_session} AND {mi}.exec_id = {n}) \
-              OR ({of_session} AND EXISTS (SELECT 1 FROM executions e \
-                      WHERE e.session = {mi}.session AND e.exec_id = {n} \
-                        AND e.started_at_nanos > 0)))"
-        )
+        let recorded = self.recorded_by(mi);
+        let ran = self.ran(mi, "");
+        format!("((NOT {of_session} AND {recorded}) OR ({of_session} AND {ran}))")
     }
 
     /// The condition that the sample `sv` (a row of `sample_value`) of
@@ -95,58 +131,38 @@ impl ExecutionRead {
     /// session those that cover any of the execution's span.
     pub fn sample(&self, mi: &str, sv: &str) -> String {
         let of_session = layout::series_of_the_session(mi);
-        let n = self.exec_id;
-        let covers = covers_span(sv);
+        let covered = self.ran(mi, &format!(" AND {}", covers_span(sv)));
+        format!("(NOT {of_session} OR {covered})")
+    }
+
+    /// The condition that the session of the series `mi` ran the
+    /// execution read, as the row `e` of `executions`, of which `and`
+    /// asks more.
+    fn ran(&self, mi: &str, and: &str) -> String {
+        let id = self.id(&format!("{mi}.session"));
         format!(
-            "(NOT {of_session} OR EXISTS (SELECT 1 FROM executions e \
-                  WHERE e.session = {mi}.session AND e.exec_id = {n} \
-                    AND e.started_at_nanos > 0 AND {covers}))"
+            "EXISTS (SELECT 1 FROM executions e \
+                     WHERE e.session = {mi}.session AND e.exec_id = {id} \
+                       AND e.exec_id > 0{and})"
         )
     }
 }
 
 /// The SQL that narrows a read of the series `mi` and their samples
 /// `sv` to `selection`: empty, or a condition that begins with `AND`.
-///
-/// The condition for [`ExecutionSelection::Latest`] names the family
-/// as the statement's first parameter (`?1`).
-///
-/// An execution that started at 0 is not one, as in [`ExecutionRead`].
 pub(super) fn condition(selection: ExecutionSelection, session_series: SessionSeries) -> String {
-    let of_session = layout::series_of_the_session("mi");
-    let covers = covers_span("sv");
-    let (own, span) = match selection {
+    let read = match selection {
         ExecutionSelection::All | ExecutionSelection::LatestPerInstance => return String::new(),
-        ExecutionSelection::Specific(n) => {
-            let read = ExecutionRead::of(n);
-            return match session_series {
-                SessionSeries::OverSpan => {
-                    format!("AND {} AND {} ", read.series("mi"), read.sample("mi", "sv"))
-                }
-                SessionSeries::Whole => {
-                    format!("AND ({of_session} OR mi.exec_id = {n}) ")
-                }
-            };
+        ExecutionSelection::Specific(n) => ExecutionRead::of(n),
+        ExecutionSelection::Latest => ExecutionRead::newest(),
+    };
+    match session_series {
+        SessionSeries::OverSpan => {
+            format!("AND {} AND {} ", read.series("mi"), read.sample("mi", "sv"))
         }
-        ExecutionSelection::Latest => (
-            "mi.exec_id = (SELECT MAX(newest.exec_id) FROM metric_instance newest \
-                           WHERE newest.family_id = ?1 AND newest.session = mi.session)"
-                .to_string(),
-            format!(
-                "(NOT EXISTS (SELECT 1 FROM executions x \
-                              WHERE x.session = mi.session AND x.started_at_nanos > 0) \
-                  OR EXISTS (SELECT 1 FROM executions e \
-                             WHERE e.session = mi.session \
-                               AND e.exec_id = (SELECT MAX(x.exec_id) FROM executions x \
-                                                WHERE x.session = mi.session \
-                                                  AND x.started_at_nanos > 0) \
-                               AND {covers}))"
-            ),
-        ),
-    };
-    let session = match session_series {
-        SessionSeries::Whole => of_session.clone(),
-        SessionSeries::OverSpan => format!("({of_session} AND {span})"),
-    };
-    format!("AND ((NOT {of_session} AND {own}) OR {session}) ")
+        SessionSeries::Whole => {
+            let of_session = layout::series_of_the_session("mi");
+            format!("AND ({of_session} OR {}) ", read.recorded_by("mi"))
+        }
+    }
 }

@@ -218,10 +218,39 @@ fn an_execution_that_has_not_ended_is_read_to_the_end_of_the_series() {
 fn a_session_with_no_execution_has_no_span_to_read_over() {
     let db = store_with("no-execution", |conn| host_gauge(conn, "t", None));
     let of_t: &[(&str, &str)] = &[("__name__", "host_gauge"), ("session", "t")];
-    // There is no newest execution to choose, so nothing is left out.
-    assert_eq!(values(&db, ExecutionSelection::Latest, of_t).len(), 9);
+    // The session ran no execution, so it has no newest one.
+    assert!(values(&db, ExecutionSelection::Latest, of_t).is_empty());
     // Execution 1 is another session's.
     assert!(values(&db, ExecutionSelection::Specific(1), of_t).is_empty());
+    // Its series is read whole where no one execution is asked for.
+    assert_eq!(values(&db, ExecutionSelection::All, of_t).len(), 9);
+    assert_eq!(
+        values(&db, ExecutionSelection::LatestPerInstance, of_t).len(),
+        9
+    );
+}
+
+/// The latest execution is the session's newest, by its `executions`
+/// rows. A family that only an older execution recorded is not read
+/// under it: the newest execution of each series is another selection.
+#[test]
+fn latest_is_the_sessions_newest_execution() {
+    let db = store_with("newest", |conn| {
+        // Execution 3 has started and has recorded nothing yet.
+        execution(conn, "s", 3, 5000, None);
+    });
+    let depth: &[(&str, &str)] = &[("__name__", "depth")];
+    assert!(values(&db, ExecutionSelection::Latest, depth).is_empty());
+    assert_eq!(
+        values(&db, ExecutionSelection::Latest, depth),
+        values(&db, ExecutionSelection::Specific(3), depth)
+    );
+    assert_eq!(
+        values(&db, ExecutionSelection::LatestPerInstance, depth),
+        [20.0]
+    );
+    // The session's series has no sample in execution 3's span yet.
+    assert!(values(&db, ExecutionSelection::Latest, HOST).is_empty());
 }
 
 #[test]

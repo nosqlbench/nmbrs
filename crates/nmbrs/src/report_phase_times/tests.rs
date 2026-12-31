@@ -46,7 +46,11 @@ fn a_value_holding_a_separator_keeps_it() {
 fn db() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
-        "CREATE TABLE phase_outcomes (
+        "CREATE TABLE executions (
+            session TEXT NOT NULL, exec_id INTEGER NOT NULL,
+            PRIMARY KEY (session, exec_id));
+         INSERT INTO executions VALUES ('s', 1), ('s', 2);
+         CREATE TABLE phase_outcomes (
             session TEXT NOT NULL, exec_id INTEGER NOT NULL, phase_name TEXT NOT NULL,
             phase_labels TEXT NOT NULL, status TEXT NOT NULL, duration_secs REAL NOT NULL,
             started_at_nanos INTEGER NOT NULL, ended_at_nanos INTEGER NOT NULL,
@@ -101,7 +105,8 @@ fn a_phase_that_ran_has_its_three_times_and_one_that_did_not_has_none() {
 fn two_sessions_phases_are_each_read_from_their_own_newest_execution() {
     let conn = db();
     conn.execute_batch(
-        "INSERT INTO phase_outcomes VALUES
+        "INSERT INTO executions VALUES ('t', 1);
+         INSERT INTO phase_outcomes VALUES
             ('t', 1, 'load', '(depth=10)', 'completed', 6.0, 2000000000, 8000000000);",
     )
     .unwrap();
@@ -144,6 +149,20 @@ fn the_newest_execution_of_a_phase_is_the_one_read() {
     let gate = |selection| value(&series(&conn, selection, 0).unwrap(), DURATION, "gate");
     assert!(gate(ExecutionSelection::Latest).is_empty());
     assert_eq!(gate(ExecutionSelection::LatestPerInstance), [1.5e9]);
+}
+
+/// The latest execution is the newest the session started. One that
+/// has started and finished no phase is already it, and holds no
+/// phase's times yet.
+#[test]
+fn an_execution_that_has_finished_no_phase_is_the_latest() {
+    let conn = db();
+    conn.execute_batch("INSERT INTO executions VALUES ('s', 3);")
+        .unwrap();
+    let load = |selection| value(&series(&conn, selection, 0).unwrap(), DURATION, "load");
+    assert!(load(ExecutionSelection::Latest).is_empty());
+    assert_eq!(load(ExecutionSelection::Specific(2)), [4.0e9]);
+    assert_eq!(load(ExecutionSelection::LatestPerInstance), [4.0e9]);
 }
 
 #[test]

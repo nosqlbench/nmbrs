@@ -1766,7 +1766,7 @@ pub(crate) fn parse_execution_selection(
 ) -> Result<nmbrs_metrics::queryapi::sqlite::ExecutionSelection, String> {
     use nmbrs_metrics::queryapi::sqlite::ExecutionSelection;
     match s.trim() {
-        "latest-per-instance" | "per-instance" | "" => Ok(ExecutionSelection::LatestPerInstance),
+        "latest-per-instance" => Ok(ExecutionSelection::LatestPerInstance),
         "all" => Ok(ExecutionSelection::All),
         "latest" => Ok(ExecutionSelection::Latest),
         other => other

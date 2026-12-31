@@ -26,6 +26,17 @@ mod inner {
     /// `session_metadata` for dbs written before the per-execution
     /// metadata split. The natural read for "the report/summary/etc.
     /// definitions of the most recent execution".
+    ///
+    /// TODO(SRD-77 §Invariants, 6): this and the two readers below
+    /// take the newest execution that stored the key, across the
+    /// whole store, and not the session's newest execution
+    /// (`layout::newest_execution`), which is what "latest" means for
+    /// every other reader. They differ where the newest execution
+    /// stored no such key: while it runs (report items are stored when
+    /// a run ends), or where its workload declares no report. A report
+    /// is then resolved from an older execution's items. They also
+    /// name no session, so in a store of several sessions the highest
+    /// number of any session is taken for all of them.
     pub fn latest_execution_metadata_like(
         conn: &Connection,
         key_like: &str,
@@ -2199,11 +2210,11 @@ mod inner {
         /// One execution, by its id: what a run's own summary reads,
         /// which knows the execution it is.
         One(u64),
-        /// Each session's latest execution: the highest id that
-        /// session's phases ran under, and 1 for a session that stored
-        /// no phase. A db holds one session, or the several a render
-        /// reads together (SRD-116 §13), and each session numbers its
-        /// own executions, so the latest is found per session.
+        /// Each session's newest execution
+        /// ([`layout::newest_execution`]). A db holds one session, or
+        /// the several a render reads together (SRD-116 §13), and each
+        /// session numbers its own executions, so the newest is found
+        /// per session.
         LatestOfEachSession,
     }
 
@@ -2459,13 +2470,14 @@ mod inner {
             // active phase contributes a row by default; the
             // `report:` block (SRD-46) decides what gets
             // rendered into which file.
-            let (narrowed, params): (&str, Vec<i64>) = match executions {
-                SummaryExecutions::All => ("", Vec::new()),
-                SummaryExecutions::One(id) => ("AND mi.exec_id = ?1", vec![id as i64]),
+            let (narrowed, params): (String, Vec<i64>) = match executions {
+                SummaryExecutions::All => (String::new(), Vec::new()),
+                SummaryExecutions::One(id) => ("AND mi.exec_id = ?1".to_string(), vec![id as i64]),
                 SummaryExecutions::LatestOfEachSession => (
-                    "AND mi.exec_id = COALESCE(
-                         (SELECT MAX(po.exec_id) FROM phase_outcomes po
-                          WHERE po.session = mi.session), 1)",
+                    format!(
+                        "AND mi.exec_id = {}",
+                        layout::newest_execution("mi.session")
+                    ),
                     Vec::new(),
                 ),
             };

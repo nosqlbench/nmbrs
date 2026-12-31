@@ -10,7 +10,7 @@
 //! is read from the stored times, as three series for every phase that
 //! ran: [`STARTED`], [`ENDED`] and [`DURATION`].
 
-use nmbrs_metrics::queryapi::sqlite::ExecutionSelection;
+use nmbrs_metrics::queryapi::sqlite::{ExecutionRead, ExecutionSelection};
 use nmbrs_metrics::queryapi::{Sample, Series};
 use rusqlite::Connection;
 
@@ -52,7 +52,7 @@ pub(crate) fn series(
     if !stores_times(conn).map_err(|e| format!("read phase times: {e}"))? {
         return Ok(Vec::new());
     }
-    let mut ran = read(conn).map_err(|e| format!("read phase times: {e}"))?;
+    let mut ran = read(conn, selection).map_err(|e| format!("read phase times: {e}"))?;
     select(&mut ran, selection);
 
     let mut out = Vec::with_capacity(ran.len() * NAMES.len());
@@ -86,14 +86,26 @@ fn stores_times(conn: &Connection) -> rusqlite::Result<bool> {
         .all(|c| columns.iter().any(|have| have == c)))
 }
 
-/// Every phase the session stored a start and an end for.
-fn read(conn: &Connection) -> rusqlite::Result<Vec<Ran>> {
-    let mut statement = conn.prepare(
-        "SELECT session, exec_id, phase_name, phase_labels, started_at_nanos, ended_at_nanos \
-         FROM phase_outcomes \
-         WHERE started_at_nanos > 0 AND ended_at_nanos >= started_at_nanos \
-         ORDER BY session, phase_name, phase_labels, exec_id",
-    )?;
+/// Every phase the session stored a start and an end for, of the
+/// execution `selection` names where it names one. What one execution
+/// is, and which is a session's latest, is the store reader's to say
+/// ([`ExecutionRead`]).
+fn read(conn: &Connection, selection: ExecutionSelection) -> rusqlite::Result<Vec<Ran>> {
+    let of_execution = match selection {
+        ExecutionSelection::Specific(id) => Some(ExecutionRead::of(id)),
+        ExecutionSelection::Latest => Some(ExecutionRead::newest()),
+        ExecutionSelection::All | ExecutionSelection::LatestPerInstance => None,
+    }
+    .map(|read| format!("AND {} ", read.recorded_by("po")))
+    .unwrap_or_default();
+    let mut statement = conn.prepare(&format!(
+        "SELECT po.session, po.exec_id, po.phase_name, po.phase_labels, \
+                po.started_at_nanos, po.ended_at_nanos \
+         FROM phase_outcomes po \
+         WHERE po.started_at_nanos > 0 AND po.ended_at_nanos >= po.started_at_nanos \
+         {of_execution}\
+         ORDER BY po.session, po.phase_name, po.phase_labels, po.exec_id"
+    ))?;
     statement
         .query_map([], |r| {
             Ok(Ran {
@@ -108,35 +120,26 @@ fn read(conn: &Connection) -> rusqlite::Result<Vec<Ran>> {
         .collect()
 }
 
-/// Keep the executions `selection` names, as the metric source does
-/// for a metric's instances.
+/// Where `selection` is the newest execution of each phase, keep
+/// that one, as the metric source does for a metric's instances. One
+/// named execution was chosen when the rows were read.
 fn select(ran: &mut Vec<Ran>, selection: ExecutionSelection) {
-    let newest = |of: &dyn Fn(&Ran, &Ran) -> bool, ran: &[Ran]| -> Vec<i64> {
-        ran.iter()
-            .map(|r| {
-                ran.iter()
-                    .filter(|other| of(r, other))
-                    .map(|other| other.exec_id)
-                    .max()
-                    .unwrap_or(r.exec_id)
-            })
-            .collect()
-    };
-    match selection {
-        ExecutionSelection::All => {}
-        ExecutionSelection::Specific(id) => ran.retain(|r| r.exec_id == id as i64),
-        ExecutionSelection::Latest => {
-            let keep = newest(&|a, b| a.session == b.session, ran);
-            retain_where(ran, &keep);
-        }
-        ExecutionSelection::LatestPerInstance => {
-            let same_phase = |a: &Ran, b: &Ran| {
-                a.session == b.session && a.phase == b.phase && a.labels == b.labels
-            };
-            let keep = newest(&same_phase, ran);
-            retain_where(ran, &keep);
-        }
+    if selection != ExecutionSelection::LatestPerInstance {
+        return;
     }
+    let same_phase =
+        |a: &Ran, b: &Ran| a.session == b.session && a.phase == b.phase && a.labels == b.labels;
+    let keep: Vec<i64> = ran
+        .iter()
+        .map(|r| {
+            ran.iter()
+                .filter(|other| same_phase(r, other))
+                .map(|other| other.exec_id)
+                .max()
+                .unwrap_or(r.exec_id)
+        })
+        .collect();
+    retain_where(ran, &keep);
 }
 
 /// Keep each phase whose execution is the one named for it.

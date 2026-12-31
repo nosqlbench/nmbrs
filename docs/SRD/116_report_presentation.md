@@ -900,7 +900,8 @@ nmbrs report all workload=suite.yaml \
   and since no series of one session meets another's, two sessions'
   numbers are never compared. Each session's series is read from that
   session's newest execution of it, and `executions: latest` is each
-  session's latest. A series of the whole session has no execution,
+  session's newest execution, whichever series it recorded (SRD-77
+  §Invariants, 6). A series of the whole session has no execution,
   and is read for one over that execution's span in its own session
   (SRD-77 §Invariants, 6).
 - **The activity table lists each session's activities.** The table

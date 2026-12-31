@@ -84,11 +84,12 @@ pub enum ExecutionSelection {
     /// No execution filtering — every matching sample across every
     /// execution is included.
     All,
-    /// Only the newest execution of each session that recorded the
-    /// family (its max `exec_id`); instances that only ran in older
-    /// executions are excluded. A series of the whole session, which
-    /// no execution recorded (SRD-77 §Invariants, 6), is read over the
-    /// span of the session's newest execution.
+    /// The newest execution of each session: the highest-numbered row
+    /// of its `executions`. It is [`Specific`](Self::Specific) for
+    /// that number, so a series that only an older execution recorded
+    /// is not read. A series of the whole session, which no execution
+    /// recorded (SRD-77 §Invariants, 6), is read over that execution's
+    /// span.
     Latest,
     /// One specific `exec_id`, of each session. A series of the whole
     /// session is read over the span of that execution: the samples
@@ -462,8 +463,8 @@ mod series;
 pub use names::default_column_for_type;
 use names::*;
 use regexp::*;
-pub use selection::ExecutionRead;
 use selection::SessionSeries;
+pub use selection::{ExecutionRead, newest_execution};
 pub use series::parse_labels_spec;
 use series::*;
 
