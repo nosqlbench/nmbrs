@@ -142,14 +142,32 @@ fn plain_text_no_bindings() {
     assert_eq!(lines[2], "static text");
 }
 
+/// A bare `{name}` refers to a name that exists. Beside an expression
+/// that reads the name, it is the op's inferred input and takes the
+/// op's ordinal, whatever the name is.
 #[test]
-fn reference_bind_point_cycle() {
-    // {cycle} without double braces — resolved as coordinate reference.
-    let (stdout, stderr, ok) = run_inline("c={cycle}", 3);
-    assert!(ok, "nmbrs failed: {stderr}");
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines[0], "c=0");
-    assert_eq!(lines[2], "c=2");
+fn a_reference_reads_the_input_an_expression_infers() {
+    for name in ["turn", "cycle"] {
+        let (stdout, stderr, ok) = run_inline(&format!("c={{{name}}} n={{{{{name} + 1}}}}"), 3);
+        assert!(ok, "{name}: nmbrs failed: {stderr}");
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines[0], "c=0 n=1", "{name}");
+        assert_eq!(lines[2], "c=2 n=3", "{name}");
+    }
+}
+
+/// A bare `{name}` that nothing declares and no source reads names
+/// nothing, and is refused the same way under every name.
+#[test]
+fn a_reference_to_no_name_is_refused_whatever_the_name() {
+    for name in ["turn", "cycle"] {
+        let (_stdout, stderr, ok) = run_inline(&format!("c={{{name}}}"), 3);
+        assert!(!ok, "{name}: a reference to nothing ran");
+        assert!(
+            stderr.contains(&format!("undeclared placeholder `{{{name}}}`")),
+            "{name}: {stderr}"
+        );
+    }
 }
 
 #[test]

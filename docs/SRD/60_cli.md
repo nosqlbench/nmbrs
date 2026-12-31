@@ -191,16 +191,36 @@ Evaluate a Polydat expression and render outputs to the terminal:
 
 ### Inline Workloads
 
-    nmbrs run op='hello {cycle}'
-    nmbrs run op='id={{mod(hash(cycle), 1000)}} name={{number_to_words(cycle)}}'
+    nmbrs run op='hello {{turn}}'
+    nmbrs run op='id={{mod(hash(turn), 1000)}} name={{number_to_words(turn)}}'
+    nmbrs run op='x := cos(to_f64(turn)); y := sin(to_f64(turn))'
 
 The `op=` parameter synthesizes a complete workload from a single
-template string. `{{expr}}` are inline Polydat expressions compiled
-into the kernel. `{name}` are bind point references. Semicolons
-separate multiple ops with optional ratio prefixes: `3:read;1:write`.
+value, read one of two ways (amended 2026-12-31):
+
+- **A bindings block.** A value with a `name := expr` statement is
+  polydat source, its statements separated by `;`. Each binding's name
+  is a field of the one op, so any adapter consumes them (stdout prints
+  them, the plotter plots them). A trailing statement that is a bare
+  expression is the field `out`. A value that has a binding and does
+  not compile is read as a template.
+- **A template.** Any other value is op text. `{{expr}}` is an inline
+  polydat expression compiled into the kernel, and `{name}` is a
+  reference to a name that exists. Semicolons separate multiple ops
+  with optional ratio prefixes: `3:read;1:write`.
+
+Either way the inputs are the names the polydat source reads and
+nothing declares (SRD-10 §"Names a Scope Reads"), whatever they are
+called: the three lines above read `turn`, and nothing in nmbrs knows
+that name. A value with no binding and no braces is text, so
+`op=tick` and `op='hash(turn)'` print themselves; the expression is
+written `op='{{hash(turn)}}'` or `op='out := hash(turn)'`. Until this
+amendment the choice was made by compiling the value with an input
+named `cycle` declared, so `op=cycle` printed an ordinal and `op=turn`
+printed the word.
 
 Single-brace expressions are also supported when the content is
-auto-detected as a Polydat expression: `{hashed_uuid(hash(cycle))}`,
+auto-detected as a Polydat expression: `{hashed_uuid(hash(turn))}`,
 `{:=expr}`, `{:=expr:=}`.
 
 `op=` and `workload=` are mutually exclusive; `op=` takes precedence.

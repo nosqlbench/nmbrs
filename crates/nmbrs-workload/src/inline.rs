@@ -30,7 +30,7 @@ use crate::model::{BindingsDef, ParsedOp, Workload};
 /// the ratio:
 ///
 /// ```text
-/// "3:read {{cycle}};1:write {{mod(cycle, 100)}}"
+/// "3:read {{turn}};1:write {{mod(turn, 100)}}"
 /// ```
 ///
 /// # Examples
@@ -38,7 +38,7 @@ use crate::model::{BindingsDef, ParsedOp, Workload};
 /// ```
 /// use nmbrs_workload::inline::synthesize_inline_workload;
 ///
-/// let w = synthesize_inline_workload("hello {{cycle}}").unwrap();
+/// let w = synthesize_inline_workload("hello {{turn}}").unwrap();
 /// assert_eq!(w.ops.len(), 1);
 /// assert_eq!(w.ops[0].name, "inline_0");
 /// ```
@@ -47,12 +47,11 @@ pub fn synthesize_inline_workload(op_template: &str) -> Result<Workload, String>
         return Err("op= value is empty".into());
     }
 
-    // Polydat bindings-block form: `op='a := ...; b := ...'`. When the
-    // whole value is a set of `name := expr` assignments that compiles
-    // as valid Polydat, treat it as a bindings block whose binding
-    // names become the op's fields — so any adapter consumes the named
-    // outputs (stdout prints them, plotter plots them). Falls through
-    // to the text-template form when it isn't valid Polydat.
+    // Polydat bindings-block form: `op='a := ...; b := ...'`. A value
+    // with a `name := expr` statement that compiles is a bindings block
+    // whose binding names become the op's fields — so any adapter
+    // consumes the named outputs (stdout prints them, plotter plots
+    // them). Any other value is a text template.
     if let Some(w) = try_polydat_block_workload(op_template) {
         return Ok(w);
     }
@@ -80,14 +79,11 @@ pub fn synthesize_inline_workload(op_template: &str) -> Result<Workload, String>
         }
     }
 
-    // Build Polydat source. The `input cycle: u64` line is always emitted
-    // for inline mode: `cycle` is the wire name CLI users reference
-    // (via `{cycle}` placeholders) without writing any explicit
-    // bindings block, so the inline parser makes that convention
-    // explicit in the generated model. Without this declaration the
-    // workload-level placeholder validator can't see `cycle` as a
-    // known wire name and rejects `{cycle}` as undeclared.
-    let mut polydat_source = String::from("input cycle: u64\n");
+    // Build Polydat source: one binding for each inline expression and
+    // nothing else. It declares no input: the names the expressions read
+    // that nothing declares are the inputs their scope infers, whatever
+    // they are called (SRD-10 §"Names a Scope Reads").
+    let mut polydat_source = String::new();
     for (i, expr) in inline_exprs.iter().enumerate() {
         polydat_source.push_str(&format!("__inline_{i} := {expr}\n"));
     }
@@ -110,7 +106,9 @@ pub fn synthesize_inline_workload(op_template: &str) -> Result<Workload, String>
         op.tags.insert("op".to_string(), op.name.clone());
         op.tags.insert("block".to_string(), "inline".to_string());
 
-        op.bindings = BindingsDef::PolydatSource(polydat_source.clone());
+        if !polydat_source.is_empty() {
+            op.bindings = BindingsDef::PolydatSource(polydat_source.clone());
+        }
 
         ops.push(op);
     }
@@ -140,26 +138,22 @@ pub fn synthesize_inline_workload(op_template: &str) -> Result<Workload, String>
 
 // ─── Polydat-block form ─────────────────────────────────────
 
-/// Interpret `op=` as a Polydat program when it is one. The rule is
-/// uniform — there are no special syntactic cases for `name := …`
-/// vs `{…}` vs a bare expression: a candidate Polydat source is built
-/// and handed to the compiler, and if it compiles, that's a Polydat
-/// block. Its compiled OUTPUTS become the op's fields, so every
-/// adapter consumes them (stdout prints them, plotter plots them).
-/// Returns `None` when it doesn't compile, so the caller falls back
-/// to the text-template form (which still resolves `{ref}` /
+/// Interpret `op=` as a Polydat program when it is one (SRD-60 §"Inline
+/// Workloads"): a value with a `name := expr` statement, which compiles.
+/// Its bindings become the op's fields, so every adapter consumes them
+/// (stdout prints them, plotter plots them). Returns `None` for a value
+/// with no binding, and for one that does not compile, so the caller
+/// falls back to the text-template form (which still resolves `{ref}` /
 /// `{{expr}}` interpolation, i.e. the string-composite form).
+///
+/// The binding is what marks the value as polydat. A name it reads that
+/// nothing declares is an input, as in any polydat source, so a value
+/// with no binding cannot be told from text by compiling it: `tick`
+/// compiles as a program that reads an input named `tick`. No name is
+/// declared for the value, and none is known here.
 fn try_polydat_block_workload(op_template: &str) -> Option<Workload> {
-    let source = build_polydat_candidate(op_template);
-    // The compiler is the sole arbiter of "is this Polydat?". Strict:
-    // polydat makes a name read and declared nowhere a `u64` input, so
-    // without it plain text (`op=tick`) would compile as a block reading
-    // an input named `tick`. The candidate declares its one input.
-    polydat::dsl::compile(
-        &source,
-        &polydat::dsl::CompileOptions::default().strict(true),
-    )
-    .ok()?;
+    let source = build_polydat_candidate(op_template)?;
+    polydat::dsl::compile(&source, &polydat::dsl::CompileOptions::default()).ok()?;
     // Fields are the declared wire names (`name := …`) — taken from the
     // source, since the compiler mangles *output* names with `__anon`
     // suffixes whereas the wires keep their declared names (what
@@ -204,22 +198,25 @@ fn try_polydat_block_workload(op_template: &str) -> Option<Workload> {
     })
 }
 
-/// Build a candidate Polydat source from an `op=` spec: split on
-/// top-level `;` into statements, declare `cycle`, and give any bare
-/// trailing expression an `out :=` so the program has an output. An
-/// already-complete `name := …` statement is kept verbatim. This is
-/// pure source construction — whether the result is Polydat is decided
-/// by the compiler, not by inspecting the shape here.
-fn build_polydat_candidate(op_template: &str) -> String {
+/// Build a candidate Polydat source from an `op=` value that has a
+/// binding statement: split on top-level `;` into statements and give a
+/// bare trailing expression an `out :=` so it is an output. A
+/// `name := …` statement and a declaration (`input`, `extern`, `cursor`,
+/// `pragma`) are kept verbatim. `None` for a value with no binding
+/// statement, which is text. The source declares nothing of its own.
+fn build_polydat_candidate(op_template: &str) -> Option<String> {
     let segs: Vec<String> = split_top_level_semicolons(op_template)
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    let mut lines = vec!["input cycle: u64".to_string()];
+    if !segs.iter().any(|seg| has_top_level_assignment(seg)) {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(segs.len());
     let last = segs.len().saturating_sub(1);
     for (i, seg) in segs.iter().enumerate() {
-        if has_top_level_assignment(seg) {
+        if has_top_level_assignment(seg) || is_declaration(seg) {
             lines.push(seg.clone());
         } else if i == last {
             lines.push(format!("out := {seg}"));
@@ -227,7 +224,30 @@ fn build_polydat_candidate(op_template: &str) -> String {
             lines.push(format!("__expr_{i} := {seg}"));
         }
     }
-    lines.join("\n") + "\n"
+    Some(lines.join("\n") + "\n")
+}
+
+/// Whether `statement` declares a name rather than binding one.
+pub fn is_declaration(statement: &str) -> bool {
+    ["input ", "extern ", "cursor ", "pragma "]
+        .iter()
+        .any(|keyword| statement.starts_with(keyword))
+}
+
+/// A polydat expression or bindings block as an `op=` value that is read
+/// as one: `source` itself when it has a `name := expr` statement, and
+/// `out := <source>` when it is a bare expression. For a command whose
+/// argument is polydat by definition (`wiring visualize`), since an
+/// `op=` value with no binding is text.
+pub fn as_bindings_block(source: &str) -> String {
+    if split_top_level_semicolons(source)
+        .iter()
+        .any(|seg| has_top_level_assignment(seg))
+    {
+        source.to_string()
+    } else {
+        format!("out := {}", source.trim())
+    }
 }
 
 /// Declared wire names from a built candidate source: the LHS
@@ -391,11 +411,21 @@ mod tests {
         let stmt = w.ops[0].op.get("stmt").unwrap().as_str().unwrap();
         assert_eq!(stmt, "hello {__inline_0}");
         match &w.ops[0].bindings {
-            BindingsDef::PolydatSource(src) => {
-                assert!(src.contains("input cycle: u64"));
-                assert!(src.contains("__inline_0 := cycle"));
-            }
+            BindingsDef::PolydatSource(src) => assert_eq!(src, "__inline_0 := cycle\n"),
             _ => panic!("expected PolydatSource bindings"),
+        }
+    }
+
+    #[test]
+    fn an_inline_expression_declares_no_input_whatever_it_reads() {
+        for name in ["turn", "cycle", "lane"] {
+            let w = synthesize_inline_workload(&format!("hello {{{{hash({name})}}}}")).unwrap();
+            match &w.ops[0].bindings {
+                BindingsDef::PolydatSource(src) => {
+                    assert_eq!(src, &format!("__inline_0 := hash({name})\n"))
+                }
+                _ => panic!("expected PolydatSource bindings"),
+            }
         }
     }
 
@@ -433,14 +463,62 @@ mod tests {
     }
 
     #[test]
-    fn bare_polydat_expr_becomes_out_field() {
-        let w = synthesize_inline_workload("cos(to_f64(cycle))").unwrap();
-        assert_eq!(w.ops.len(), 1);
-        assert!(
-            w.ops[0].op.contains_key("out"),
-            "fields: {:?}",
-            w.ops[0].op.keys().collect::<Vec<_>>()
+    fn a_value_with_no_binding_is_text_whatever_name_it_reads() {
+        // The reading turns on the binding statement and on no name: a
+        // bare expression and a bare word are text for every name.
+        for name in ["turn", "cycle", "tick"] {
+            for value in [
+                name.to_string(),
+                format!("cos(to_f64({name}))"),
+                format!("{name} % 7"),
+            ] {
+                let w = synthesize_inline_workload(&value).unwrap();
+                assert_eq!(
+                    w.ops[0].op.get("stmt").and_then(|v| v.as_str()),
+                    Some(value.as_str())
+                );
+                assert!(w.ops[0].bindings.is_empty(), "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_binding_marks_a_block_whatever_name_it_reads() {
+        for name in ["turn", "cycle", "tick"] {
+            let w = synthesize_inline_workload(&format!("y := hash({name})")).unwrap();
+            let keys: Vec<&str> = w.ops[0].op.keys().map(|s| s.as_str()).collect();
+            assert_eq!(keys, ["y"], "{name}");
+            match &w.ops[0].bindings {
+                BindingsDef::PolydatSource(src) => {
+                    assert_eq!(src, &format!("y := hash({name})\n"))
+                }
+                _ => panic!("expected PolydatSource bindings"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_keeps_the_input_it_declares() {
+        let w = synthesize_inline_workload("input turn: u64; y := hash(turn)").unwrap();
+        let keys: Vec<&str> = w.ops[0].op.keys().map(|s| s.as_str()).collect();
+        assert_eq!(keys, ["y"]);
+        match &w.ops[0].bindings {
+            BindingsDef::PolydatSource(src) => {
+                assert_eq!(src, "input turn: u64\ny := hash(turn)\n")
+            }
+            _ => panic!("expected PolydatSource bindings"),
+        }
+    }
+
+    #[test]
+    fn a_bare_expression_is_given_as_a_block_by_binding_it_to_out() {
+        assert_eq!(
+            as_bindings_block("cos(to_f64(turn))"),
+            "out := cos(to_f64(turn))"
         );
+        assert_eq!(as_bindings_block("x := 1; y := 2"), "x := 1; y := 2");
+        let w = synthesize_inline_workload(&as_bindings_block("cos(to_f64(turn))")).unwrap();
+        assert!(w.ops[0].op.contains_key("out"));
     }
 
     #[test]
@@ -465,9 +543,9 @@ mod tests {
         assert!(has_top_level_assignment("x := 1"));
         assert!(!has_top_level_assignment("hello {{x := 1}}")); // inside braces
         assert_eq!(split_top_level_semicolons("a := 1; b := 2").len(), 2);
-        let src = build_polydat_candidate("a := 1; sin(cycle)");
-        assert!(src.contains("a := 1"));
-        assert!(src.contains("out := sin(cycle)")); // bare last → out
+        let src = build_polydat_candidate("a := 1; sin(turn)").expect("a binding marks a block");
+        assert_eq!(src, "a := 1\nout := sin(turn)\n"); // bare last → out
+        assert_eq!(build_polydat_candidate("sin(turn)"), None);
         assert_eq!(
             binding_wire_names("input cycle: u64\nt := 1\n__expr_0 := 2\nx := 3\n"),
             vec!["t".to_string(), "x".to_string()]
@@ -480,15 +558,9 @@ mod tests {
         assert_eq!(w.ops.len(), 1);
         let stmt = w.ops[0].op.get("stmt").unwrap().as_str().unwrap();
         assert_eq!(stmt, "hello world");
-        // Inline mode always emits the `input cycle: u64` line so
-        // workloads referencing `{cycle}` validate cleanly. With no
-        // inline expressions the bindings carry just that declaration
-        // and nothing else.
-        let bindings = match &w.ops[0].bindings {
-            crate::model::BindingsDef::PolydatSource(s) => s.clone(),
-            _ => panic!("expected PolydatSource"),
-        };
-        assert_eq!(bindings, "input cycle: u64\n");
+        // With no inline expression there is no polydat source, and
+        // nothing is declared on the op's behalf.
+        assert!(w.ops[0].bindings.is_empty());
     }
 
     #[test]
@@ -497,16 +569,9 @@ mod tests {
         assert_eq!(w.ops.len(), 1);
         let stmt = w.ops[0].op.get("stmt").unwrap().as_str().unwrap();
         assert_eq!(stmt, "value={cycle}");
-        // Same as `no_inline_bindings_plain_text`: a bare `{cycle}`
-        // reference doesn't introduce inline expressions, but the
-        // `input cycle: u64` convention line still gets emitted so
-        // the workload-level placeholder validator recognises the
-        // wire name.
-        let bindings = match &w.ops[0].bindings {
-            crate::model::BindingsDef::PolydatSource(s) => s.clone(),
-            _ => panic!("expected PolydatSource"),
-        };
-        assert_eq!(bindings, "input cycle: u64\n");
+        // A bare reference is no polydat source: it names something
+        // that must exist, and declares nothing.
+        assert!(w.ops[0].bindings.is_empty());
     }
 
     #[test]

@@ -699,7 +699,10 @@ struct ExprResult {
     p3_ns: f64,
 }
 
-/// Normalize an expression or file path into Polydat source.
+/// Normalize an expression or file path into Polydat source. Nothing is
+/// declared for an expression: the names it reads that it does not
+/// declare are its inputs, as in any polydat program, and the bench
+/// positions them by their place among the kernel's coordinates.
 fn normalize_source(expr: &str) -> Result<String, String> {
     if expr.ends_with(".polydat") {
         std::fs::read_to_string(expr).map_err(|e| format!("failed to read '{expr}': {e}"))
@@ -711,9 +714,9 @@ fn normalize_source(expr: &str) -> Result<String, String> {
                 .map(|l| l.trim())
                 .filter(|l| !l.is_empty() && !l.starts_with("//"))
                 .collect();
-            let mut out_lines = vec!["input cycle: u64".to_string()];
+            let mut out_lines = Vec::with_capacity(lines.len());
             for (i, line) in lines.iter().enumerate() {
-                if line.contains(":=") {
+                if line.contains(":=") || nmbrs_workload::inline::is_declaration(line) {
                     out_lines.push(line.to_string());
                 } else if i == lines.len() - 1 {
                     out_lines.push(format!("out := {line}"));
@@ -723,7 +726,7 @@ fn normalize_source(expr: &str) -> Result<String, String> {
             }
             Ok(out_lines.join("\n"))
         } else {
-            Ok(format!("input cycle: u64\nout := {expr}"))
+            Ok(format!("out := {expr}"))
         }
     }
 }

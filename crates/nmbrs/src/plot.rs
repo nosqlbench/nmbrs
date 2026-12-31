@@ -80,14 +80,16 @@ fn build_run_args(raw: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// A `.polydat` path is read as its source; anything else is the inline
-/// expression itself (the `op=` parser accepts `;`-separated `:=`
-/// bindings and auto-binds `cycle`).
+/// A `.polydat` path is read as its source; anything else is polydat
+/// written inline, `;`-separated `:=` bindings or one bare expression.
+/// An `op=` value is read as polydat only where it has a binding (SRD-60
+/// §"Inline Workloads"), so a bare expression is bound to `out`. Nothing
+/// is declared for it: the names it reads are its inputs.
 fn read_expr_or_file(arg: &str) -> Result<String, String> {
     if arg.ends_with(".polydat") {
         std::fs::read_to_string(arg).map_err(|e| format!("failed to read '{arg}': {e}"))
     } else {
-        Ok(arg.to_string())
+        Ok(nmbrs_workload::inline::as_bindings_block(arg))
     }
 }
 
@@ -195,7 +197,24 @@ mod tests {
         assert!(a.contains(&"adapter=plotter".to_string()));
         assert!(a.contains(&"render=single".to_string()));
         assert!(a.contains(&"cycles=200".to_string()));
-        assert!(a.contains(&"op=sin(cycle)".to_string()));
+        assert!(a.contains(&"op=out := sin(cycle)".to_string()), "{a:?}");
+    }
+
+    /// The argument is a wiring expression, so one with no binding is
+    /// bound to `out`; a block of bindings is passed as written. No
+    /// input is declared for either: the name the expression reads is
+    /// inferred, whatever it is.
+    #[test]
+    fn an_expression_is_bound_and_a_block_is_kept() {
+        for name in ["turn", "cycle"] {
+            let bare = args(&[&format!("sin({name})")]).unwrap();
+            assert!(bare.contains(&format!("op=out := sin({name})")), "{bare:?}");
+            let block = args(&[&format!("x := cos({name}); y := sin({name})")]).unwrap();
+            assert!(
+                block.contains(&format!("op=x := cos({name}); y := sin({name})")),
+                "{block:?}"
+            );
+        }
     }
 
     #[test]
