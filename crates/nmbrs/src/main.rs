@@ -45,6 +45,7 @@ mod report_cmd;
 mod report_frame;
 mod report_html;
 mod report_inputs;
+mod report_item_source;
 mod report_phase_times;
 mod report_scratch;
 mod report_sessions;

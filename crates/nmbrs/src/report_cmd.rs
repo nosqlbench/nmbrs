@@ -20,6 +20,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::report_item_source::ItemSource;
+
 /// Top-level dispatch for `nmbrs report ...`.
 ///
 /// The `workload=<file>` token may appear anywhere in the args
@@ -258,6 +260,7 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
     let title_faults = resolved.title_faults;
     let (document, reference) = (resolved.document, resolved.reference);
     let (mut items, items_synthesized) = (resolved.items, resolved.synthesized);
+    let source_kind = resolved.source.describe(items_synthesized);
 
     // SRD-46 routing — EXPLICIT invocation. `to:` governs the
     // automatic end-of-run render; typing `nmbrs report` is a
@@ -312,11 +315,6 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
     // nothing and touches no session dir, so the resolved/
     // output preamble would only mislead.)
     let is_synth_dump = rest.first().map(String::as_str) == Some("synth");
-    let source_kind = if workload_path.is_some() {
-        "workload yaml"
-    } else {
-        "session db (report.* metadata rows)"
-    };
     let source_path: String = workload_path
         .as_deref()
         .map(|p| p.display().to_string())
@@ -1750,6 +1748,8 @@ pub(crate) struct ResolvedReport {
     /// Whether the items were synthesized from the workload's
     /// fixtures (SRD-109), the workload declaring no `report:` items.
     pub synthesized: bool,
+    /// Where the items were read from.
+    pub source: ItemSource,
     /// The document the report renders into (SRD-116 §1), its title
     /// and subtitle with params filled.
     pub document: nmbrs_workload::report::Document,
@@ -1767,6 +1767,7 @@ impl ResolvedReport {
         Self {
             items: Vec::new(),
             synthesized: false,
+            source: ItemSource::Nothing,
             document: Default::default(),
             reference: Vec::new(),
             title_faults: Default::default(),
@@ -1838,6 +1839,7 @@ fn expand_document(
 /// must not drift, or the same report would render differently depending on how
 /// it was reached.
 fn report_from_workload(
+    source: ItemSource,
     workload: &nmbrs_workload::model::Workload,
     synthesized_only: bool,
     scenario: Option<&str>,
@@ -1895,6 +1897,7 @@ fn report_from_workload(
     Ok(ResolvedReport {
         items,
         synthesized: was_synthesized,
+        source,
         document,
         reference: workload.report.reference.clone(),
         title_faults,
@@ -1945,9 +1948,14 @@ pub(crate) fn resolve_items(
         // session's: a report is about a session, and `{table}` in a
         // query means the table that session wrote.
         let workload = report_inputs::load_workload_for_session(&resolved, Some(&db_path), cli)?;
-        return Ok(
-            report_from_workload(&workload, synthesized_only, scenario, overlay)?.finish(&db_path),
-        );
+        return Ok(report_from_workload(
+            ItemSource::WorkloadFile,
+            &workload,
+            synthesized_only,
+            scenario,
+            overlay,
+        )?
+        .finish(&db_path));
     }
     // Db fallback: read `report.<name>` rows from the session db
     // (SRD-46). Each value carries the kind keyword + name + optional
@@ -1999,6 +2007,7 @@ pub(crate) fn resolve_items(
         return Ok(ResolvedReport {
             items: out.into_iter().map(|(_, item)| item).collect(),
             synthesized: false,
+            source: ItemSource::StoredItems,
             document,
             reference: report_inputs::stored_reference(&db_path)?,
             title_faults,
@@ -2025,7 +2034,14 @@ pub(crate) fn resolve_items(
         });
         match loaded {
             Ok(w) => {
-                return Ok(report_from_workload(&w, false, scenario, overlay)?.finish(&db_path));
+                return Ok(report_from_workload(
+                    ItemSource::StoredWorkload,
+                    &w,
+                    false,
+                    scenario,
+                    overlay,
+                )?
+                .finish(&db_path));
             }
             Err(e) => {
                 eprintln!(
