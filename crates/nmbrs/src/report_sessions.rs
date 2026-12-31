@@ -11,36 +11,74 @@
 //! mode creates files beside it even for a reader, so a copy is the
 //! only reading that leaves a session's directory as it was.
 //!
-//! Several sessions are read together as one: their series are merged
-//! into one db ([`crate::db_merge`]), and what each session recorded
-//! about itself (its params, its Run Details) is read from its own
-//! copy.
+//! Several sessions are read together as one store: every series of
+//! every session, each its own session's ([`crate::sessions_view`]). What
+//! each session recorded about itself (its params, its Run Details) is
+//! read from its own copy.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use crate::db_merge;
 use crate::report_inputs::{open_read_only, session_params};
+use crate::sessions_view::{self, SessionName};
+
+/// The working directories of the snapshots that are held, for
+/// [`exit`]: ending the process drops nothing.
+static HELD: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// End the process with `code`, after removing the working copies of
+/// every snapshot that is held.
+///
+/// The report commands leave this way where they refuse or fail, so
+/// that a session's copies never outlive the command that made them.
+pub(crate) fn exit(code: i32) -> ! {
+    let held = HELD
+        .lock()
+        .map(|mut held| std::mem::take(&mut *held))
+        .unwrap_or_default();
+    for dir in &held {
+        remove(dir);
+    }
+    std::process::exit(code)
+}
+
+/// Remove a snapshot's working directory, and say so where it cannot
+/// be.
+fn remove(dir: &Path) {
+    if dir.exists()
+        && let Err(e) = std::fs::remove_dir_all(dir)
+    {
+        eprintln!(
+            "nmbrs report: could not remove the working copies at {}: {e}",
+            dir.display()
+        );
+    }
+}
 
 /// Private copies of the sessions a render reads.
 ///
 /// The copies live in a directory of their own under the temp dir,
-/// which [`Snapshot::discard`] removes.
+/// which is removed when the snapshot is dropped, and by [`exit`] where
+/// a command ends the process instead.
 pub(crate) struct Snapshot {
     /// The directory the copies are in.
     dir: PathBuf,
     /// The db every renderer reads: the one session's copy, or the
-    /// sessions' series merged.
+    /// view of the several.
     pub render_db: PathBuf,
     /// Each session's own copy, in the order the sessions were given.
     pub session_dbs: Vec<PathBuf>,
+    /// The name each session reads under in the view of several
+    /// (SRD-116 §13). Empty for one session, which is read as it
+    /// recorded itself.
+    pub names: Vec<SessionName>,
 }
 
 impl Snapshot {
-    /// Copy `dbs` and, when there are several, merge their series.
+    /// Copy `dbs` and, when there are several, build the view of them.
     ///
-    /// Several sessions that would not read together as written are
-    /// refused here, with what to do about it.
+    /// A session that reads under another name than it recorded,
+    /// because one given before it has that id, is named on stderr.
     pub(crate) fn take(dbs: &[PathBuf]) -> Result<Self, String> {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if dbs.is_empty() {
@@ -60,9 +98,13 @@ impl Snapshot {
                 .unwrap_or_default(),
             SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         ));
+        if let Ok(mut held) = HELD.lock() {
+            held.push(dir.clone());
+        }
         let mut snapshot = Self {
             render_db: PathBuf::new(),
             session_dbs: Vec::new(),
+            names: Vec::new(),
             dir,
         };
         match snapshot.fill(dbs) {
@@ -102,25 +144,72 @@ impl Snapshot {
             self.render_db = only.clone();
             return Ok(());
         }
-        same_execution_where_series_meet(dbs, &self.session_dbs)?;
-        let merged = self.dir.join("merged");
-        std::fs::create_dir_all(&merged)
-            .map_err(|e| format!("create '{}': {e}", merged.display()))?;
-        self.render_db = merged.join("metrics.db");
-        db_merge::merge_into(&self.render_db, &self.session_dbs)
-            .map_err(|e| format!("merge the sessions: {e}"))
+        let view = self.dir.join("view");
+        std::fs::create_dir_all(&view).map_err(|e| format!("create '{}': {e}", view.display()))?;
+        self.render_db = view.join("metrics.db");
+        self.names = sessions_view::write(&self.render_db, &self.session_dbs)
+            .map_err(|e| format!("read the sessions together: {e}"))?;
+        for session in self.names.iter().filter(|s| s.renamed()) {
+            eprintln!(
+                "nmbrs report: session `{}` of '{}' reads as `{}`: a session given before it \
+                 has that id",
+                session.recorded,
+                dbs[session.input].display(),
+                session.name,
+            );
+        }
+        Ok(())
+    }
+
+    /// The name the session of the `input`th db reads under, where the
+    /// view gives its sessions names and that db has one.
+    ///
+    /// `recorded` is the id the db says is its session's. A db that
+    /// names its session otherwise than its series do reads under the
+    /// one name its series have.
+    pub(crate) fn name_of(&self, input: usize, recorded: &str) -> Option<&str> {
+        let mut own = self.names.iter().filter(|s| s.input == input);
+        if let Some(named) = own.clone().find(|s| s.recorded == recorded) {
+            return Some(&named.name);
+        }
+        let first = own.next()?;
+        own.all(|other| other.name == first.name)
+            .then_some(first.name.as_str())
+    }
+
+    /// The name each session reads under in the view, in the order the
+    /// sessions were given: what Run Details shows for it. `None` for
+    /// a session the view gives no name, as when only one is read.
+    pub(crate) fn names_in_order(&self) -> Vec<Option<String>> {
+        self.session_dbs
+            .iter()
+            .enumerate()
+            .map(|(input, db)| {
+                let recorded = open_read_only(db)
+                    .ok()
+                    .and_then(|conn| {
+                        nmbrs_metrics::reporters::sqlite::latest_execution_metadata_value(
+                            &conn, "session",
+                        )
+                    })
+                    .unwrap_or_default();
+                self.name_of(input, &recorded).map(str::to_string)
+            })
+            .collect()
     }
 
     /// Remove the copies.
     pub(crate) fn discard(&self) {
-        if self.dir.exists()
-            && let Err(e) = std::fs::remove_dir_all(&self.dir)
-        {
-            eprintln!(
-                "nmbrs report: could not remove the working copies at {}: {e}",
-                self.dir.display()
-            );
+        remove(&self.dir);
+        if let Ok(mut held) = HELD.lock() {
+            held.retain(|dir| dir != &self.dir);
         }
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        self.discard();
     }
 }
 
@@ -135,60 +224,6 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
-}
-
-/// Refuse sessions that recorded one series under different
-/// executions.
-///
-/// A reader shows the newest execution of a series, which is right
-/// within a session: a refined phase replaces its earlier run. Across
-/// sessions it would show one session's series and drop the other's
-/// with nothing said, since each session numbers its own executions.
-/// Sessions that are told apart by a label never meet in one series,
-/// and sessions whose series meet under the same execution number are
-/// read together (repeated passes of one configuration).
-fn same_execution_where_series_meet(named: &[PathBuf], copies: &[PathBuf]) -> Result<(), String> {
-    // For each series, less the two labels that say which run wrote
-    // it: the newest execution each session recorded it under.
-    let mut seen: BTreeMap<String, Vec<(usize, i64)>> = BTreeMap::new();
-    for (n, copy) in copies.iter().enumerate() {
-        let conn = open_read_only(copy)?;
-        let mut newest: HashMap<String, i64> = HashMap::new();
-        let mut statement = conn
-            .prepare("SELECT spec, exec_id FROM metric_instance")
-            .map_err(|e| format!("read '{}': {e}", named[n].display()))?;
-        let rows = statement
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-            .map_err(|e| format!("read '{}': {e}", named[n].display()))?;
-        for row in rows.flatten() {
-            let series =
-                db_merge::strip_label(&db_merge::strip_label(&row.0, "session"), "exec_id");
-            let exec = newest.entry(series).or_insert(row.1);
-            *exec = (*exec).max(row.1);
-        }
-        for (series, exec) in newest {
-            seen.entry(series).or_default().push((n, exec));
-        }
-    }
-    let clash = seen.iter().find_map(|(series, by_session)| {
-        let (first, exec) = by_session.first()?;
-        by_session
-            .iter()
-            .find(|(_, other)| other != exec)
-            .map(|(second, other)| (series, *first, *exec, *second, *other))
-    });
-    match clash {
-        None => Ok(()),
-        Some((series, first, exec, second, other)) => Err(format!(
-            "the sessions cannot be read together as they are: `{series}` was recorded by '{}' \
-             under execution {exec} and by '{}' under execution {other}, and a reader shows only \
-             the newest execution of a series. Give each session's series a label that tells the \
-             sessions apart (a single-valued `for:` on the workload does it), or render them \
-             separately",
-            named[first].display(),
-            named[second].display(),
-        )),
-    }
 }
 
 /// The params several sessions recorded, read together.
@@ -302,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn several_sessions_are_merged_and_each_keeps_its_own_copy() {
+    fn several_sessions_are_read_as_one_view_and_each_keeps_its_own_copy() {
         let dir = scratch("several");
         let a = session_db(
             &dir,

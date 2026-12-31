@@ -234,8 +234,12 @@ fn a_phases_own_series_is_given_as_it_is() {
     assert_eq!(got[0].samples[0].value, 3.0);
 }
 
-/// Where a phase recorded a session's family over itself, its own
-/// series answers for that phase and the session's for the others.
+/// A family may be stored twice in one session: as a session-wide
+/// series, and as a series a phase recorded with its own labels. They
+/// are two stored series, and neither replaces the other. A read that
+/// is framed by phase gives the phase's own series for that phase, and
+/// the session-wide series, by time, for the phases that recorded
+/// none.
 #[test]
 fn a_phases_own_recording_wins_over_the_sessions() {
     let conn_store = store_with(|conn| {
@@ -268,6 +272,59 @@ fn a_phases_own_recording_wins_over_the_sessions() {
     assert_eq!(values("load", ""), vec![777.0]);
     assert_eq!(values("probe", "2"), vec![80.0, 90.0, 100.0]);
     assert_eq!(got.len(), 3);
+}
+
+/// Where the store holds two sessions (SRD-116 §13), a phase frames
+/// the series of the session it ran in and no other's, though the
+/// other session's samples lie in the same stretch of the clock.
+#[test]
+fn a_phase_frames_only_the_series_of_its_own_session() {
+    let two_sessions = store_with(|conn| {
+        // A second session's host gauge, at the same times as the
+        // first's, reading 1000 more.
+        let other = instance(
+            conn,
+            "host_gauge",
+            "gauge",
+            &[("session", "t"), ("device", "sda")],
+        );
+        for i in 1..=10 {
+            sample(conn, other, i * 10, 10, (1000 + i * 10) as f64);
+        }
+        // `scan` ran from 70 to 90 in session `s`, and from 20 to 50
+        // in session `t`.
+        for (session, end, took) in [("s", 90, 20), ("t", 50, 30)] {
+            let id = instance(
+                conn,
+                "result_success",
+                "counter",
+                &[("phase", "scan"), ("session", session)],
+            );
+            sample(conn, id, end, took, 1.0);
+        }
+    });
+    let got = two_sessions
+        .select_range(
+            &[
+                Matcher::eq("__name__", "host_gauge"),
+                Matcher::eq("device", "sda"),
+                Matcher::eq("phase", "scan"),
+                Matcher::eq("phase_samples", "within"),
+            ],
+            0,
+            1000,
+        )
+        .unwrap()
+        .into_series();
+    let values = |session: &str| -> Vec<Vec<f64>> {
+        got.iter()
+            .filter(|s| label(s, "session") == session)
+            .map(|s| s.samples.iter().map(|x| x.value).collect())
+            .collect()
+    };
+    assert_eq!(values("s"), [vec![80.0, 90.0]]);
+    assert_eq!(values("t"), [vec![1030.0, 1040.0, 1050.0]]);
+    assert_eq!(got.len(), 2, "{got:?}");
 }
 
 #[test]

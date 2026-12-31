@@ -90,6 +90,45 @@ fn a_phase_that_ran_has_its_three_times_and_one_that_did_not_has_none() {
         .expect("the load phase's end");
     assert!(load.labels.contains(&("depth".into(), "10".into())));
     assert!(load.labels.contains(&("exec_id".into(), "2".into())));
+    // A phase's times carry its session, as its metrics do.
+    assert!(load.labels.contains(&("session".into(), "s".into())));
+}
+
+/// Where the store holds two sessions (SRD-116 §13), each one's phases
+/// are its own: told apart by `session`, and each read from its own
+/// session's newest execution, whatever number the other's has.
+#[test]
+fn two_sessions_phases_are_each_read_from_their_own_newest_execution() {
+    let conn = db();
+    conn.execute_batch(
+        "INSERT INTO phase_outcomes VALUES
+            ('t', 1, 'load', '(depth=10)', 'completed', 6.0, 2000000000, 8000000000);",
+    )
+    .unwrap();
+    let of = |selection| -> Vec<(String, f64)> {
+        let mut found: Vec<(String, f64)> = series(&conn, selection, 0)
+            .unwrap()
+            .iter()
+            .filter(|s| {
+                s.labels.contains(&("__name__".into(), DURATION.into()))
+                    && s.labels.contains(&("phase".into(), "load".into()))
+            })
+            .map(|s| {
+                let session = s
+                    .labels
+                    .iter()
+                    .find(|(key, _)| key == "session")
+                    .map(|(_, value)| value.clone())
+                    .unwrap_or_default();
+                (session, s.samples[0].value)
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found
+    };
+    let newest = [("s".to_string(), 4.0e9), ("t".to_string(), 6.0e9)];
+    assert_eq!(of(ExecutionSelection::LatestPerInstance), newest);
+    assert_eq!(of(ExecutionSelection::Latest), newest);
 }
 
 #[test]

@@ -145,15 +145,23 @@ fn retain_where(ran: &mut Vec<Ran>, exec_ids: &[i64]) {
     ran.retain(|r| wanted.next() == Some(&r.exec_id));
 }
 
-/// A series' labels: its name, the execution, the phase, and the
-/// labels of the scopes the phase ran under. A scope label named as
-/// one of the first three does not replace it.
+/// A series' labels: its name, the session and the execution, the
+/// phase, and the labels of the scopes the phase ran under. A scope
+/// label named as one of the first four does not replace it.
+///
+/// The session is the one the phase's row names, as a metric's
+/// `session` label is the session that recorded it (SRD-116 §13), so
+/// the phases of several sessions read together are told apart the
+/// way their metrics are. A row that names none has no such label.
 fn labels_of(name: &str, phase: &Ran) -> Vec<(String, String)> {
     let mut labels = vec![
         ("__name__".to_string(), name.to_string()),
         ("exec_id".to_string(), phase.exec_id.to_string()),
         ("phase".to_string(), phase.phase.clone()),
     ];
+    if !phase.session.is_empty() {
+        labels.push(("session".to_string(), phase.session.clone()));
+    }
     for (key, value) in scope_labels(&phase.labels) {
         if !labels.iter().any(|(have, _)| *have == key) {
             labels.push((key, value));

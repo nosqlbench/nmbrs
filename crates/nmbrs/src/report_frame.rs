@@ -27,6 +27,11 @@ pub(crate) const DEFAULT_FILE: &str = "summary.md";
 pub(crate) struct Framing<'a> {
     /// The dbs of the sessions the report reads, in the order given.
     pub sessions: &'a [PathBuf],
+    /// The name each session reads under where several are read
+    /// together (SRD-116 §13), in the order of `sessions`: `None` for
+    /// a session that reads as it recorded itself. Empty for a report
+    /// of one session.
+    pub names: &'a [Option<String>],
     /// Where the report's files are.
     pub out_dir: &'a Path,
     /// The document the report declares, its title and subtitle
@@ -102,6 +107,7 @@ pub(crate) fn frame_session_reports(session_dir: &Path) {
     let (document, faults) = document_with_values(&resolved.document, &db, &resolved.reference);
     let framed = frame(&Framing {
         sessions: std::slice::from_ref(&db),
+        names: &[],
         out_dir: session_dir,
         document: &document,
         files: target_files(&resolved.items),
@@ -198,7 +204,15 @@ pub(crate) fn frame(framing: &Framing<'_>) -> Framed {
     let facts: Vec<SessionFacts> = framing
         .sessions
         .iter()
-        .filter_map(|db| SessionFacts::read(db))
+        .enumerate()
+        .filter_map(|(n, db)| {
+            let mut facts = SessionFacts::read(db)?;
+            // Run Details names a session as the report's series do.
+            if let Some(Some(name)) = framing.names.get(n) {
+                facts.session = name.clone();
+            }
+            Some(facts)
+        })
         .collect();
     let details = details_body(&facts);
     let mut files = framing.files.clone();

@@ -508,10 +508,29 @@ Name each session, and say where the page goes:
 nmbrs report all --session-path runs/small --session-path runs/large --out rendered
 ```
 
-The sessions' series are read together and one report is rendered,
-the first session's (or the one `workload=<file>` names). What makes
-that useful is a label that differs between the runs. A workload
-gives its run one with a loop over a param that holds a single value:
+The sessions are read as one store and one report is rendered, the
+first session's (or the one `workload=<file>` names). Every series in
+that store is one session's, and carries the `session` label that
+session recorded, whose value is the session directory's name. So a
+query treats the session as it treats any other dimension:
+
+```
+avg(recall_mean) by (session, k)     a figure for each session at each k
+avg(recall_mean) by (k)              one figure at each k, over every session
+```
+
+The first keeps `session`, so a table with `group_by: session` has a
+row for each run. The second leaves it out, so it is the mean over
+every run that was read. Both are right over one session and over
+five: nothing about the expressions says how many there are.
+
+Two sessions kept under the same directory name (`pass1/small` and
+`pass2/small`) are still two sessions. The first keeps the name and
+the next reads as `small~2`, in the order they were given; the render
+says so, and Run Details shows the name each one reads under.
+
+A name of your own reads better than a directory's. A workload gives
+its run a label with a loop over a param that holds a single value:
 
 ```yaml
 params:
@@ -538,10 +557,10 @@ Three rules keep the page honest:
   sessions recorded different values for it fails, naming the param
   and each value. What differs between runs belongs in a label.
   `name=value` on the command line settles it for that render.
-- **Series that would be confused are refused.** Two sessions that
-  recorded the same series, with nothing to tell them apart, under
-  different execution numbers cannot be read together: one would
-  hide the other. The error names the series; a distinguishing label
-  is the fix.
+- **A cell shows one series.** An expression that keeps `session`
+  (or any label that differs between the runs) in a table that lays
+  out none of them puts several series in one cell, and the render
+  says so. Aggregate the label away, or name it in `group_by` or
+  `pivot`.
 
 Run Details then has a row for each session.

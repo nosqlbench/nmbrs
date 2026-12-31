@@ -853,15 +853,14 @@ struct PlotMetricsOpts {
     /// Default-source db (first listed). Equivalent to
     /// `dbs.first().clone()` — kept as a separate field for
     /// the existing single-db invariant in `render_one`'s
-    /// header diagnostic. Multi-db merge layers more dbs into
-    /// `dbs` and treats the union as one logical session.
+    /// header diagnostic.
     db: Option<PathBuf>,
     /// Every db whose rows participate in the query. Populated
     /// from `--db <path>` (repeatable) or `--db <a>,<b>,…`. The
     /// first entry also lands in `db` for default-output-path
     /// derivation. When more than one db is present, queries
-    /// run against each and rows are concatenated as if from
-    /// one session.
+    /// read them as one store that holds every session's series,
+    /// each with its `session` label (SRD-116 §13).
     dbs: Vec<PathBuf>,
     output: Option<PathBuf>,
     title: Option<String>,
@@ -2610,7 +2609,7 @@ pub fn plot_metrics_command(args: &[String]) {
         Err(e) => {
             eprintln!("nmbrs report plot: {e}");
             print_usage();
-            std::process::exit(1);
+            crate::report_sessions::exit(1);
         }
     };
     if let Err(e) = render_one(opts) {
@@ -2623,7 +2622,7 @@ pub fn plot_metrics_command(args: &[String]) {
             return;
         }
         eprintln!("nmbrs report plot: {e}");
-        std::process::exit(1);
+        crate::report_sessions::exit(1);
     }
 }
 
@@ -2857,20 +2856,21 @@ fn render_one(mut opts: PlotMetricsOpts) -> Result<(), String> {
     let x_label = x_label_owned.as_str();
 
     // 1. Pull rows from every db that matches the metric pattern
-    //    + filters. Multi-db: merge into a temp db first so
-    //    `session=` labels collapse and same-workload sessions
-    //    aggregate as one logical run (consistent with
-    //    `nmbrs summary --db a --db b …`).
-    let query_db: PathBuf = if dbs.len() > 1 {
-        match crate::db_merge::merge_dbs(&dbs) {
-            Ok(p) => {
-                eprintln!("merge: {} dbs → {}", dbs.len(), p.display());
-                p
-            }
-            Err(e) => return Err(format!("merge failed: {e}")),
-        }
+    //    + filters. Several dbs are read as one store that holds
+    //    every session's series, each with its `session` label
+    //    (SRD-116 §13, as `nmbrs report table --db a --db b …`
+    //    reads them): a query that leaves `session` out covers
+    //    every session, and one that keeps it draws each
+    //    session's. The store is built from copies, which are
+    //    removed when the plot is drawn.
+    let sessions_together = if dbs.len() > 1 {
+        Some(crate::report_sessions::Snapshot::take(&dbs)?)
     } else {
-        dbs[0].clone()
+        None
+    };
+    let query_db: PathBuf = match &sessions_together {
+        Some(snapshot) => snapshot.render_db.clone(),
+        None => dbs[0].clone(),
     };
     // Two source paths:
     //   - `query: <metricsql>` → evaluate via the metricsql
@@ -3355,7 +3355,7 @@ fn run_stored(stored: StoredArgs) {
             "nmbrs report plot: metrics db not found at '{}'.",
             db_path.display()
         );
-        std::process::exit(1);
+        crate::report_sessions::exit(1);
     }
     // Source the spec list: `workload=<path>` wins (use the
     // workload's `plot:` block); otherwise use the metrics
@@ -3370,7 +3370,7 @@ fn run_stored(stored: StoredArgs) {
                     }
                     None => eprintln!("nmbrs report plot: {e}"),
                 }
-                std::process::exit(1);
+                crate::report_sessions::exit(1);
             }
         };
     if stored_specs.is_empty() {
@@ -3390,7 +3390,7 @@ fn run_stored(stored: StoredArgs) {
                 eprintln!("`workload=<file.yaml>` to source named plots from one.");
             }
         }
-        std::process::exit(1);
+        crate::report_sessions::exit(1);
     }
     let to_render: Vec<crate::report_cmd::NamedPlot> = match stored.target {
         Some(name) => {
@@ -3404,7 +3404,7 @@ fn run_stored(stored: StoredArgs) {
                 for plot in &stored_specs {
                     eprintln!("  {}", plot.name);
                 }
-                std::process::exit(1);
+                crate::report_sessions::exit(1);
             };
             stored_specs.into_iter().skip(at).take(1).collect()
         }
@@ -3483,7 +3483,7 @@ fn run_stored(stored: StoredArgs) {
         }
     }
     if any_failed {
-        std::process::exit(1);
+        crate::report_sessions::exit(1);
     }
 }
 

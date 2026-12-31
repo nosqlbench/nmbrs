@@ -142,7 +142,7 @@ pub const DEFERRED_STDOUT_FILE: &str = ".report_stdout.md";
 /// so both produce identical output for the same spec.
 pub fn report_config_from_summary(
     config: &nmbrs_workload::model::SummaryConfig,
-    exec_id_filter: Option<u64>,
+    executions: nmbrs_metrics::reporters::sqlite::SummaryExecutions,
 ) -> nmbrs_metrics::reporters::sqlite::ReportConfig {
     nmbrs_metrics::reporters::sqlite::ReportConfig {
         columns: config.columns.clone(),
@@ -159,7 +159,7 @@ pub fn report_config_from_summary(
             })
             .collect(),
         show_details: config.show_details,
-        exec_id_filter,
+        executions,
     }
 }
 
@@ -3782,7 +3782,10 @@ async fn run_execution(
                 // scoped to the current execution; qualifier
                 // narrows to this run's exec_id so a refine
                 // doesn't render rows from prior runs.
-                let report_config = report_config_from_summary(cfg, Some(exec_id));
+                let report_config = report_config_from_summary(
+                    cfg,
+                    nmbrs_metrics::reporters::sqlite::SummaryExecutions::One(exec_id),
+                );
                 for unselected in reporter.unselected_columns(&report_config) {
                     crate::diag!(
                         crate::observer::LogLevel::Warn,

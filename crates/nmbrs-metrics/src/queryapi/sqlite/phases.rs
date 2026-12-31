@@ -9,9 +9,15 @@
 //! series per activation that carries the activation's labels beside
 //! its own and only the samples the mode counts toward it.
 //!
-//! Where an activation recorded the family itself, its own series is
-//! the answer for that activation, whatever the mode: it covers the
-//! activation exactly.
+//! This is a rule of reading. Nothing here writes, and no stored
+//! series stands in place of another: a session-wide series and a
+//! series a phase recorded in the same family are two series of the
+//! store, each with its own labels and samples.
+//!
+//! Where an activation has a series of its own in the family, that
+//! series is the answer for that activation, whatever the mode: it
+//! covers the activation exactly, and the session-wide series is not
+//! also read over it.
 
 use rusqlite::Connection;
 
@@ -29,6 +35,22 @@ fn windows(stored: &Stored) -> Vec<Window> {
         .collect()
 }
 
+/// Whether two series are of one session: their `session` labels
+/// agree. A series that names no session is of whichever session reads
+/// it, as every series is in a store that holds one session.
+fn same_session(a: &[(String, String)], b: &[(String, String)]) -> bool {
+    let session = |labels: &[(String, String)]| {
+        labels
+            .iter()
+            .find(|(key, _)| key == "session")
+            .map(|(_, value)| value.clone())
+    };
+    match (session(a), session(b)) {
+        (Some(one), Some(other)) => one == other,
+        _ => true,
+    }
+}
+
 /// Answer a selector that carries the `phase_samples` matcher.
 ///
 /// An activation is one series of [`ACTIVITY_FAMILY`], and its frames
@@ -37,9 +59,14 @@ fn windows(stored: &Stored) -> Vec<Window> {
 /// activation's, so `phase="load"` picks the phase and any other label
 /// picks among the series or the activations.
 ///
-/// A series and an activation are matched by time alone. A series the
-/// session records belongs to no one execution of it, and a frame is a
-/// stretch of the clock, which only one execution was running in.
+/// A series and an activation of one session are matched by time
+/// alone. A series the session records belongs to no one execution of
+/// it, and a frame is a stretch of the clock, which only one execution
+/// of the session was running in.
+///
+/// Two sessions' clocks may overlap, so where the store holds several
+/// (SRD-116 §13) an activation frames only the series of its own
+/// session ([`same_session`]).
 pub(super) fn select(
     source: &SqliteDataSource,
     conn: &Connection,
@@ -101,6 +128,9 @@ pub(super) fn select(
         }
         let frames = windows(activation);
         for host in &hosts {
+            if !same_session(&host.series.labels, &activation.series.labels) {
+                continue;
+            }
             let mut labels = host.series.labels.clone();
             for (key, value) in &activation.series.labels {
                 if key != "__name__" && !labels.iter().any(|(k, _)| k == key) {

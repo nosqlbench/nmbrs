@@ -156,8 +156,13 @@ pub(super) fn materialize_series(
 
 /// Among `series` (which carry an `exec_id` label), keep only the one
 /// from the newest execution for each logical instance — its labels
-/// excluding `exec_id`/`session`. Ties (shouldn't happen — exec_ids
-/// are distinct) keep the first seen.
+/// excluding `exec_id`. Ties (shouldn't happen — exec_ids are
+/// distinct) keep the first seen.
+///
+/// A series' `session` label is part of what it is. Each session
+/// numbers its own executions, so where a store holds several sessions
+/// (SRD-116 §13) the newest execution is found within each, and no
+/// session's series stands in for another's.
 pub(super) fn retain_latest_per_instance(series: Vec<Series>) -> Vec<Series> {
     use std::collections::{HashMap, HashSet};
     let mut best: HashMap<Vec<(String, String)>, (i64, usize)> = HashMap::new();
@@ -171,7 +176,7 @@ pub(super) fn retain_latest_per_instance(series: Vec<Series>) -> Vec<Series> {
         let mut logical: Vec<(String, String)> = s
             .labels
             .iter()
-            .filter(|(k, _)| k != "exec_id" && k != "session")
+            .filter(|(k, _)| k != "exec_id")
             .cloned()
             .collect();
         logical.sort();

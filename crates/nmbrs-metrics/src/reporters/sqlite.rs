@@ -2143,14 +2143,25 @@ mod inner {
         pub aggregates: Vec<ReportAggregate>,
         /// Whether to show individual data rows.
         pub show_details: bool,
-        /// SRD-77 — execution qualifier. `Some(n)` narrows the
-        /// summary's metric queries to one execution_id;
-        /// `None` aggregates across every execution recorded in
-        /// the session. Higher layers translate
-        /// `ExecutionQualifier` (nmbrs-runtime) into this
-        /// primitive at the call site. There is no aggregate-
-        /// by-default fallback — callers MUST decide.
-        pub exec_id_filter: Option<u64>,
+        /// SRD-77 — which executions the summary's rows are read
+        /// from. There is no default: callers MUST decide.
+        pub executions: SummaryExecutions,
+    }
+
+    /// Which executions a summary reads (SRD-77).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SummaryExecutions {
+        /// Every execution recorded.
+        All,
+        /// One execution, by its id: what a run's own summary reads,
+        /// which knows the execution it is.
+        One(u64),
+        /// Each session's latest execution: the highest id that
+        /// session's phases ran under, and 1 for a session that stored
+        /// no phase. A db holds one session, or the several a render
+        /// reads together (SRD-116 §13), and each session numbers its
+        /// own executions, so the latest is found per session.
+        LatestOfEachSession,
     }
 
     /// An aggregate expression for the summary report. Two
@@ -2270,7 +2281,7 @@ mod inner {
         /// it may be misspelt, and only the reader can tell. Empty when
         /// the session has no rows, since then nothing is drawn at all.
         pub fn unselected_columns(&self, config: &ReportConfig) -> Vec<String> {
-            let rows = self.query_all_activities(config.exec_id_filter);
+            let rows = self.query_all_activities(config.executions);
             if rows.is_empty() {
                 return Vec::new();
             }
@@ -2302,7 +2313,7 @@ mod inner {
                 .filter_map(|p| regex::Regex::new(p.trim()).ok())
                 .collect();
 
-            let rows = self.query_all_activities(config.exec_id_filter);
+            let rows = self.query_all_activities(config.executions);
             if rows.is_empty() {
                 return None;
             }
@@ -2375,45 +2386,52 @@ mod inner {
         /// distinct label set. No hardcoded phase name patterns — the
         /// summary is projected directly from whatever the workload produced.
         ///
-        /// SRD-77 — `exec_id_filter` qualifies which execution's
-        /// data to project: `Some(n)` narrows; `None` aggregates
-        /// across every execution. Other per-label-set query
-        /// helpers below (`query_latency`, `query_gauges_for_labels`,
-        /// `query_elapsed_ms`) also accept the same qualifier
-        /// so the projection is consistent across one summary
-        /// pass.
-        fn query_all_activities(&self, exec_id_filter: Option<u64>) -> Vec<ActivityRow> {
+        /// SRD-77 — `executions` says which executions' data to
+        /// project. A row's other figures (`query_latency`,
+        /// `query_gauges_for_labels`, `query_elapsed_ms`) are read by
+        /// the row's own labels, which name its session and its
+        /// execution, so they are that row's and no other's.
+        ///
+        /// A row is one session's. Where the db holds the rows of
+        /// several sessions (SRD-116 §13), each row says which.
+        fn query_all_activities(&self, executions: SummaryExecutions) -> Vec<ActivityRow> {
             // Find every distinct label set that has cycles_total > 0.
             // Phase-level inclusion / exclusion is gone — every
             // active phase contributes a row by default; the
             // `report:` block (SRD-46) decides what gets
             // rendered into which file.
-            let (sql, params): (&str, Vec<i64>) = match exec_id_filter {
-                Some(id) => (
-                    "SELECT mi.spec, MAX(sv.count)
-                     FROM sample_value sv
-                     JOIN metric_instance mi ON sv.instance_id = mi.id
-                     WHERE mi.spec LIKE 'cycles_total%' AND mi.exec_id = ?1
-                     GROUP BY mi.id
-                     HAVING MAX(sv.count) > 0
-                     ORDER BY mi.id",
-                    vec![id as i64],
-                ),
-                None => (
-                    "SELECT mi.spec, MAX(sv.count)
-                     FROM sample_value sv
-                     JOIN metric_instance mi ON sv.instance_id = mi.id
-                     WHERE mi.spec LIKE 'cycles_total%'
-                     GROUP BY mi.id
-                     HAVING MAX(sv.count) > 0
-                     ORDER BY mi.id",
+            let (narrowed, params): (&str, Vec<i64>) = match executions {
+                SummaryExecutions::All => ("", Vec::new()),
+                SummaryExecutions::One(id) => ("AND mi.exec_id = ?1", vec![id as i64]),
+                SummaryExecutions::LatestOfEachSession => (
+                    "AND mi.exec_id = COALESCE(
+                         (SELECT MAX(po.exec_id) FROM phase_outcomes po
+                          WHERE po.session = mi.session), 1)",
                     Vec::new(),
                 ),
             };
-            let mut stmt = match self.conn.prepare(sql) {
+            let sql = format!(
+                "SELECT mi.spec, MAX(sv.count)
+                 FROM sample_value sv
+                 JOIN metric_instance mi ON sv.instance_id = mi.id
+                 WHERE mi.spec LIKE 'cycles_total%' {narrowed}
+                 GROUP BY mi.id
+                 HAVING MAX(sv.count) > 0
+                 ORDER BY mi.id"
+            );
+            let mut stmt = match self.conn.prepare(&sql) {
                 Ok(s) => s,
                 Err(_) => return Vec::new(),
             };
+            let several_sessions = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(DISTINCT session) FROM metric_instance \
+                     WHERE spec LIKE 'cycles_total%'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .is_ok_and(|sessions| sessions > 1);
 
             let mut rows: Vec<(Vec<(String, String)>, ActivityRow)> = Vec::new();
             let iter = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
@@ -2426,7 +2444,7 @@ mod inner {
                     if labels.is_empty() {
                         continue;
                     }
-                    let display = extract_labels_display(&r.0);
+                    let display = extract_labels_display(&r.0, several_sessions);
                     let cycles = r.1 as u64;
 
                     let elapsed = self.query_elapsed_ms(labels);
@@ -2889,8 +2907,10 @@ mod inner {
     }
 
     /// Extract all labels from a spec string into a display-friendly format.
-    /// Skips session and n (sample count) — shows the meaningful dimensions.
-    fn extract_labels_display(spec: &str) -> String {
+    /// Skips n (sample count), and the session unless `with_session`
+    /// says the rows are of more than one — shows the dimensions that
+    /// tell the rows apart.
+    fn extract_labels_display(spec: &str, with_session: bool) -> String {
         let labels_part = spec
             .split('{')
             .nth(1)
@@ -2899,7 +2919,7 @@ mod inner {
         let parts: Vec<&str> = labels_part
             .split(',')
             .filter(|p| {
-                !p.trim().starts_with("session=")
+                (with_session || !p.trim().starts_with("session="))
                     && !p.trim().starts_with("n=")
                     && !p.trim().starts_with("name=")
                     && !p.trim().starts_with("nosummary=")
@@ -4257,7 +4277,7 @@ mod inner {
                 row_filters: vec![],
                 aggregates: vec![],
                 show_details: true,
-                exec_id_filter: None,
+                executions: SummaryExecutions::All,
             };
             r.print_summary(&config);
 
@@ -4273,7 +4293,7 @@ mod inner {
                     group_by: Vec::new(),
                 }],
                 show_details: true,
-                exec_id_filter: None,
+                executions: SummaryExecutions::All,
             };
             r.print_summary(&config_agg);
             eprintln!("--- end ---");
@@ -5256,7 +5276,7 @@ pub use inner::SqliteShutdownGuard;
 #[cfg(feature = "sqlite")]
 pub use inner::{
     ExemplarRow, NativeSample, PhaseErrorRow, PhaseOutcomeRow, ReportAggregate, ReportConfig,
-    latest_execution_metadata_like, latest_execution_metadata_value,
+    SummaryExecutions, latest_execution_metadata_like, latest_execution_metadata_value,
     latest_execution_with_metadata_like,
 };
 

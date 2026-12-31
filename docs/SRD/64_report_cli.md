@@ -140,7 +140,12 @@ directory is left alone and reported.
 than once (and `--db` takes a comma list). A render then reads the
 sessions together as one report and requires `--out` (SRD-116 §13).
 A session named twice, by its directory and by its db, is one
-session.
+session. `report table` and `report plot` given several dbs read
+the same view: every series of every session, each with its
+`session` label, so a query aggregates over the sessions or itemizes
+them as it does any other dimension. Sessions are read from copies,
+which the command removes when it is done. `report table --create`
+stores a table in a session's db, and is refused with several.
 
 **One selector.** A render takes one selector (`all`, an item's
 name, a glob, a figure number), then flags and `name=value` params,

@@ -182,9 +182,10 @@ pub(crate) fn summary_tables(
     let opts = parse_args(args);
 
     // Resolve the effective db path. With one db (or none) the
-    // path is used as-is. With multiple dbs the merge step runs
-    // first, producing a temp file whose merged rows feed
-    // SqliteReporter as if from one logical session.
+    // path is used as-is. Several dbs are read as one store that
+    // holds every session's series, each its own session's
+    // (SRD-116 §13), built from copies that are removed when the
+    // tables are drawn.
     let primary_db = opts
         .db
         .clone()
@@ -204,25 +205,37 @@ pub(crate) fn summary_tables(
             eprintln!("Did a previous run finish? `logs/latest/` should be");
             eprintln!("a symlink to the most recent session directory.");
             eprintln!("Override with --db <path>.");
-            std::process::exit(1);
+            crate::report_sessions::exit(1);
         }
     }
-    let db_path: PathBuf = if effective_dbs.len() > 1 {
-        match crate::db_merge::merge_dbs(&effective_dbs) {
-            Ok(path) => {
-                eprintln!("merge: {} dbs → {}", effective_dbs.len(), path.display());
-                path
-            }
+    let sessions_together: Option<crate::report_sessions::Snapshot> = if effective_dbs.len() > 1 {
+        // A table is stored in a session's db, and the store the
+        // sessions are read from together is no session's.
+        if opts.create {
+            eprintln!(
+                "nmbrs report table: --create stores a table in one session's db; \
+                 {} were given. Name the one to store it in.",
+                effective_dbs.len()
+            );
+            crate::report_sessions::exit(1);
+        }
+        match crate::report_sessions::Snapshot::take(&effective_dbs) {
+            Ok(snapshot) => Some(snapshot),
             Err(e) => {
-                eprintln!("nmbrs report table: failed to merge dbs: {e}");
-                std::process::exit(1);
+                eprintln!("nmbrs report table: {e}");
+                crate::report_sessions::exit(1);
             }
         }
     } else {
-        effective_dbs[0].clone()
+        None
+    };
+    let db_path: PathBuf = match &sessions_together {
+        Some(snapshot) => snapshot.render_db.clone(),
+        None => effective_dbs[0].clone(),
     };
     // Output paths anchor on the primary (first) db, not the
-    // merged temp — keeps artifacts alongside real session data.
+    // sessions' working copies — keeps artifacts alongside real
+    // session data.
     let output_anchor: PathBuf = effective_dbs[0].clone();
 
     let mut reporter = match SqliteReporter::new(&db_path) {
@@ -232,7 +245,7 @@ pub(crate) fn summary_tables(
                 "nmbrs report table: failed to open '{}': {e}",
                 db_path.display()
             );
-            std::process::exit(1);
+            crate::report_sessions::exit(1);
         }
     };
 
@@ -268,7 +281,7 @@ pub(crate) fn summary_tables(
         Ok(r) => r,
         Err(e) => {
             eprintln!("nmbrs report table: {e}");
-            std::process::exit(1);
+            crate::report_sessions::exit(1);
         }
     };
     let reference = resolved.reference;
@@ -301,7 +314,7 @@ pub(crate) fn summary_tables(
             // store the spec. Reject early with a clear message.
             (None, true, _) => {
                 eprintln!("nmbrs report table: --create requires --name <NAME>");
-                std::process::exit(1);
+                crate::report_sessions::exit(1);
             }
             // Case 4b: --name + positional spec without --create
             // = render the ad-hoc spec under that name. The name
@@ -328,7 +341,7 @@ pub(crate) fn summary_tables(
             // persist.
             (Some(_), true, None) => {
                 eprintln!("nmbrs report table: --create --name <NAME> needs a positional spec");
-                std::process::exit(1);
+                crate::report_sessions::exit(1);
             }
             // Case 3: render stored by name.
             (Some(name), false, None) => {
@@ -344,7 +357,7 @@ pub(crate) fn summary_tables(
                             eprintln!("  {n}");
                         }
                     }
-                    std::process::exit(1);
+                    crate::report_sessions::exit(1);
                 };
                 return_stored_or_literal(found, raw)
             }
@@ -359,7 +372,7 @@ pub(crate) fn summary_tables(
                            one first.",
                         db_path.display()
                     );
-                    std::process::exit(1);
+                    crate::report_sessions::exit(1);
                 }
                 stored
                     .into_iter()
@@ -411,7 +424,7 @@ pub(crate) fn summary_tables(
                     eprintln!("  nmbrs summary all                       # render every stored");
                     eprintln!("  nmbrs summary --name {}", stored[0].0);
                 }
-                std::process::exit(1);
+                crate::report_sessions::exit(1);
             }
         };
 
@@ -499,19 +512,21 @@ pub(crate) fn summary_tables(
         } else {
             // SRD-77 — default to the latest execution's data
             // when the operator hasn't explicitly opted into an
-            // aggregate read. The summary command operates on
-            // one session's metrics.db, so "latest" means the
-            // max(exec_id) recorded in that db's executions
-            // table. Emit the multi-exec banner so the
-            // operator sees which execution they're seeing.
+            // aggregate read. Each session numbers its own
+            // executions, so "latest" is each session's own, for
+            // the one session of a metrics.db and for each of
+            // several read together (SRD-116 §13). Emit the
+            // multi-exec banner so the operator sees which
+            // execution they're seeing.
             let session_dir = db_path
                 .parent()
                 .map(|p| p.to_path_buf())
                 .unwrap_or_default();
             nmbrs_runtime::refine_plan::warn_multi_execution_default(&session_dir);
-            let exec_id_filter =
-                nmbrs_runtime::refine_plan::ExecutionQualifier::latest(&session_dir).specific_id();
-            let report_cfg = report_config_from_summary(cfg, exec_id_filter);
+            let report_cfg = report_config_from_summary(
+                cfg,
+                nmbrs_metrics::reporters::sqlite::SummaryExecutions::LatestOfEachSession,
+            );
             for unselected in reporter.unselected_columns(&report_cfg) {
                 eprintln!(
                     "nmbrs report table: table '{name}': `{unselected}` selects no measure this \
@@ -550,7 +565,7 @@ pub(crate) fn summary_tables(
                     "nmbrs report table: failed to create output dir '{}': {e}",
                     parent.display()
                 );
-                std::process::exit(1);
+                crate::report_sessions::exit(1);
             }
             // The artifact gets the GFM form — one header row, `<br>`-wrapped
             // headings — so it stays a real table when rendered. No fence needed.
@@ -559,7 +574,7 @@ pub(crate) fn summary_tables(
                     "nmbrs report table: failed to write '{}': {e}",
                     output_path.display()
                 );
-                std::process::exit(1);
+                crate::report_sessions::exit(1);
             }
             nmbrs_runtime::report_manifest::wrote_artifact(&output_path);
             eprintln!("summary: {}", output_path.display());
@@ -644,7 +659,7 @@ pub(crate) fn summary_tables(
         }
     }
     if !any_nonempty && !opts.empty_ok {
-        std::process::exit(1);
+        crate::report_sessions::exit(1);
     }
     failures
 }
@@ -674,7 +689,7 @@ fn parse_spec_or_exit(name: &str, raw: &str) -> SummaryConfig {
         Ok(cfg) => cfg,
         Err(e) => {
             eprintln!("nmbrs report table: table '{name}': {e}");
-            std::process::exit(1);
+            crate::report_sessions::exit(1);
         }
     }
 }
@@ -740,11 +755,10 @@ struct SummaryOpts {
     db: Option<PathBuf>,
     /// Every db given via `--db` (repeatable, or
     /// comma-separated). When more than one is present, the
-    /// summary command merges them into a temp db first, then
-    /// runs SqliteReporter against the merged file. Sessions
-    /// of the same workload are deduplicated by stripping the
-    /// `session=` label so summary aggregates flow across all
-    /// inputs as if from one logical session.
+    /// tables read them as one store that holds every session's
+    /// series, each with its `session` label (SRD-116 §13): an
+    /// aggregation that leaves `session` out covers every
+    /// session, and one that keeps it gives each session's.
     dbs: Vec<PathBuf>,
     format: Option<String>,
     output: Option<String>,
@@ -872,7 +886,7 @@ fn parse_args(args: &[String]) -> SummaryOpts {
                         Ok(d) => opts.to = Some(d),
                         Err(e) => {
                             eprintln!("nmbrs report table: --to: {e}");
-                            std::process::exit(2);
+                            crate::report_sessions::exit(2);
                         }
                     }
                 }
@@ -888,11 +902,11 @@ fn parse_args(args: &[String]) -> SummaryOpts {
                 Some(Ok(h)) => opts.headings = h,
                 Some(Err(e)) => {
                     eprintln!("nmbrs report table: {e}");
-                    std::process::exit(2);
+                    crate::report_sessions::exit(2);
                 }
                 None => {
                     eprintln!("nmbrs report table: --headings takes numbered or plain");
-                    std::process::exit(2);
+                    crate::report_sessions::exit(2);
                 }
             },
             "--create" => {

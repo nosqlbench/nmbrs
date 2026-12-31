@@ -488,9 +488,9 @@ multi-run source is an error: "ambiguous: specify `run.item`
 (e.g., `1.3`, `2.3`)".
 
 Rendering one report over several sessions is a different thing,
-and is SRD-116 §13: the sessions' series are read together, one
-report is rendered, and it is written into a directory of its
-own.
+and is SRD-116 §13: the sessions are read as one store in which
+every series stays its own session's, one report is rendered, and
+it is written into a directory of its own.
 
 ---
 

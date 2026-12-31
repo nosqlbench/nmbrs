@@ -67,21 +67,28 @@ use std::sync::Mutex;
 /// How a metric instance is selected across the executions in a
 /// (possibly `refine`-d) session store. Reports default to
 /// [`LatestPerInstance`](ExecutionSelection::LatestPerInstance).
+///
+/// Each session numbers its own executions. A store that holds
+/// several sessions (SRD-116 §13) holds each one's series under its
+/// `session` label, and every selection here is made within a
+/// session: one session's execution numbers are never compared with
+/// another's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExecutionSelection {
     /// For each logical metric instance (its dimensional labels,
-    /// ignoring `exec_id`/`session`), keep only the data from the
-    /// NEWEST execution that produced it. A `refine`'s unchanged-phase
+    /// ignoring `exec_id`), keep only the data from the NEWEST
+    /// execution that produced it. A `refine`'s unchanged-phase
     /// instances survive from their original execution. The default.
     #[default]
     LatestPerInstance,
     /// No execution filtering — every matching sample across every
     /// execution is included.
     All,
-    /// Only the single newest execution (max `exec_id`); instances
-    /// that only ran in older executions are excluded.
+    /// Only the newest execution of each session that recorded the
+    /// family (its max `exec_id`); instances that only ran in older
+    /// executions are excluded.
     Latest,
-    /// One specific `exec_id`.
+    /// One specific `exec_id`, of each session.
     Specific(u64),
 }
 
@@ -322,7 +329,8 @@ impl SqliteDataSource {
         let exec_filter = match self.selection {
             ExecutionSelection::Specific(n) => format!("AND mi.exec_id = {n} "),
             ExecutionSelection::Latest => "AND mi.exec_id = \
-                (SELECT MAX(exec_id) FROM metric_instance WHERE family_id = ?1) "
+                (SELECT MAX(newest.exec_id) FROM metric_instance newest \
+                 WHERE newest.family_id = ?1 AND newest.session = mi.session) "
                 .to_string(),
             ExecutionSelection::All | ExecutionSelection::LatestPerInstance => String::new(),
         };

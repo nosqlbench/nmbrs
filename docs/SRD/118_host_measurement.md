@@ -297,8 +297,11 @@ the activation: the time from `timestamp − interval` to `timestamp`.
 An activation is one such series, and its *frame* is each of that
 series' sample windows. This is the store's one account of when a
 phase ran; the reports' `span()` reads the same samples. A series and
-an activation are matched by time alone: a frame is a stretch of the
-clock, and the session's series belong to no one execution of it.
+an activation of one session are matched by time alone: a frame is a
+stretch of the clock, and the session's series belong to no one
+execution of it. Where a store holds several sessions
+([SRD-116 §13](116_report_presentation.md)), whose clocks may
+overlap, an activation frames only the series of its own session.
 
 **Which samples.** A stored sample of the host series also covers a
 window, from `timestamp − interval` to `timestamp`, and its value is

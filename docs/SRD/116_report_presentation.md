@@ -823,48 +823,89 @@ where a peak was and not only how high:
 takes a comma list. The report then reads the sessions together:
 every series of every session, each as its session recorded it. This
 is SRD-46's multi-session source; this section says what a report
-needs from it.
+needs from it. The same view is what `nmbrs report table` and
+`nmbrs report plot` read when they are given several dbs.
 
 ```
 nmbrs report all workload=suite.yaml \
     --session-path runs/small --session-path runs/large --out rendered
 ```
 
-- **Sessions are told apart by labels the workload gave them.** Two
-  series with the same labels from two sessions are one series, which
-  is what makes repeated passes of one configuration average (the
-  existing behaviour). Sessions that must stay apart carry a label
-  that differs: a workload gives its run one with a single-valued
-  loop over a param (`for: "dataset in {dataset_name}"`), as it would
-  give a phase one. A loop variable may not have a param's name, so
-  the two are named apart. A table then has a row per session by
-  `group_by: dataset`, and renders one row from one session and five
-  from five, from the same declaration.
+- **Each session's series stay its own** (ruling of 2026-12-31). The
+  sessions are read as one store in which every series is one
+  session's, with every label that session recorded, `session` among
+  them. No series of one session is joined to a series of another,
+  whatever labels the workload did or did not give its run. The view
+  is the same shape for one session and for several: series itemized
+  by their dimensions, of which the session is one.
+- **Aggregating over sessions is the query's.** An aggregation that
+  leaves `session` out covers every session:
+  `avg(recall_mean) by (rerank_k)` is the mean over the passes read.
+  One that keeps it gives each session's:
+  `avg(recall_mean) by (session, rerank_k)`. The same expression is
+  right over one session and over five.
+- **A table lays sessions out by any label that tells them apart.**
+  `group_by: session` always does. A label the workload gave its run
+  does too, and reads by a name the author chose: a workload gives
+  its run one with a single-valued loop over a param
+  (`for: "dataset in {dataset_name}"`), as it would give a phase one.
+  A loop variable may not have a param's name, so the two are named
+  apart. Either way a table renders one row from one session and five
+  from five, from the same declaration. An expression that keeps
+  `session` on its series where the table lays out no label that
+  tells the sessions apart puts several series in one cell, and the
+  table says so (the crowded-cell warning), as it does for any label
+  an expression keeps and the table does not lay out.
+- **A session's name in the view is its id**: the value its `session`
+  label recorded, which is its directory's name. Sessions that
+  recorded the same id (two passes that each kept a session under one
+  dataset's name) are still read apart. The first given keeps the id,
+  and each later one is `<id>~2`, `<id>~3`, in the order the sessions
+  were given: in its series' `session` label, and in its execution
+  and phase rows. The render names each session that reads under
+  another name than it recorded, with its path, on stderr, and Run
+  Details shows the name each session reads under.
 - **`--out <dir>` is required.** A render of several sessions writes
   into none of them (§6), and without `--out` it is a usage error.
 - **The sessions are read from copies.** Each db is copied, with its
   write-ahead log when it has one, into a working directory that the
-  render removes when it ends; the copies are merged into the one db
+  render removes when it ends; the copies are read into the one db
   the renderers read. A session is never opened where it is, because
   opening a db that was written in WAL mode creates files beside it
   even for a reader. This is the whole of "read-only": nothing is
   written into a session or beside it.
 - **The report is the first session's**, as it stored it, unless
   `workload=<file>` names the report to render.
+- **No session's record is written over another's.** What the view
+  does not yet hold for every session is the first session's alone:
+  stored report items and execution metadata, exemplars, phase errors
+  and lifecycle events. The session-level key/value table has no
+  session in its key, so the first session's values stand there and a
+  later session adds only keys the view lacks. Open: carrying each of
+  these for every session, which for the key/value table needs a
+  session in its key.
 - **A param must have one value.** `{name}` in an item is replaced
   when every session recorded the same value for it. When they
   differ, the item that uses it is a report error naming the param
   and each session's value, and is not rendered; the other items are.
   What differs between sessions belongs in a label. A value given on
   the command line (`name=value`) is one value, and settles it.
-- **Series that meet were recorded under the same execution.** A
-  reader shows the newest execution of a series, which is right
-  inside a session: a refined phase replaces its earlier run. Each
-  session numbers its own executions, so two sessions that recorded
-  one series under different numbers would have one of them dropped
-  with nothing said. Such sessions are refused together, with the
-  series named and the two ways out: a label that tells the sessions
-  apart, or separate renders.
+- **The newest execution of a series is its session's.** A reader
+  shows the newest execution of a series (SRD-77): a refined phase
+  replaces its earlier run. Each session numbers its own executions,
+  and since no series of one session meets another's, two sessions'
+  numbers are never compared. Each session's series is read from that
+  session's newest execution of it, and `executions: latest` is each
+  session's latest.
+- **The activity table lists each session's activities.** The table
+  form that lists a row for each activity (SRD-46) reads each
+  session's rows from that session's latest execution, and names the
+  session in a row when it reads several.
+- **A session-wide series is read over its own session's phases.** A
+  series a session records for the whole run (a host measure) is read
+  over a phase by the phase's stretch of the clock (SRD-118). Two
+  sessions' clocks may overlap, so a phase frames only the series of
+  the session it ran in.
 - **Run Details lists each session**: a row per session, in the order
   given, with a column for each fact.
 
@@ -942,9 +983,10 @@ reporting interval after the phase starts.
   error for an expression that reads it, naming the metric to
   rename. A phase time never stands in for a recorded value, nor a
   recorded value for a phase time.
-- A report over several sessions (§13) reads the phase times of each:
-  what tells two sessions' phases apart is a label of the scope they
-  ran under, as for their metrics.
+- A report over several sessions (§13) reads the phase times of each.
+  A phase-time series carries its session's `session` label, as the
+  session's metrics do, so two sessions' phases are told apart the
+  way their metrics are.
 
 ```yaml
 table intervals:
@@ -1084,8 +1126,14 @@ These were settled while building §1 to §3 and §9 to §14.
 - **`--out` reads copies, and several sessions are read no other
   way** (§6, §13). A reader that opens a WAL db in place writes
   beside it.
-- **Sessions whose series meet under different executions are
-  refused together** (§13), not merged with one of them dropped.
+- **Sessions read together stay itemized** (§13). Before
+  2026-12-31 the `session` label was dropped when sessions were read
+  together, so series of two sessions with otherwise equal labels
+  became one series holding both sessions' samples. A value read at
+  the end of the run was then the last session's, shown under
+  whichever labels the first had, and nothing said so. Sessions that
+  recorded one series under different execution numbers were refused
+  together for the same reason; that refusal is gone with its cause.
 - **A plot is rendered from the resolved item**, as a table is: its
   image is written under the directory the render writes into, and a
   param given on the command line reaches its body and its label.

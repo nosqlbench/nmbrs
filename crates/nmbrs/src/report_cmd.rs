@@ -207,7 +207,7 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
                     directory). Pass workload=<file>.",
                     p.display()
                 );
-                std::process::exit(2);
+                crate::report_sessions::exit(2);
             }
             None => {
                 eprintln!(
@@ -216,7 +216,7 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
                     Pass workload=<file>.",
                     db_path.display()
                 );
-                std::process::exit(2);
+                crate::report_sessions::exit(2);
             }
         }
     }
@@ -290,7 +290,7 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
         let dir = output_root.join("report");
         if let Err(e) = std::fs::create_dir_all(&dir) {
             eprintln!("nmbrs report: cannot create {}: {e}", dir.display());
-            std::process::exit(2);
+            crate::report_sessions::exit(2);
         }
         dir
     } else {
@@ -435,7 +435,7 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
             ),
             None => {
                 eprintln!("nmbrs report show: needs an item name");
-                std::process::exit(2);
+                crate::report_sessions::exit(2);
             }
         },
         Some("rename") => {
@@ -451,7 +451,7 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
             match workload_path.as_deref() {
                 None => {
                     eprintln!("nmbrs report synth: needs workload=<file>");
-                    std::process::exit(2);
+                    crate::report_sessions::exit(2);
                 }
                 Some(p) => {
                     match nmbrs_runtime::runner::load_bound_workload_from_path(
@@ -555,10 +555,15 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
             Some(snapshot) => snapshot.session_dbs.clone(),
             None => vec![db.clone()],
         };
+        let names: Vec<Option<String>> = snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.names_in_order())
+            .unwrap_or_default();
         let (document, value_faults) =
             crate::report_frame::document_with_values(&document, &db, &reference);
         let framed = crate::report_frame::frame(&crate::report_frame::Framing {
             sessions: &sessions,
+            names: &names,
             out_dir: &output_root,
             document: &document,
             files: crate::report_frame::target_files(&items),
@@ -608,7 +613,7 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
         for f in &failures {
             eprintln!("  - {f}");
         }
-        std::process::exit(2);
+        crate::report_sessions::exit(2);
     }
 }
 
@@ -830,7 +835,7 @@ fn dispatch_new_item(
         Ok(r) => r,
         Err(e) => {
             eprintln!("nmbrs report {}: {e}", kind.as_str());
-            std::process::exit(2);
+            crate::report_sessions::exit(2);
         }
     };
     // `extract_workload` peels `workload=<path>` off the
@@ -854,7 +859,7 @@ fn dispatch_new_item(
         Ok(p) => p,
         Err(e) => {
             eprintln!("nmbrs report {}: scratch path: {e}", kind.as_str());
-            std::process::exit(2);
+            crate::report_sessions::exit(2);
         }
     };
 
@@ -871,7 +876,7 @@ fn dispatch_new_item(
                 "--stdout is not compatible with `plot` kind; \
                  use --ascii for terminal rendering"
             );
-            std::process::exit(2);
+            crate::report_sessions::exit(2);
         }
         print!("{stub}");
         return;
@@ -883,7 +888,7 @@ fn dispatch_new_item(
             kind.as_str(),
             paths.md.display()
         );
-        std::process::exit(2);
+        crate::report_sessions::exit(2);
     }
     eprintln!("scratch render: {}", paths.md.display());
     if let Some(png) = &paths.png {
@@ -968,7 +973,7 @@ fn run_add(result: &crate::report_build::BuildResult, session_dir: &std::path::P
 
 fn die(prefix: &str, msg: &str) -> ! {
     eprintln!("{prefix}: {msg}");
-    std::process::exit(2);
+    crate::report_sessions::exit(2);
 }
 
 /// Phase E `nmbrs report rename <old> <new> [flags]` driver.
@@ -1159,7 +1164,7 @@ fn forward_renderer_flags(
         KindFilter::Plot => crate::plot_metrics::plot_metrics_command(&full),
         KindFilter::Table => {
             if !crate::summary::summary_command(&full).is_empty() {
-                std::process::exit(1);
+                crate::report_sessions::exit(1);
             }
         }
         KindFilter::Stat => {
@@ -1168,7 +1173,7 @@ fn forward_renderer_flags(
                 "nmbrs report stat: a row of stats is rendered by the name of a stat in it \
                  (`nmbrs report stat <name>`), and takes `--to` after the name"
             );
-            std::process::exit(2);
+            crate::report_sessions::exit(2);
         }
         KindFilter::Any => {
             // Normally pre-empted by the dispatch-time check in
@@ -1183,7 +1188,7 @@ fn forward_renderer_flags(
                 "nmbrs report: flag-form selection requires a kind \
                 (use `nmbrs report plot --<flag>...` or `nmbrs report table --<flag>...`)"
             );
-            std::process::exit(2);
+            crate::report_sessions::exit(2);
         }
     }
 }
@@ -1209,7 +1214,7 @@ fn reject_if_unknown_flag(token: &str) {
         "nmbrs report: unknown option '{flag}'.{}",
         nmbrs_workload::suggest::did_you_mean(&hits)
     );
-    std::process::exit(2);
+    crate::report_sessions::exit(2);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1400,7 +1405,7 @@ impl ResolvedItem {
 /// Say what is wrong with the command line and exit as a usage error.
 fn usage_exit(message: &str) -> ! {
     eprintln!("nmbrs report: {message}");
-    std::process::exit(2);
+    crate::report_sessions::exit(2);
 }
 
 /// The first db named by a `--db` flag, or `None`.
@@ -1509,7 +1514,7 @@ fn extract_workload(args: &[String]) -> (Option<PathBuf>, Vec<String>) {
                 .or_else(|| args.get(i + 1).map(String::as_str))
                 .unwrap_or("<file>");
             eprintln!("error: unrecognized flag '--workload'. Did you mean 'workload={value}'?");
-            std::process::exit(2);
+            crate::report_sessions::exit(2);
         }
         if FLAGS_WITH_VALUES.contains(&a.as_str()) {
             // Skip the flag and its value.
@@ -2474,7 +2479,7 @@ fn is_strict_mode(args: &[String]) -> bool {
 pub(crate) fn env_flag_or_exit(name: &str) -> bool {
     nmbrs_workload::boolean::env_flag(name).unwrap_or_else(|e| {
         eprintln!("error: {e}");
-        std::process::exit(2);
+        crate::report_sessions::exit(2);
     })
 }
 
@@ -2688,7 +2693,7 @@ fn render_by_index(
                 "nmbrs report figure: argument must be a positive integer, range, or list (got '{n_arg}')\n  \
                  accepted forms: `5`, `2-4`, `2..4`, `2..=4`, `1,3,5`, `1,3-5,7`"
             );
-            std::process::exit(2);
+            crate::report_sessions::exit(2);
         }
     };
     render_by_indices(
@@ -2724,7 +2729,7 @@ fn render_by_indices(
     for &n in indices {
         let Some(item) = items.get(n.saturating_sub(1)) else {
             eprintln!("nmbrs report: figure {n} out of range (1..{})", items.len());
-            std::process::exit(2);
+            crate::report_sessions::exit(2);
         };
         if !filter.matches(item.kind) {
             eprintln!(
@@ -2732,7 +2737,7 @@ fn render_by_indices(
                 item.kind.as_str(),
                 filter,
             );
-            std::process::exit(2);
+            crate::report_sessions::exit(2);
         }
         if let Err(e) = nmbrs_runtime::report_manifest::Recording::item(&item.name, || {
             render_one(
@@ -2854,7 +2859,7 @@ fn render_by_glob(
     }
     if matches.is_empty() {
         eprintln!("nmbrs report: no items match '{glob}'");
-        std::process::exit(2);
+        crate::report_sessions::exit(2);
     }
     let mut failures: Vec<String> = Vec::new();
     for (n, item) in matches {
@@ -2993,9 +2998,8 @@ fn render_one(
     //
     // Skipped when the operator already supplied a `--db`, the same guard
     // `forward_renderer_flags` uses. Injecting a second one made the renderer
-    // see TWO dbs, which routes through `db_merge` — so `--session=<dir> --db
-    // <same dir>/metrics.db` merged a database with itself, turning a
-    // seconds-long render into a multi-minute one that looks like a hang.
+    // see TWO dbs, which it reads as two sessions (`sessions_view`) — so
+    // `--session=<dir> --db <same dir>/metrics.db` read one session twice.
     let passthrough_has_db = passthrough
         .iter()
         .any(|a| a == "--db" || a.starts_with("--db="));
