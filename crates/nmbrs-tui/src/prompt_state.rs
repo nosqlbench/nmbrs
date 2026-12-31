@@ -7,11 +7,11 @@
 //! interactive prompt rendered at the bottom of the
 //! `tui=terminal` inline surface. Stateless with respect to
 //! the surrounding sink: callers pass [`crossterm::event::KeyEvent`]s
-//! in via [`Self::handle_key`] and read back a [`PromptAction`]
+//! in via [`Self::handle_key`](PromptState::handle_key) and read back a [`PromptAction`]
 //! that says what to do externally (submit a command line,
 //! resize the prompt window, toggle help, or just keep going).
 //!
-//! Rendering is also caller-driven via [`Self::render`] — the
+//! Rendering is also caller-driven via [`Self::render`](PromptState::render) — the
 //! sink owns the surface and decides where the prompt goes.
 //! `PromptState` only knows how to lay out its own rows.
 //!

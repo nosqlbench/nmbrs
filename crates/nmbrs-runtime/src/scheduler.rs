@@ -1,22 +1,21 @@
 // Copyright 2024-2026 Jonathan Shook
 // SPDX-License-Identifier: Apache-2.0
 
-//! Scenario-tree scheduler: walks the [`ScopeTree`] and decides
+//! Scenario-tree scheduler: walks the [`ScopeTree`](crate::scope_tree::ScopeTree) and decides
 //! when each scope's execution kicks off.
 //!
-//! The default [`SerialScheduler`] is a thin wrapper around
-//! [`crate::executor::execute_tree`] — depth-first, one scope at
-//! a time. The trait abstraction is the integration point for
-//! future concurrent strategies; today only the serial behavior
-//! is implemented.
+//! [`TreeScheduler`], the one implementation, is a thin wrapper
+//! around [`crate::executor::execute_tree`], which walks depth-first
+//! and decides at each depth whether siblings run one at a time or
+//! together. The trait is the point where another strategy would
+//! plug in.
 //!
 //! User config: `schedule=<level0>/<level1>/<level2>/...` per
 //! SRD 18b §"Scheduler abstraction". A token of `1` is serial
 //! at that level, `N>=2` allows up to N concurrent children, `*`
 //! is unlimited; trailing levels inherit the previous setting.
-//! Today the parser is functional but the only level it actually
-//! enforces is "1" (serial); a non-trivial spec is recorded and
-//! warned about, then the run proceeds serially.
+//! The walker enforces each: a bounded level holds a semaphore of
+//! that many permits, an unlimited level holds none.
 
 use crate::executor::ExecCtx;
 use nmbrs_workload::model::ScenarioNode;
@@ -121,9 +120,9 @@ impl ScheduleSpec {
 /// (compile-or-rebind, op execution, etc.) is the executor's
 /// concern.
 ///
-/// Today's only impl is [`SerialScheduler`]; the trait exists
-/// so future concurrent strategies (level-bounded, work-stealing)
-/// can plug in without touching the runner.
+/// Today's only impl is [`TreeScheduler`]; the trait exists
+/// so another strategy (work-stealing, say) can plug in without
+/// touching the runner.
 ///
 /// The `run` method returns a boxed future to keep the trait
 /// dyn-compatible — `async fn` in trait position is currently

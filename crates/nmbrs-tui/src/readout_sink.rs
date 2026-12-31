@@ -6,9 +6,9 @@
 //!
 //! Bridges the readout engine's terminal-mode ANSI emission
 //! style to ratatui's typed-style spans. The sink delegates
-//! to a [`StringSink`] internally to capture every byte the
+//! to a [`StringSink`](nmbrs_runtime::readouts::StringSink) internally to capture every byte the
 //! binder emits, then parses the ANSI SGR stream on
-//! [`take`](Self::take) into a `Vec<Line<'static>>` with
+//! [`take`](TuiReadoutSink::take) into a `Vec<Line<'static>>` with
 //! per-span [`Style`] for fg color, bold, italic, dim, and
 //! underline.
 //!
@@ -40,7 +40,7 @@ use ratatui::text::{Line, Span};
 
 /// `ReadoutSink` impl that buffers binder output as ANSI
 /// bytes and parses to ratatui [`Line<'static>`] on demand.
-/// The internal storage is a [`StringSink`] so the trait
+/// The internal storage is a [`StringSink`](ro::StringSink) so the trait
 /// surface stays identical to the terminal-mode path; only
 /// the consumption shape differs.
 pub struct TuiReadoutSink {

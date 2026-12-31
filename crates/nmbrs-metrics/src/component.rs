@@ -131,9 +131,9 @@ pub struct Component {
     ///
     /// Hot-path callers hold typed `Arc<...>` references obtained
     /// at registration time and never look up by name per cycle.
-    /// Family-name lookup ([`find_instrument`]) is a linear scan and
+    /// Family-name lookup ([`find_instrument`](Self::find_instrument)) is a linear scan and
     /// is reserved for diagnostics / introspection — see the
-    /// [`find_instrument`] doc-comment.
+    /// [`find_instrument`](Self::find_instrument) doc-comment.
     instruments: Vec<RegisteredInstrument>,
     /// Optional hook for instruments whose existence isn't known at
     /// init (per-error-type counters, etc.). Capture walks
@@ -573,7 +573,7 @@ impl Component {
         None
     }
 
-    /// Ancestor-side recursion. Honors [`BranchScope::Subtree`]
+    /// Ancestor-side recursion. Honors [`BranchScope::Subtree`](crate::controls::BranchScope::Subtree)
     /// on an ancestor's declaration; otherwise keeps walking.
     fn find_control_up_subtree<T>(&self, name: &str) -> Option<crate::controls::Control<T>>
     where

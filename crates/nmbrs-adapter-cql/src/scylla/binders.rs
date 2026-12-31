@@ -5,7 +5,7 @@
 //!
 //! Each prepared-statement parameter has a known [`ColumnType`]
 //! retrieved from the prepared-statement metadata. The cycle-time
-//! resolved [`Value`](polydat::ast::Value) is wrapped into a
+//! resolved [`Value`] is wrapped into a
 //! lightweight [`NmbrsCell`] that implements [`SerializeValue`].
 //! Scylla's blanket `impl<T: SerializeValue> SerializeRow for Vec<T>`
 //! then turns a `Vec<NmbrsCell>` into a row that

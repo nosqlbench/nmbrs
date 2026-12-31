@@ -2269,21 +2269,6 @@ fn execute_node<'a>(
 // recursion logic per iteration kind.
 // =====================================================================
 
-/// Strategy plugin: produce the next iteration's typed bindings.
-/// `Ok(Some(_))` = run children with these bindings; `Ok(None)` =
-/// halt; `Err(_)` = propagate up.
-///
-/// Activity-side adapter over the GK
-/// [`polydat::iteration::comprehension::iterate_scope`] driver:
-/// applies strict-vs-warn empty-clause and unbound-name policy with
-/// diag emission (which writes session.log and routes display
-/// itself). The runtime executor and the pre-map walker both go
-/// through `iterate_scope`; `runtime_iterate`
-/// just adds the activity-layer concerns (warn-level logging) to
-/// each iteration request.
-///
-/// Returns the materialised step list — runtime needs to know the
-/// count up front to decide serial vs. concurrent dispatch
 /// One iteration position of a comprehension scope, ready for
 /// downstream consumption by the dispatch loop. Local to the
 /// executor since 9c-4b — was previously in
@@ -2308,13 +2293,22 @@ pub struct IterationStep {
     pub coord_path: Vec<polydat::kernel::ScopeCoord>,
 }
 
-/// (`schedule=` limits, single-iter fast path).
 /// Drive the algebra runtime evaluator and materialise the
 /// resulting tuples into [`IterationStep`]s the dispatcher
 /// consumes. Single entry point for every comprehension shape
 /// — Cartesian / Union / Zip / Filter / Order all funnel
 /// through the algebra-native evaluation per spec §3.2's
 /// dependent-product semantics.
+///
+/// The evaluation is polydat's
+/// ([`evaluate_for_iteration_with_none_reads`](polydat::iteration::comprehension::evaluate_for_iteration_with_none_reads));
+/// this adds the policy for a clause that yields nothing and for a
+/// name nothing binds: an error under strict, a logged warning
+/// otherwise. The run and the pre-map pass both come through here.
+///
+/// Returns the materialised step list: the dispatcher needs the count
+/// up front to choose serial or concurrent dispatch (`schedule=`
+/// limits, single-iteration fast path).
 ///
 /// Per spec amendment (PR 9c-4): Order applied to a Union
 /// samples across the union as a whole (not per sub-space) —
@@ -2440,11 +2434,11 @@ fn runtime_iterate(
     Ok(steps)
 }
 
-// `Comprehension` trait + `TupleComprehension` retired: the
-// dependent-tuple walk + per-iteration kernel binding is now
-// owned by `polydat::iteration::comprehension::iterate_scope` and the
-// types it returns. Both runtime (`runtime_iterate`) and pre-map
-// (`premap_iterate`) call into the same Polydat primitive.
+// The dependent-tuple walk is polydat's
+// (`polydat::iteration::comprehension::evaluate_for_iteration_with_none_reads`);
+// `runtime_iterate` is its one caller here, for the run and for the
+// pre-map pass alike, and binds each tuple's kernel with
+// `ScopeKernel::bind_under`.
 //
 // Do-loops (`do_while` / `do_until`) bypass this path — they
 // need a persistent kernel across iterations (counter
@@ -2564,11 +2558,11 @@ fn dispatch_comprehension<'a>(
     use crate::scheduler::ConcurrencyLimit;
     Box::pin(async move {
         if steps.is_empty() {
-            // Polydat-side `iterate_scope` already routed any clause-
-            // level diagnostic through the strict-vs-warn callback;
-            // an empty step list here is the success-with-zero-
-            // iterations case (filter eliminated everything, or a
-            // do-loop condition false from the start).
+            // `runtime_iterate` has already applied the clause policy
+            // (an error under strict, a warning otherwise), and a
+            // filter that kept nothing was refused there. An empty
+            // step list here is a source that yielded no values and
+            // was let through with its warning: nothing to run.
             return crate::phase_outcome::Outcome::completed();
         }
 
@@ -3840,7 +3834,7 @@ async fn run_do_loop(
 /// [`IterationStep`] — same
 /// kernel both pre-map and runtime see for the same iteration
 /// position. No binding recipe here; that is owned by
-/// `ScopeKernel::bind_under` and reached via `iterate_scope`.
+/// `ScopeKernel::bind_under` and reached via `runtime_iterate`.
 async fn run_one_iteration(
     ctx: &mut ExecCtx,
     step: &IterationStep,
@@ -7478,7 +7472,7 @@ fn resolve_selector_param(adapter: &str) -> String {
     format!("{adapter}driver")
 }
 
-/// Build a runtime [`PhaseIdentity`] for a phase that has just
+/// Build a runtime [`PhaseIdentity`](crate::checkpoint::PhaseIdentity) for a phase that has just
 /// transitioned. The `yaml_path` is read from the global scene
 /// tree; `coords` is the canonical phase-labels string the
 /// runtime already produced via

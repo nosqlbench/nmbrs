@@ -684,7 +684,7 @@ impl ReplApp {
     /// For boolean controls, complete `true` / `false`. For
     /// numeric controls there is no fixed vocabulary — but the
     /// initial completion already prefilled the current value via
-    /// [`complete_control_name`], so a second Tab in value
+    /// [`complete_control_name`](Self::complete_control_name), so a second Tab in value
     /// position re-prefills (idempotent) and shows the type hint.
     /// Returns true if a completion was applied.
     fn complete_control_value(&mut self, name: &str, prefix: &str) -> bool {

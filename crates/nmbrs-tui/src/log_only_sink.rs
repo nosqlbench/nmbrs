@@ -1021,7 +1021,7 @@ fn terminal_size_via_ioctl() -> Option<(u16, u16)> {
         .filter(|&(c, r)| c != 0 && r != 0)
 }
 
-/// Prompt-rendering inputs handed to [`redraw_bottom_region`].
+/// Prompt-rendering inputs handed to [`draw_footer_at_cursor`].
 /// Decoupled from `PromptState` so the renderer is testable
 /// with simple data.
 pub(crate) struct PromptInput {
@@ -1043,8 +1043,8 @@ pub(crate) struct PromptInput {
 /// `(rows_drawn, cursor_rows_below_footer_top)`; the caller climbs back
 /// up by the latter on the next tick to reach the footer top.
 ///
-/// This is the follow-the-log counterpart to the absolute-positioned
-/// [`redraw_bottom_region`]: drawing relative to where the log stream
+/// The footer follows the log, where it was once drawn at fixed rows
+/// at the bottom of the screen: drawing relative to where the log stream
 /// left the cursor keeps the footer contiguous with the logs above it,
 /// and a height change is absorbed by the terminal's own scroll as the
 /// footer is reprinted — never stranding a blank row between the logs
@@ -1749,11 +1749,11 @@ impl SinkHandle for LogOnlySinkHandle {
 
 #[cfg(test)]
 mod redraw_tests {
-    //! Layout tests for [`redraw_bottom_region`]. Drives the
-    //! pure renderer through a sequence of mocked status
-    //! updates and asserts the emitted byte sequence — pinning
-    //! the absolute-positioning invariants that produced the
-    //! "stacked status snapshots" bug.
+    //! Layout tests for [`draw_footer_at_cursor`] and the pieces it
+    //! draws. Drives the pure renderer through a sequence of mocked
+    //! status updates and asserts the emitted byte sequence, so a
+    //! change that would stack status snapshots one under another
+    //! is caught.
     use super::*;
 
     /// 16 dots across two braille cells, column-major bottom-up: empty at 0,

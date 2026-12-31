@@ -318,7 +318,7 @@ pub struct ActivityMetrics {
     pub progress_override_elapsed_ms: std::sync::atomic::AtomicU64,
     /// Per-error-type counters, keyed by error_name.
     /// Created on demand when a new error type is first seen.
-    /// Captured via the [`DynamicCapture`] hook — the registry on
+    /// Captured via the [`DynamicCapture`](nmbrs_metrics::component::DynamicCapture) hook — the registry on
     /// `Component` only holds instruments known at init.
     error_type_counts: std::sync::Mutex<std::collections::HashMap<String, Arc<Counter>>>,
     labels: Labels,
@@ -864,7 +864,7 @@ fn chip_display_label(name: &str) -> &str {
     }
 }
 
-/// [`DynamicCapture`] adapter for [`ActivityMetrics`]. Captures the
+/// [`DynamicCapture`](nmbrs_metrics::component::DynamicCapture) adapter for [`ActivityMetrics`]. Captures the
 /// dynamic surface — per-error-type counters and adapter-specific
 /// metrics from registered dispensers — that isn't known at
 /// `register_on` time and therefore can't live in the static

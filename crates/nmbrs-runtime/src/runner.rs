@@ -6499,7 +6499,7 @@ pub fn session_param_signature(reference: &str) -> Vec<(String, String)> {
 /// wall-clock. A standard coarse ladder (1s/10s/30s/1m/5m) is layered above
 /// it (keeping a 1 s rung bounds the fan-in from a sub-second floor). Absent
 /// the param, this is the unchanged default: a 1 s base with the observer's
-/// declared cadences (or [`Cadences::defaults`]).
+/// declared cadences (or [`Cadences::defaults`](nmbrs_metrics::cadence::Cadences::defaults)).
 fn resolve_cadence_config(
     params: &HashMap<String, String>,
     observer: &Arc<dyn crate::observer::RunObserver>,

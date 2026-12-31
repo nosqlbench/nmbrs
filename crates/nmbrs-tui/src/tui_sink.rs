@@ -36,10 +36,11 @@
 //!
 //! When the App's event loop exits, the supervisor wants to
 //! distinguish "user hit Ctrl-T (or `q`) — bring the terminal
-//! sink back" from "run is over — shut everything down". The
-//! sink handle exposes
-//! [`TuiSinkHandle::join_and_take_yield`] which joins the App
-//! thread and returns the App's `yielded_to_terminal` flag.
+//! sink back" from "run is over — shut everything down". The App
+//! thread stores its `yielded_to_terminal` flag in
+//! [`TuiSinkSync::yielded`] just before it returns, and the
+//! supervisor, which holds a clone, polls it there without joining
+//! the thread.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -89,7 +89,7 @@ pub(super) struct TraceRecord {
     /// on huge prepared bodies.
     pub query: String,
     /// One entry per declared bind point, ordered by position.
-    /// See [`format_bind_summary`] for the inline-vs-summary
+    /// See [`format_bind_value`] for the inline-vs-summary
     /// rule.
     pub binds: Vec<String>,
     /// Service-time in nanoseconds — the time the statement
@@ -182,9 +182,8 @@ struct TraceLogInner {
     /// rather than `tx.len()` so we can compare-and-warn on
     /// the producer side without contending with the consumer.
     queue_depth: AtomicU64,
-    /// Cumulative count of dropped records (queue-full). Used
-    /// for the per-occurrence error diag and surfaced via
-    /// [`Self::dropped_count`] for tests.
+    /// Cumulative count of dropped records (queue-full). Named in
+    /// the error diag each drop writes.
     dropped: AtomicU64,
 }
 

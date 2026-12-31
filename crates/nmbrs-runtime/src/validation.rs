@@ -1448,7 +1448,7 @@ fn resolve_expected_from_value(value: &polydat::ast::Value) -> Vec<i64> {
     }
 }
 
-/// Parse a string containing integers into a Vec<i64>.
+/// Parse a string containing integers into a `Vec<i64>`.
 ///
 /// Handles formats: `[1, 5, 12]`, `1,5,12`, `1 5 12`.
 fn parse_int_array(s: &str) -> Vec<i64> {

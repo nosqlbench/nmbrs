@@ -184,7 +184,7 @@ fn extract_captures_from_json(
     extract_captures_rooted(body, specs, None)
 }
 
-/// As [`extract_captures_from_json`], with an optional `traverse.path:` base
+/// As `extract_captures_from_json`, with an optional `traverse.path:` base
 /// pointer applied to the body FIRST.
 ///
 /// Re-roots the document rather than prefixing each capture: every capture
@@ -387,7 +387,7 @@ fn aggregate_rows(
     }
 }
 
-/// Project a JSON sub-tree into a Polydat [`Value`]. Scalars go
+/// Project a JSON sub-tree into a Polydat [`Value`](polydat::ast::Value). Scalars go
 /// through [`json_to_value`]'s typed coercion; structural
 /// shapes (array / object) are kept as `Value::Json` so the
 /// kernel can carry the original shape without lossy
@@ -427,7 +427,7 @@ fn slurp_column(json: &serde_json::Value, name: &str) -> Vec<serde_json::Value> 
 }
 
 /// Convert a serde_json::Value to a Polydat Value. JSON `null`
-/// maps to [`Value::None`] (per SRD-74 — None propagates
+/// maps to [`Value::None`](polydat::ast::Value::None) (per SRD-74 — None propagates
 /// rather than coercing to the string `"null"`); arrays and
 /// objects stringify only when reached via the row-shape
 /// extraction path (the JSON-Pointer extraction route uses

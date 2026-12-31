@@ -72,7 +72,7 @@ fn to_local_space(s: &core::SearchSpace) -> crate::SearchSpace {
 }
 
 /// Project a local f64 coordinate (what a numeric algorithm proposes) back onto
-/// the core [`AxisValue`] coordinate, snapping per axis kind: continuous →
+/// the core [`AxisValue`](core::AxisValue) coordinate, snapping per axis kind: continuous →
 /// clamped/quantized `Num`; ordinal → nearest detent; categorical → the option
 /// at the rounded index. This is the numeric stub the metric-space solvers ride
 /// on; labels never reach the algorithm and are restored here.

@@ -516,7 +516,7 @@ impl MetricHandle {
 
 /// Insert one `(family, metric)` pair into `out`, merging an existing
 /// same-identity entry (OpenMetrics §4.5.1) as a **cross-component
-/// aggregate** ([`CombineMode::Aggregate`]): counter `cumulative` and
+/// aggregate** ([`CombineMode::Aggregate`](crate::snapshot::CombineMode::Aggregate)): counter `cumulative` and
 /// histogram `cumulative_count` SUM across the matching series from
 /// different components.
 fn insert_metric_into(out: &mut MetricSet, family: &MetricFamily, metric: &Metric) {
@@ -524,10 +524,10 @@ fn insert_metric_into(out: &mut MetricSet, family: &MetricFamily, metric: &Metri
 }
 
 /// Insert one `(family, metric)` pair into `out`, merging an existing
-/// same-identity entry under `mode`. Use [`CombineMode::Coalesce`] to
+/// same-identity entry under `mode`. Use [`CombineMode::Coalesce`](crate::snapshot::CombineMode::Coalesce) to
 /// fold the **time dimension** (consecutive windows / cascade layers of
 /// one series: keep the latest `cumulative`, merge reservoirs) and
-/// [`CombineMode::Aggregate`] to fold **across components** (sum). Mixing
+/// [`CombineMode::Aggregate`](crate::snapshot::CombineMode::Aggregate) to fold **across components** (sum). Mixing
 /// them up double-counts a cumulative value — see `session_lifetime` /
 /// `increase_over`.
 fn insert_metric_with_mode(

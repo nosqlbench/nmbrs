@@ -539,13 +539,6 @@ fn end_note(ctx: &dyn ReadoutContext, outcome: &crate::phase_outcome::Outcome) -
 
 // ── Compact LOD ───────────────────────────────────────────
 
-/// Compact LOD: `{depth}<glyph> [name] {pct}% ({elapsed:.2}s)`.
-/// Glyph + color come from the SRD-76 [`PhaseStatus`]:
-/// Completed → ✓ (green), Failed → ✗ (red),
-/// Skipped → ~ (dim), CursorSuspended → … (yellow).
-/// Trained-operator scan form: status glyph + identity +
-/// completion percentage + wallclock. Per §3.3
-/// monotonicity, every field is present in Labeled.
 /// The completion METER SLOT (SRD-92): ` NN%` from the single
 /// fraction source, ` 100%` for a bounded subject with no computable
 /// fraction (it finished), and EMPTY for an open-ended subject —
@@ -562,6 +555,13 @@ fn completion_meter(ctx: &dyn ReadoutContext) -> String {
     )
 }
 
+/// Compact LOD: `{depth}<glyph> [name] {pct}% ({elapsed:.2}s)`.
+/// The glyph is the outcome's
+/// ([`end_glyph`](crate::phase_outcome::end_glyph)), which reads its
+/// disposition, its validity and the phase's goal; `status_color`
+/// colors it from the same three. Trained-operator scan form: status
+/// glyph + identity + completion percentage + wallclock. Per §3.3
+/// monotonicity, every field is present in Labeled.
 fn render_compact_value(ctx: &dyn ReadoutContext, out: &mut dyn ReadoutBuf) -> usize {
     let color = ctx.use_color();
     let bold = if color { "\x1b[1m" } else { "" };

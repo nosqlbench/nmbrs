@@ -517,7 +517,7 @@ mod inner {
         }
 
         /// Create the TABLES once per database — no indexes; those are deferred
-        /// to [`Self::ensure_indexes`]. A db already at [`Self::SCHEMA_VERSION`]
+        /// to [`Self::ensure_read_indexes`]. A db already at [`Self::SCHEMA_VERSION`]
         /// or beyond is assumed to have its tables, so the DDL — notably the
         /// SRD-44 resume/refine reopen that appends in place — is skipped as
         /// wasted parse + catalog work.

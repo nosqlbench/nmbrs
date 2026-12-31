@@ -76,7 +76,7 @@ inventory::submit! {
     }
 }
 
-/// The `interval:` LAYER — a generic [`ExecShell`] decorator.
+/// The `interval:` LAYER — a generic [`ExecShell`](crate::executor::ExecShell) decorator.
 ///
 /// It knows nothing about phases: it wraps ANY inner shell and re-runs it,
 /// dwelling `interval` between runs, bounded by `repeat`. Placing it around a
@@ -197,7 +197,7 @@ pub(crate) fn for_phase(
     }
 }
 
-/// Cooperative dwell. Sleeps `total_ms`, waking every [`TICK_MS`] to observe
+/// Cooperative dwell. Sleeps `total_ms`, waking every `TICK_MS` to observe
 /// the session stop. Returns `false` if a stop was seen (the caller must not
 /// start another run) — so an abort or Ctrl-C during a long interval cuts the
 /// wait instead of stranding the run for the remainder.

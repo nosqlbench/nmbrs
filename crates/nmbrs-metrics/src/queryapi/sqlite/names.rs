@@ -23,7 +23,7 @@ pub(super) struct ResolvedName {
     /// `rate([window])` (which requires ≥2 samples).
     pub(super) stat_expr: &'static str,
     /// `true` when the resolved name carries the synthetic
-    /// `_rate` suffix. Used by [`fetch`] to project
+    /// `_rate` suffix. Used by [`fetch`](super::SqliteDataSource::fetch) to project
     /// `sv.interval_ms` alongside the value column and warn
     /// when any sample's interval is below 1s — a `_rate`
     /// computation over a sub-second window quantizes

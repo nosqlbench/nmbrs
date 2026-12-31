@@ -2142,7 +2142,7 @@ pub fn objective_wire(objective: &str) -> &str {
 /// Path-expression and built-in short forms (`count` / `ok`) in
 /// map-shape entries land as bare Polydat expressions — `count` and
 /// `ok` resolve to the magic-extern wires
-/// [`SubcontextBuilder::add_result_bindings`] injects, while
+/// [`SubcontextBuilder::add_result_bindings`](polydat::kernel::subcontext::SubcontextBuilder::add_result_bindings) injects, while
 /// path expressions like `rows[0].field` produce an unbound-
 /// identifier compile error. The latter surfaces SRD-66's
 /// "path expressions deferred until structural-body wire lands"

@@ -364,7 +364,7 @@ pub fn compile_continue_if(
 ///
 /// Materialises the gate kernel as a proper sub-scope of the sweep's `parent`
 /// — the SAME scope-walk that builds the body's per-iteration kernel
-/// ([`ScopeKernel::for_iteration`]) — so the auto-externed outer consts are
+/// ([`ScopeKernel::bind_under`](crate::scope_kernel::ScopeKernel::bind_under)) — so the auto-externed outer consts are
 /// WIRED IN from the parent's cascade and the iteration coordinates are SET
 /// from `bindings`. The predicate therefore resolves every in-scope name
 /// natively: the canonical-scope contract (one scope-walked kernel answers all
@@ -439,7 +439,7 @@ impl StopConditionDecl {
     /// and nowhere else, and the caller logs it at synthesis so
     /// the operator sees the condition before it can trip.
     ///
-    /// `error_rate` is a PROPORTION in [0,1] (terminal errors over
+    /// `error_rate` is a PROPORTION in \[0,1\] (terminal errors over
     /// ops), so a bound of 1.0 simply never fires — a Control-class
     /// phase that deliberately dwells at a saturating setting uses
     /// `error_rate_max: 1.0` to opt out with no special-casing. The
@@ -494,7 +494,7 @@ impl StopConditionDecl {
     /// caller sets per shell level (phase trips default to `fail`, workload
     /// trips default to a graceful `stop`). `abort` differs from `fail` only
     /// in its aggression — same failing `Outcome`, but it also cancels
-    /// in-flight ops (see [`action_cancels_ops`]); the split is carried
+    /// in-flight ops (see [`action_cancels_ops`](Self::action_cancels_ops)); the split is carried
     /// separately so this stays a pure verb→outcome map. Action-string
     /// validation proper belongs to workload load (dryrun).
     pub fn effect_from_str(effect: Option<&str>, default: Outcome) -> Outcome {

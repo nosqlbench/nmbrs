@@ -757,7 +757,7 @@ impl App {
     /// process; isolated taps still just dismiss the TUI.
     const Q_TAP_WINDOW_MS: u128 = 600;
 
-    /// Number of `q` presses inside [`Q_TAP_WINDOW_MS`] that triggers a
+    /// Number of `q` presses inside [`Q_TAP_WINDOW_MS`](Self::Q_TAP_WINDOW_MS) that triggers a
     /// full process exit.
     const Q_TAP_EXIT_COUNT: u32 = 3;
 
@@ -1288,7 +1288,7 @@ impl App {
     /// actually wanted. The loop calls `poll_q_tap_timeout` every frame
     /// to apply the deferred action once the streak is confirmed.
     ///
-    /// Triple tap inside [`Q_TAP_WINDOW_MS`] fires immediately: hard-
+    /// Triple tap inside [`Q_TAP_WINDOW_MS`](Self::Q_TAP_WINDOW_MS) fires immediately: hard-
     /// exit the whole nmbrs process after the terminal is restored.
     fn handle_q_tap(&mut self) {
         let now = Instant::now();
@@ -1507,7 +1507,7 @@ impl App {
             .sum()
     }
 
-    /// Inverse of [`line_to_entry_index`]: given a `state.phases` index,
+    /// Inverse of [`line_to_entry_index`](Self::line_to_entry_index): given a `state.phases` index,
     /// return its rendered-line index (0-based, pre-scroll). `None` if
     /// the entry doesn't exist.
     fn entry_to_line_index(&self, entry: usize) -> Option<usize> {
@@ -3133,8 +3133,8 @@ impl App {
     /// Replaces the scenario-tree panel for this LOD.
     ///
     /// Title is repurposed:
-    ///   - one running phase  → " Phase: <name> (<labels>) "
-    ///   - N running phases   → " Phases: <N> running "
+    ///   - one running phase  → `" Phase: <name> (<labels>) "`
+    ///   - N running phases   → `" Phases: <N> running "`
     ///   - zero running       → placeholder banner inside the panel
     ///
     /// Detail rows come from the same `format_phase_detail_with_live`

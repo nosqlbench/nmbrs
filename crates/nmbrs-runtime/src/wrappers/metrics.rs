@@ -173,7 +173,7 @@ pub(crate) fn publish_gauges_lenient(slots: &[MetricSlot], wires: &dyn crate::wi
 /// One compiled metric slot: instrument storage + sanitiser +
 /// pre-bound Polydat pull handle.
 pub(crate) struct MetricSlot {
-    /// Family name registered with the [`Component`]. Used in
+    /// Family name registered with the [`Component`](nmbrs_metrics::component::Component). Used in
     /// diagnostic messages (e.g. the counter non-positive warning).
     family: String,
     /// The original `value:` text from the workload, kept for
@@ -237,7 +237,7 @@ enum MetricInstrument {
 
 impl MetricInstrument {
     /// Promote the kind-erased slot value into the canonical
-    /// [`InstrumentRef`] for registry storage.
+    /// [`InstrumentRef`](nmbrs_metrics::component::InstrumentRef) for registry storage.
     fn as_ref(&self) -> nmbrs_metrics::component::InstrumentRef {
         match self {
             MetricInstrument::Gauge(g) => nmbrs_metrics::component::InstrumentRef::Gauge(g.clone()),
