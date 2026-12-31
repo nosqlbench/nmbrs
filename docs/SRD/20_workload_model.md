@@ -63,6 +63,21 @@ pub struct ParsedOp {
 - `tags` — filtering metadata
 - `bindings` — Polydat source or legacy binding map
 
+### Legacy binding chains
+
+A `bindings:` map is the nosqlbench form: each value is a chain of
+functions separated by `;` (`user_id: Hash(); Mod(1000000)`), the
+output of each feeding the next. The form names no input, so its
+translation to polydat source declares one, under a name that belongs
+to the translation (`__chain_input`), and every chain's first function
+reads it (amended 2026-12-31). That input is the block's only one and
+takes the op's ordinal like any other scope input. No authored name
+gets a meaning from a legacy block: an op beside one reads the chains'
+outputs by their keys, and a `{cycle}` or a `{turn}` there is a name
+nothing declares. Until this amendment the translation started each
+chain from a wire named `cycle` and relied on the workload root's
+default input of that name.
+
 ### Normalization
 
 The parser normalizes all YAML shorthand forms into `ParsedOp`:
@@ -233,7 +248,9 @@ metrics, enabling per-template metric breakdown in dashboards
 Single-op workloads can be specified inline on the CLI:
 
 ```
-nmbrs run adapter=stdout op="hello {cycle}" cycles=5
+nmbrs run adapter=stdout op="hello {{turn}}" cycles=5
 ```
 
-Synthesized into a minimal `Workload` with one `ParsedOp`.
+Synthesized into a minimal `Workload` with one `ParsedOp`. The inline
+expression `{{turn}}` reads a name nothing declares, which is the op's
+inferred input, whatever it is called (SRD-60 §"Inline Workloads").

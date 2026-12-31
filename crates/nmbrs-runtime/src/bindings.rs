@@ -7,15 +7,17 @@
 //! Binding syntax: `FuncA(args); FuncB(args); FuncC(args)`
 //!
 //! This is a semicolon-delimited chain where the output of each
-//! function feeds the input of the next, starting from the `cycle`
-//! coordinate. So `Hash(); Mod(1000000)` becomes:
+//! function feeds the input of the next, starting from the input the
+//! translation declares for the block ([`LEGACY_CHAIN_INPUT`]). So
+//! `user_id: Hash(); Mod(1000000)` becomes:
 //!
 //! ```text
-//! __binding_h_0 := hash(cycle)
-//! binding_name  := mod(__binding_h_0, 1000000)
+//! input __chain_input: u64
+//! __chain_user_id_0 := hash(__chain_input)
+//! user_id           := mod(__chain_user_id_0, 1000000)
 //! ```
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::scope_kernel::ScopeKernel;
 
@@ -133,23 +135,15 @@ pub fn probe_compile_level(func_name: &str) -> polydat::ast::CompileLevel {
         None => return polydat::ast::CompileLevel::Phase1,
     };
 
-    // Build args from per-parameter example values declared in FuncSig.
-    // Wire params use their example (typically "cycle"), const params
-    // use representative values that pass the node's validation.
-    let mut parts = Vec::new();
-    let mut has_wire = false;
-    for p in sig.params {
-        parts.push(p.example.to_string());
-        if p.slot_type.is_wire() {
-            has_wire = true;
-        }
-    }
-    // Ensure at least one wire input for the coordinates declaration.
-    if !has_wire && parts.is_empty() {
-        parts.push("cycle".to_string());
-    }
-
-    let source = format!("input cycle: u64\nout := {func_name}({})", parts.join(", "));
+    // Build args from per-parameter example values declared in FuncSig:
+    // a wire param's example is a name to read, a const param's a
+    // representative value that passes the node's validation. The probe
+    // declares nothing: the names the examples read are the program's
+    // inputs, as in any polydat program, whatever the registry calls them.
+    // `volatile` is the binding's acknowledgment of a node that reads
+    // live state, so probing one raises no advisory.
+    let parts: Vec<String> = sig.params.iter().map(|p| p.example.to_string()).collect();
+    let source = format!("volatile out := {func_name}({})", parts.join(", "));
 
     // Probe compile level via catch_unwind — fallback is Phase1.
     // Does not replace the global panic hook (not thread-safe).
@@ -591,53 +585,15 @@ pub fn compile_bindings_with_opts(
         }
     }
 
-    // Translate each legacy chain into Polydat source lines
-    let mut polydat_lines: Vec<String> = Vec::new();
-    polydat_lines.push("input cycle: u64".into());
+    // Translate the legacy chains into Polydat source.
+    let polydat_source = legacy_chain_map_to_polydat_lines(&all_bindings)?;
 
-    for (binding_name, expr) in &all_bindings {
-        let chain = parse_binding_chain(expr);
-        if chain.is_empty() {
-            return Err(format!("empty binding expression for '{binding_name}'"));
-        }
-
-        // Convert each chain step into a Polydat binding.
-        // Chain: FuncA(args); FuncB(args) → sequential wiring from cycle.
-        let mut prev_wire = "cycle".to_string();
-
-        for (i, func) in chain.iter().enumerate() {
-            let is_last = i == chain.len() - 1;
-            let target = if is_last {
-                binding_name.clone()
-            } else {
-                format!("__chain_{binding_name}_{i}")
-            };
-
-            // Translate legacy function names to Polydat equivalents
-            let (func_name, extra_args) = translate_legacy_func(&func.name, &func.args);
-            let mut call_args = vec![prev_wire.clone()];
-            for arg in &func.args {
-                call_args.push(strip_java_long_suffix(arg.trim()).to_string());
-            }
-            call_args.extend(extra_args);
-
-            polydat_lines.push(format!(
-                "{target} := {func_name}({args})",
-                args = call_args.join(", ")
-            ));
-
-            prev_wire = target;
-        }
-    }
-
-    // Validate: all bind point references must have a binding or
-    // be a declared coordinate (the Polydat compiler auto-exposes
-    // coordinates as passthrough outputs, so they resolve without
-    // a user-declared binding).
-    let coord_names: HashSet<String> = ["cycle".to_string()].into_iter().collect();
+    // Validate: every bind point reference names a chain. The chains'
+    // own input (`LEGACY_CHAIN_INPUT`) belongs to the translation and
+    // is no name an op reads.
     let mut missing: Vec<String> = Vec::new();
     for name in &required {
-        if !all_bindings.contains_key(name) && !coord_names.contains(name) {
+        if !all_bindings.contains_key(name) {
             missing.push(name.clone());
         }
     }
@@ -648,7 +604,6 @@ pub fn compile_bindings_with_opts(
         ));
     }
 
-    let polydat_source = polydat_lines.join("\n");
     let mut options = polydat::dsl::CompileOptions::default()
         .keep_outputs(required)
         .strict(strict);
@@ -730,26 +685,39 @@ fn strip_java_long_suffix(arg: &str) -> &str {
         .unwrap_or(arg)
 }
 
+/// The input a translated legacy chain block declares and its chains
+/// start from. The name belongs to the translation: the legacy form
+/// writes none, and no authored name stands in for it.
+pub const LEGACY_CHAIN_INPUT: &str = "__chain_input";
+
 /// SRD-13f Push D: translate a Map-form bindings block (legacy
 /// semicolon-chain syntax, e.g. `{user_id: "Hash(); Mod(1000000)"}`)
 /// into Polydat source lines. Returns one or more `name := func(args)`
 /// lines per entry — multi-step chains expand to intermediate
 /// `__chain_<name>_<i> := ...` wires.
 ///
-/// Does NOT prepend `input cycle: u64`; that's owned by the
-/// enclosing scope's emit. Intended for routing workload-level
-/// `bindings:` directly to the workload-root kernel without
-/// going through the parser merge (which retired in Push D).
+/// The legacy form names no input, so the source declares one of its
+/// own first, [`LEGACY_CHAIN_INPUT`], and every chain's first function
+/// reads it (SRD-20 §"Legacy binding chains"). It is the block's only
+/// input and takes the op's ordinal like any scope's input. Chains are
+/// written in the order of their names, so two runs give one source.
+/// A block with no chain reads no input, so its source is empty and
+/// declares none.
 pub fn legacy_chain_map_to_polydat_lines(
     map: &std::collections::HashMap<String, String>,
 ) -> Result<String, String> {
-    let mut polydat_lines: Vec<String> = Vec::new();
-    for (binding_name, expr) in map {
+    if map.is_empty() {
+        return Ok(String::new());
+    }
+    let mut polydat_lines: Vec<String> = vec![format!("input {LEGACY_CHAIN_INPUT}: u64")];
+    let mut chains: Vec<(&String, &String)> = map.iter().collect();
+    chains.sort_unstable();
+    for (binding_name, expr) in chains {
         let chain = parse_binding_chain(expr);
         if chain.is_empty() {
             return Err(format!("empty binding expression for '{binding_name}'"));
         }
-        let mut prev_wire = "cycle".to_string();
+        let mut prev_wire = LEGACY_CHAIN_INPUT.to_string();
         for (i, func) in chain.iter().enumerate() {
             let is_last = i == chain.len() - 1;
             let target = if is_last {
@@ -958,12 +926,34 @@ mod tests {
         assert_eq!(kernel.pull("val").as_u64(), 105);
     }
 
+    /// An input an op's bindings read and nothing declares is the
+    /// kernel's coordinate and an output of its own name, whatever the
+    /// name is.
     #[test]
-    fn compile_provides_cycle_output() {
-        let ops = vec![ParsedOp::simple("test", "cycle={cycle}")];
-        let mut kernel = compile_bindings(&ops).unwrap();
-        kernel.put_coordinates(&[99]);
-        assert_eq!(kernel.pull("cycle").as_u64(), 99);
+    fn an_inferred_input_is_an_output_of_its_own_name() {
+        for name in ["turn", "cycle", "lane"] {
+            let mut op = ParsedOp::simple("test", &format!("v={{{name}}} next={{next}}"));
+            op.bindings =
+                nmbrs_workload::model::BindingsDef::PolydatSource(format!("next := {name} + 1"));
+            let mut kernel = compile_bindings(&[op]).unwrap();
+            assert_eq!(kernel.coord_count(), 1, "{name}");
+            kernel.put_coordinates(&[99]);
+            assert_eq!(kernel.pull(name).as_u64(), 99, "{name}");
+            assert_eq!(kernel.pull("next").as_u64(), 100, "{name}");
+        }
+    }
+
+    /// With nothing declared and no source reading it, a kernel has no
+    /// input of any name: none is given by default, and the legacy
+    /// translation declares its own only for a chain that reads it.
+    #[test]
+    fn no_input_is_given_by_default() {
+        let ops = vec![ParsedOp::simple("test", "static text")];
+        let kernel = compile_bindings(&ops).unwrap();
+        assert_eq!(kernel.coord_count(), 0);
+        for name in ["turn", "cycle", LEGACY_CHAIN_INPUT] {
+            assert!(kernel.input_port_type(name).is_none(), "{name}");
+        }
     }
 
     #[test]

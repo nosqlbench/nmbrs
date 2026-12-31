@@ -122,23 +122,31 @@ pub fn generate_ops(ops: &[ApiOperation], base_url: &str) -> (Vec<ParsedOp>, Str
         parsed_ops.push(parsed);
     }
 
+    // The generated source declares the one input its bindings read, so
+    // it is complete as written and leaves nothing to be inferred.
     let bindings_source = if binding_lines.is_empty() {
         String::new()
     } else {
-        binding_lines.join("\n")
+        format!("input {GENERATED_INPUT}: u64\n{}", binding_lines.join("\n"))
     };
 
     (parsed_ops, bindings_source)
 }
 
+/// The input the generated bindings declare and read: the op's ordinal.
+/// The name is the generator's own, and one no API parameter can have,
+/// so a parameter of any name binds beside it.
+const GENERATED_INPUT: &str = "__ordinal";
+
 /// Generate a Polydat binding expression for a parameter based on its schema type.
 fn polydat_binding_for_param(name: &str, schema_type: &str) -> String {
+    let seed = format!("hash({GENERATED_INPUT})");
     match schema_type {
-        "integer" => format!("{name} := mod(hash(cycle), 1000000)"),
-        "number" => format!("{name} := unit_interval(hash(cycle))"),
-        "boolean" => format!("{name} := fair_coin(hash(cycle))"),
-        "string" => format!("{name} := combinations(hash(cycle), \"a-z0-9\", 8)"),
-        _ => format!("{name} := combinations(hash(cycle), \"a-z0-9\", 8)"),
+        "integer" => format!("{name} := mod({seed}, 1000000)"),
+        "number" => format!("{name} := unit_interval({seed})"),
+        "boolean" => format!("{name} := fair_coin({seed})"),
+        "string" => format!("{name} := combinations({seed}, \"a-z0-9\", 8)"),
+        _ => format!("{name} := combinations({seed}, \"a-z0-9\", 8)"),
     }
 }
 
@@ -189,7 +197,11 @@ mod tests {
         let uri = parsed[0].op["uri"].as_str().unwrap();
         assert!(uri.contains("/users/{userId}"));
         assert!(uri.starts_with("http://localhost:8080"));
-        assert!(bindings.contains("userId"));
+        // The source declares the one input its bindings read.
+        assert_eq!(
+            bindings,
+            "input __ordinal: u64\nuserId := mod(hash(__ordinal), 1000000)"
+        );
     }
 
     #[test]

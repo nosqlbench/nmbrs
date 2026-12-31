@@ -247,9 +247,8 @@ fn graph_to_polydat(graph: &LiteGraph) -> Result<PolydatTransition, String> {
         }
     }
 
-    if coord_names.is_empty() {
-        coord_names.push("cycle".into());
-    }
+    // A graph with no coordinates node has no input: none is made up
+    // for it under any name.
 
     // Assign output variable names for function nodes.
     for node in &graph.nodes {
@@ -328,11 +327,19 @@ fn graph_to_polydat(graph: &LiteGraph) -> Result<PolydatTransition, String> {
             if let Some(src) = resolve_input(node, i) {
                 args.push(src);
             } else {
-                // Unconnected input — use the first declared coordinate
-                // as a placeholder so the emitted source still parses.
-                // `coord_names` is guaranteed non-empty (the early default
-                // upstream covers the no-coord-node case).
-                args.push(coord_names[0].clone());
+                // Unconnected input — use the graph's first coordinate as
+                // a placeholder so the emitted source still parses. A graph
+                // with no coordinates node has nothing to stand in.
+                match coord_names.first() {
+                    Some(first) => args.push(first.clone()),
+                    None => {
+                        return Err(format!(
+                            "input {i} of node {} (`{func_name}`) is not connected, and the \
+                             graph has no coordinates node to stand in for it",
+                            node.id
+                        ));
+                    }
+                }
             }
         }
 

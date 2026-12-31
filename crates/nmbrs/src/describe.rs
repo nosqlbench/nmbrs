@@ -928,30 +928,13 @@ fn probe_node_meta(
     func_name: &str,
     params: &[polydat::dsl::registry::ParamSpec],
 ) -> Option<polydat::ast::NodeMeta> {
-    use std::collections::BTreeSet;
     let parts: Vec<String> = params.iter().map(|p| p.example.to_string()).collect();
-    // Collect every wire-slot example so the synthesized source
-    // can declare them as inputs. Without this, functions whose
-    // wire example isn't `cycle` (e.g. `limit(input: wire,
-    // example="row")`) fail the probe with "unknown identifier
-    // `row`" and the verbose surface falls back to "wire"/"?"
-    // placeholders.
-    let mut wire_examples: BTreeSet<&str> = BTreeSet::new();
-    wire_examples.insert("cycle");
-    for p in params {
-        if p.slot_type.is_wire() {
-            wire_examples.insert(p.example);
-        }
-    }
-    let input_decls: String = wire_examples
-        .iter()
-        .map(|name| format!("input {name}: u64\n"))
-        .collect();
-    let source = if parts.is_empty() {
-        format!("{input_decls}out := {func_name}()")
-    } else {
-        format!("{input_decls}out := {func_name}({})", parts.join(", "))
-    };
+    // The probe declares nothing. A wire param's example is a name to
+    // read, and a name a program reads and nothing declares is one of
+    // its inputs, whatever the registry calls it. `volatile` is the
+    // binding's acknowledgment of a node that reads live state, so
+    // probing one raises no advisory.
+    let source = format!("volatile out := {func_name}({})", parts.join(", "));
     // Node metadata is the interpreter's graph, so the probe compiles
     // onto it.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
