@@ -1331,6 +1331,30 @@ fn push_scope_scene_node(
     id
 }
 
+/// Push the header of an `optimize:` search: a `Search` node that
+/// names the phase its evaluations run (SRD-86 A12). The plan holds no
+/// phase node for a search; each coordinate the search evaluates adds
+/// its own under this header ([`run_one_eval`]).
+fn push_search_scene_node(
+    parent_id: crate::scene_tree::SceneNodeId,
+    yaml_path: Vec<crate::checkpoint::PathSegment>,
+    header: String,
+    phase: String,
+) -> crate::scene_tree::SceneNodeId {
+    let mut id: crate::scene_tree::SceneNodeId = 0;
+    crate::scene_tree::with_global_mut(|t| {
+        id = t.push(
+            parent_id,
+            crate::scene_tree::NodeKind::Search,
+            header,
+            String::new(),
+        );
+        t.set_searched_phase(id, phase);
+        t.set_yaml_path(id, yaml_path);
+    });
+    id
+}
+
 /// Format a per-iter binding tuple as `k=v, k=v`. Same shape
 /// pre-map used; surface visible in TUI / post-run summary.
 fn format_iter_label(bindings: &[(String, polydat::ast::Value)]) -> String {
@@ -1620,12 +1644,24 @@ fn execute_node<'a>(
                                 .join(", ")
                         )
                     };
-                    let scope_id = push_scope_scene_node(
-                        ctx.scene_tree_parent_id,
-                        scope_path.clone(),
-                        header,
-                        Vec::new(),
-                    );
+                    // A search's header is the plan of the search (SRD-86
+                    // A12): it names the phase and lists no coordinate. A
+                    // sweep's header is a scope over its iterations.
+                    let scope_id = if optimize_block.is_some() {
+                        push_search_scene_node(
+                            ctx.scene_tree_parent_id,
+                            scope_path.clone(),
+                            header,
+                            name.clone(),
+                        )
+                    } else {
+                        push_scope_scene_node(
+                            ctx.scene_tree_parent_id,
+                            scope_path.clone(),
+                            header,
+                            Vec::new(),
+                        )
+                    };
                     // dispatch_comprehension pushes per-iter Phase
                     // nodes under this scope (TerminalAction::Phase).
                     // Save+update ctx.scene_tree_* so iterations land
@@ -2865,8 +2901,13 @@ fn dispatch_comprehension<'a>(
 /// (the next coordinate depends on the last objective), read the objective
 /// metric off the iteration's kernel, and feed it back. The candidate grid in
 /// `steps` only derives the discrete `SearchSpace` — the node represents a
-/// bounded search, and pre-map (depth < Op) pre-maps the coordinate-invariant
-/// subtree once.
+/// bounded search.
+///
+/// The plan of a search is its header, the `Search` node the caller pushed,
+/// which names the phase and lists no coordinate. The plan pass and a
+/// structural dry run (depth < Op) add nothing under it. Each coordinate the
+/// search evaluates adds a scope and a phase of its own ([`run_one_eval`]),
+/// so every evaluation has its own node in the plan tree.
 fn dispatch_optimization<'a>(
     ctx: &'a mut ExecCtx,
     space: crate::optimize::SearchSpace,
@@ -2885,14 +2926,24 @@ fn dispatch_optimization<'a>(
             return Ok(());
         }
 
-        // Pre-map (depth < Op): represent the search + pre-map the
-        // coordinate-invariant subtree ONCE (one representative evaluation —
-        // the first enumerated step, or the continuous space's centre).
-        // `run_one_iteration`'s Phase terminal is itself depth-gated, so this is
-        // a purely structural pass — no real phase run, no objective read.
+        // The plan pass and a structural dry run (depth < Op): the search's
+        // header is its whole plan. No coordinate is laid under it, since
+        // which ones the search reaches is not known until it runs, and a
+        // node for one it never reached would stand as a phase that did
+        // not run. What the plan needs of the phase (its adapter, its ops)
+        // is read from the header (`SceneTree::planned_phase_names`).
         if ctx.diag.depth < crate::runner::ExecDepth::Op {
-            if let Some(step) = coord_eval.representative(&space) {
-                return run_one_eval(ctx, &step, phase_name, depth, &phase_meta).await;
+            // A dry run says what the search is, since it shows no phase
+            // for it (A12: the spec and the budget, never an enumeration).
+            if !ctx.pre_map_only {
+                crate::diag!(crate::observer::LogLevel::Info,
+                    "search over phase '{phase_name}': {method}, maximize {objective}, over \
+                     {{{axes}}}, at most {budget} evals. Its coordinates are chosen as it runs, \
+                     so this dry run evaluates none.",
+                    method = block.method,
+                    objective = block.objective,
+                    axes = space.axes.iter().map(|axis| axis.name.as_str()).collect::<Vec<_>>().join(", "),
+                    budget = block.max_evals);
             }
             return Ok(());
         }
@@ -3008,6 +3059,18 @@ fn dispatch_optimization<'a>(
             batch = source_next(&mut src, &evaluated);
         }
         ctx.optimize_objective = None;
+
+        // A search that evaluated no coordinate ran no phase, and has no
+        // best to report. Its plan held no phase node either, so nothing
+        // else would say the node did nothing.
+        if measured.is_empty() {
+            return Err(format!(
+                "phase '{phase_name}': optimizer '{method}' evaluated no coordinate within its \
+                 budget of {budget} evals: it proposed none that the phase's axes hold",
+                method = block.method,
+                budget = block.max_evals
+            ));
+        }
 
         let best_disp = best_coord
             .as_ref()
@@ -3351,19 +3414,18 @@ fn run_hybrid_search<'a>(
     })
 }
 
-/// Push the per-evaluation scene node (mirrors `dispatch_comprehension`'s
-/// per-iter Phase node) and run the iteration inline (sequential).
+/// Run the phase at one coordinate of a search, inline (a search is
+/// sequential: the next coordinate depends on this one's objective).
 ///
-/// An evaluation's identity is the phase's name and the coordinate
-/// evaluated, so the caller runs each coordinate once: a coordinate
-/// its search proposes again is answered from the value this measured
-/// (SRD-86 §4).
-///
-/// TODO(SRD-100): the evaluations of one search share one node of the
-/// plan tree. The node is found again by the phase's name under the
-/// search's parent, where a comprehension gives each iteration a scope
-/// node of its own, so the closing count of phases is the plan's one
-/// node and not the coordinates that ran.
+/// The evaluation has nodes of its own in the plan tree, under the
+/// search's header: a scope named by the coordinate and the phase under
+/// it, the shape an iteration of a comprehension has
+/// (`dispatch_comprehension`). An evaluation's identity is the phase's
+/// name and the coordinate evaluated, and the caller runs each
+/// coordinate once: one its search proposes again is answered from the
+/// value this measured (SRD-86 §4). So no two evaluations share a node,
+/// and the count of a run's phases is the count of coordinates that
+/// ran.
 async fn run_one_eval(
     ctx: &mut ExecCtx,
     step: &IterationStep,
@@ -3373,9 +3435,15 @@ async fn run_one_eval(
 ) -> Result<(), String> {
     let scene_id = match phase_meta {
         Some((pn, op_names, ypath)) => {
+            let evaluation = push_scope_scene_node(
+                ctx.scene_tree_parent_id,
+                ctx.scene_tree_path.clone(),
+                format_iter_label(&step.bindings),
+                Vec::new(),
+            );
             let labels = canonical_phase_label(&step.coord_path);
             push_phase_scene_node(
-                ctx.scene_tree_parent_id,
+                evaluation,
                 ypath.clone(),
                 pn.clone(),
                 labels,

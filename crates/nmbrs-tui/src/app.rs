@@ -1596,9 +1596,7 @@ impl App {
         if matches!(self.tree_lod, TreeLod::Hidden | TreeLod::ActivePhase) {
             return 0;
         }
-        if matches!(self.tree_lod, TreeLod::Minimal | TreeLod::Focus)
-            && phase.kind == crate::state::EntryKind::Scope
-        {
+        if matches!(self.tree_lod, TreeLod::Minimal | TreeLod::Focus) && phase.kind.is_header() {
             return 0;
         }
         if self.tree_lod == TreeLod::Focus
@@ -2542,9 +2540,9 @@ impl App {
     /// stays aligned down the whole tree. The slot *types* are uniform;
     /// their *meaning* specializes per leaf kind (and, later, per op).
     fn status_margin(&self, phase: &crate::state::PhaseEntry, state: &RunState) -> String {
-        use crate::state::{EntryKind, PhaseStatus};
+        use crate::state::PhaseStatus;
         let total = state.total_phases();
-        if phase.kind == EntryKind::Scope {
+        if phase.kind.is_header() {
             // Containers, not leaves — fully blank margin, same width.
             return " ".repeat(Self::margin_width(total));
         }
@@ -2676,8 +2674,7 @@ impl App {
             //   Focus also omits pending/completed/failed phases —
             //     only running ones render, each fully expanded.
             //   Default/Maximal show scopes as grouping anchors.
-            if matches!(self.tree_lod, TreeLod::Minimal | TreeLod::Focus)
-                && phase.kind == crate::state::EntryKind::Scope
+            if matches!(self.tree_lod, TreeLod::Minimal | TreeLod::Focus) && phase.kind.is_header()
             {
                 continue;
             }
@@ -2721,7 +2718,7 @@ impl App {
             // is always empty for scopes (see scene_tree::NodeKind
             // doc). Earlier code rendered `labels` and got bare
             // `┬ ` lines.
-            if phase.kind == crate::state::EntryKind::Scope {
+            if phase.kind.is_header() {
                 lines.push(Line::from(vec![
                     // Scopes are containers, not execution leaves — blank
                     // margin, but keep the divider so the `│` column stays

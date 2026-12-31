@@ -106,6 +106,8 @@ pub fn with_global<R, F: FnOnce(&SceneTree) -> R>(f: F) -> Option<R> {
 /// status updates.
 pub type SceneNodeId = usize;
 
+mod search;
+
 /// What kind of node this scene entry represents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeKind {
@@ -121,6 +123,21 @@ pub enum NodeKind {
     /// No own lifecycle — its aggregate status is computed from
     /// its descendants by [`SceneTree::aggregate_status`].
     Scope,
+    /// The header of an `optimize:` search (SRD-86 A12): what is
+    /// searched and within what budget, and no list of coordinates.
+    /// The coordinates the search evaluates are added under it as it
+    /// runs, each a `Scope` named by the coordinate with the `Phase`
+    /// under it. Grouping only, as a `Scope` is; it names the phase
+    /// its evaluations run in [`SceneNode::searched_phase`].
+    Search,
+}
+
+impl NodeKind {
+    /// Whether a node of this kind is a grouping header: one with no
+    /// lifecycle of its own, drawn as a heading over what is under it.
+    pub fn is_header(self) -> bool {
+        matches!(self, NodeKind::Scope | NodeKind::Search)
+    }
 }
 
 /// Phase lifecycle state. Only carries meaning on `Phase` nodes;
@@ -230,6 +247,13 @@ pub struct SceneNode {
     /// the executor skips their phase activation.
     #[serde(default = "default_active")]
     pub active: bool,
+    /// For `Search`: the phase each evaluation of the search runs.
+    /// The plan holds no `Phase` node for a search until a coordinate
+    /// is evaluated, and this is how a reader of the plan knows the
+    /// phase is in it ([`SceneTree::planned_phase_names`]). `None` for
+    /// every other kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub searched_phase: Option<String>,
 }
 
 fn default_active() -> bool {
@@ -269,6 +293,7 @@ impl SceneTree {
             yaml_path: Vec::new(),
             outcome: None,
             active: true,
+            searched_phase: None,
         });
         t
     }
@@ -346,6 +371,7 @@ impl SceneTree {
             yaml_path: Vec::new(),
             outcome: None,
             active: true,
+            searched_phase: None,
         });
         self.nodes[parent].children.push(id);
         id
@@ -628,16 +654,11 @@ impl SceneTree {
         let Some(n) = self.nodes.get_mut(id) else {
             return;
         };
-        // Overwrite-on-re-run matches the legacy `status` /
-        // `duration_secs` fields: comprehension iterations
-        // re-use the same SceneNode for each tuple of the
-        // for_each, so the LATEST outcome wins for the
-        // realtime display. Sqlite persistence (SRD-76
-        // Push 3) writes per-iteration rows keyed by
-        // (phase_name, phase_labels, ended_at_nanos) so the
-        // full history is preserved in the structured
-        // store; the in-memory carrier is the most-recent
-        // snapshot only.
+        // A phase's node is its own: each iteration of a
+        // comprehension, each pass of a loop and each coordinate a
+        // search evaluates has a node (SRD-100, SRD-86 A12), so an
+        // outcome is installed on a node once. The store holds the
+        // outcome rows, one for each phase identity of the execution.
         // Keep the tree's lifecycle field in sync so renderers
         // reading it see consistent state. Validity is the axis
         // that matters here (SRD-82 Part 1): a trustworthy result

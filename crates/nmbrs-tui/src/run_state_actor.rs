@@ -39,6 +39,22 @@ use nmbrs_runtime::scene_tree::{SceneNodeId, SceneTree};
 
 use crate::state::{ActivePhase, LogEntry, LogSeverity, PhaseSummary, RunState};
 
+impl RunStateCmd {
+    /// The [`RunStateCmd::PlanNode`] of the executor's node at
+    /// `scene_node_id`, read from the plan tree of the execution now
+    /// running. Its lineage is empty where there is no such tree or
+    /// node, and the state then adopts nothing. The state also passes
+    /// over a node it was installed with
+    /// ([`RunState::adopt_plan_node`]).
+    pub fn plan_node(scene_node_id: SceneNodeId) -> Self {
+        RunStateCmd::PlanNode {
+            scene_node_id,
+            lineage: nmbrs_runtime::scene_tree::with_global(|tree| tree.lineage(scene_node_id))
+                .unwrap_or_default(),
+        }
+    }
+}
+
 mod owed_acks;
 
 use owed_acks::OwedAcks;
@@ -126,6 +142,16 @@ pub enum RunStateCmd {
     /// Replace the scenario tree wholesale (called once after
     /// pre-mapping).
     InstallTree(SceneTree),
+    /// Where the executor's plan holds a node: the node at
+    /// `scene_node_id` and its ancestors, outermost first
+    /// ([`SceneTree::lineage`]). Sent ahead of a phase's start, so a
+    /// node the plan gained after it was installed here (an evaluation
+    /// of a search, a later pass of a loop) is placed under its real
+    /// parents before its lifecycle begins.
+    PlanNode {
+        scene_node_id: SceneNodeId,
+        lineage: Vec<nmbrs_runtime::scene_tree::SceneNode>,
+    },
     /// A phase has begun. Carries everything needed to seed an
     /// [`ActivePhase`] entry.
     PhaseStarting {
@@ -773,6 +799,12 @@ fn apply(state: &mut RunState, cmd: RunStateCmd) {
         }
         RunStateCmd::InstallTree(tree) => {
             state.install_tree(tree);
+        }
+        RunStateCmd::PlanNode {
+            scene_node_id,
+            lineage,
+        } => {
+            state.adopt_plan_node(scene_node_id, &lineage);
         }
         RunStateCmd::PhaseStarting {
             exec_id,

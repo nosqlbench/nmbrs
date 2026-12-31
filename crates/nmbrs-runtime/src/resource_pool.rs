@@ -1579,7 +1579,10 @@ where
 /// `crate::executor::execute_tree` (run with `pre_map_only` set)
 /// returns and before the executor begins running any phase.
 ///
-/// For each phase node:
+/// For each phase the plan will run
+/// ([`crate::scene_tree::SceneTree::planned_phase_names`]: a phase
+/// node, or the phase an `optimize:` search evaluates, which the plan
+/// holds no phase node for):
 ///   1. Determine the adapter name — `phase.adapter` override
 ///      (when the phase declares one) wins over the
 ///      session-level `default_driver`.
@@ -1612,13 +1615,12 @@ pub fn pre_map_pending_uses(
     default_driver: &str,
     merged_params: &std::collections::HashMap<String, String>,
 ) -> Result<(), String> {
-    for node in tree.dfs_phases() {
+    for phase_name in tree.planned_phase_names() {
         // Phase-level adapter override wins over session
-        // default. Mirrors `executor::run_phase` (line 1903)
-        // so the predicted key matches the runtime key
-        // exactly.
+        // default. Mirrors `executor::run_phase` so the
+        // predicted key matches the runtime key exactly.
         let adapter = phases
-            .get(&node.name)
+            .get(phase_name)
             .and_then(|p| p.adapter.clone())
             .unwrap_or_else(|| default_driver.to_string());
 
@@ -1644,7 +1646,7 @@ pub fn pre_map_pending_uses(
         let key = (reg.resource_key)(merged_params).map_err(|e| {
             format!(
                 "resource pool pre-map: phase '{}' adapter '{}' driver '{}': {}",
-                node.name, adapter, driver_name, e,
+                phase_name, adapter, driver_name, e,
             )
         })?;
         pool.declare_pending_use(key, default_policy_for(reg.share_capability));
@@ -1665,8 +1667,8 @@ pub fn pre_map_adapter_ops(
     default_driver: &str,
     ctx: &crate::adapter::PreMapContext<'_>,
 ) -> Result<(), String> {
-    for node in tree.dfs_phases() {
-        let Some(phase) = phases.get(&node.name) else {
+    for phase_name in tree.planned_phase_names() {
+        let Some(phase) = phases.get(phase_name) else {
             continue;
         };
         let phase_adapter = phase.adapter.as_deref().unwrap_or(default_driver);
@@ -1678,7 +1680,7 @@ pub fn pre_map_adapter_ops(
                 .unwrap_or(phase_adapter);
             for hook in inventory::iter::<crate::adapter::PreMapHook> {
                 if hook.adapter == adapter {
-                    (hook.op)(ctx, &node.name, op)?;
+                    (hook.op)(ctx, phase_name, op)?;
                 }
             }
         }

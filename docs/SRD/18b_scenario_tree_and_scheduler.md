@@ -137,6 +137,7 @@ Each scenario node maps to a scope as follows:
 | `Comprehension` (polydat multi-axis `cartesian`, surface `for_combinations`) | One scope carrying every axis. Each clause's variable is a binding output visible to its child scopes and the leaf. The cross product enumerates per polydat spec §3.2. |
 | `Comprehension` (polydat `union`, surface `for_each_union`) | Its own scope. Each child contributes a sub-stream of tuples; children see the (V2-required identical) coordinate set as externs regardless of which sub-space the current tuple came from. Polydat spec §3.4 + §5 V2 own the semantics. |
 | `do_while` / `do_until` | Its own scope. Carries the optional counter as a binding output. The condition is evaluated against this scope's outputs after each child execution. |
+| Phase with `optimize:` (a search, SRD-86 A12) | The phase's `for_each` scope, as for a sweep, but its coordinates are chosen as the search runs. In the plan tree it is one `Search` header that lists no coordinate; each coordinate evaluated adds a scope and a phase under it. |
 
 Scope nesting follows the scenario tree exactly. Three nested
 `for_each`s are three nested scopes. The runtime sees:

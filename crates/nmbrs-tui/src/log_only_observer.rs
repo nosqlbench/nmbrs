@@ -337,6 +337,7 @@ impl RunObserver for LogOnlyObserver {
     ) {
         // Snapshot mutation: same RunStateCmd shape TuiObserver
         // sends, so the snapshot model is identical between modes.
+        self.state.send(RunStateCmd::plan_node(scene_node_id));
         self.state.send(RunStateCmd::PhaseStarting {
             exec_id: nmbrs_runtime::execution_context::current_exec_id(),
             scene_node_id,
@@ -426,7 +427,7 @@ impl RunObserver for LogOnlyObserver {
                 let mut cursor = n.parent;
                 while let Some(pid) = cursor {
                     if let Some(p) = tree.nodes.get(pid) {
-                        if p.kind == nmbrs_runtime::scene_tree::NodeKind::Scope {
+                        if p.kind.is_header() {
                             chain.push(pid);
                         }
                         cursor = p.parent;

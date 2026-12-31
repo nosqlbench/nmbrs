@@ -327,6 +327,15 @@ pub struct RunState {
     /// lifecycle callbacks (`set_phase_running` / `_completed` /
     /// `_failed`) mutate node statuses in place.
     pub tree: SceneTree,
+    /// The executor's id of a plan node, to this tree's id of it.
+    /// The two are the same for a node installed with the tree. A
+    /// node the plan gained afterwards is placed here by its lineage
+    /// ([`Self::adopt_plan_node`]) and has this tree's own id.
+    plan_ids: HashMap<SceneNodeId, SceneNodeId>,
+    /// How many nodes the installed tree held. A node installed with
+    /// the tree has the executor's id here for good: ids are stable
+    /// and this tree only appends. 0 until a tree is installed.
+    installed_nodes: usize,
     /// Heavy per-phase metrics produced at completion. Keyed by
     /// `SceneNodeId` so scope-level renderers can also look up
     /// child summaries cheaply. Side-map (rather than baked into
@@ -458,6 +467,8 @@ impl RunState {
             phase_session_started: HashMap::new(),
             phase_ops: HashMap::new(),
             phases: Vec::new(),
+            plan_ids: HashMap::new(),
+            installed_nodes: 0,
             expected_total_phases: 0,
             active_phases: HashMap::new(),
             log_messages: Vec::new(),
@@ -578,6 +589,8 @@ impl RunState {
     /// never apply across pre-maps).
     pub fn install_tree(&mut self, tree: SceneTree) {
         self.tree = tree;
+        self.plan_ids.clear();
+        self.installed_nodes = self.tree.nodes.len();
         self.summaries.clear();
         self.phase_session_elapsed.clear();
         self.phase_session_started.clear();
@@ -591,6 +604,36 @@ impl RunState {
         // status mutations during the pre-map pass, so this
         // count reflects pending phases only.
         self.expected_total_phases = self.tree.total_phases();
+    }
+
+    /// Place the executor's plan node `scene_node_id` in this tree,
+    /// under the ancestors its `lineage` names, and remember this
+    /// tree's id for it.
+    ///
+    /// The plan grows while it runs: each coordinate a search
+    /// evaluates and each pass of a loop adds nodes the tree installed
+    /// here does not hold. A lifecycle event names its node by the
+    /// executor's id, and this is what lets the event find the node
+    /// here, where it belongs, and not under the root. A node this
+    /// tree already holds is found and left as it is.
+    ///
+    /// A node that was installed with the tree needs none of this, and
+    /// the call returns at once for it: a plan of thousands of phases
+    /// announces each one, and only those added since cost anything.
+    pub fn adopt_plan_node(&mut self, scene_node_id: SceneNodeId, lineage: &[SceneNode]) {
+        if scene_node_id < self.installed_nodes {
+            return;
+        }
+        let held = self.tree.nodes.len();
+        let Some(id) = self.tree.graft(lineage) else {
+            return;
+        };
+        if id != scene_node_id {
+            self.plan_ids.insert(scene_node_id, id);
+        }
+        if self.tree.nodes.len() != held {
+            self.rebuild_phases();
+        }
     }
 
     /// Add a pending phase to the tree at the synthetic root —
@@ -609,29 +652,26 @@ impl RunState {
     }
 
     /// Resolve the scene-tree node id to mutate for a lifecycle
-    /// transition (SRD-100 P1c). Prefers the dispatch-time
-    /// `scene_node_id` threaded from the executor — race-safe under
-    /// concurrent same-name dispatch — when it addresses a matching
-    /// `Phase` node **in the wanted state**. Falling back to the
-    /// by-name [`SceneTree::find_phase`] (filtered by `want`)
-    /// otherwise covers two cases the threaded id can't:
+    /// transition (SRD-100 P1c). The dispatch-time `scene_node_id`
+    /// threaded from the executor is the key, race-safe under
+    /// concurrent same-name dispatch. It is first read through
+    /// [`Self::adopt_plan_node`]'s pairing, since a node the plan
+    /// gained after this tree was installed has this tree's own id.
+    /// The id wins when it addresses a matching `Phase` node **in the
+    /// wanted state**.
     ///
-    /// 1. **Runtime-materialized phases** absent from this tree
-    ///    (pushed by the executor after `scenario_pre_mapped`
-    ///    snapshotted it).
-    /// 2. **Sequential loop re-runs** (`do_while` / `do_until` /
-    ///    phase-level `for_each`) where the executor reuses ONE
-    ///    global node id across iterations (`SceneTree::push` is
-    ///    idempotent by name). After iteration 1 completes, that id
-    ///    is no longer `Pending` — so the next `set_phase_running`
-    ///    falls through to `find_phase(Pending)`, misses, and
-    ///    appends a fresh per-iteration node, preserving the
-    ///    one-row-per-iteration rollup the post-run summary shows.
+    /// Otherwise the by-name [`SceneTree::find_phase`] (filtered by
+    /// `want`) answers. That covers a source that lays no plan and
+    /// sends no lineage, whose phases are known here by name alone,
+    /// and an id whose node is already terminal: the executor gives
+    /// each activation a node of its own (an iteration, a pass, an
+    /// evaluation of a search), so a second start at one id is not
+    /// expected, and it is given a row of its own and never written
+    /// over the finished one.
     ///
-    /// The `want` filter is what distinguishes (2) — a re-used id
-    /// whose node is already terminal — from a genuine concurrent
-    /// sibling, whose own node is still in the wanted state when its
-    /// transition fires.
+    /// The `want` filter is what distinguishes an id whose node is
+    /// already terminal from a genuine concurrent sibling, whose own
+    /// node is still in the wanted state when its transition fires.
     fn resolve_phase_node(
         &self,
         scene_node_id: SceneNodeId,
@@ -639,6 +679,13 @@ impl RunState {
         labels: &str,
         want: Option<&PhaseStatus>,
     ) -> Option<SceneNodeId> {
+        // The executor's id is this tree's id for it, unless the node
+        // was placed here by its lineage.
+        let scene_node_id = self
+            .plan_ids
+            .get(&scene_node_id)
+            .copied()
+            .unwrap_or(scene_node_id);
         let id_addresses_live_phase = self.tree.nodes.get(scene_node_id).is_some_and(|n| {
             n.kind == EntryKind::Phase
                 && n.name == name
@@ -946,6 +993,10 @@ impl RunState {
             (None, Some(s), n) if n > 0 => format!("[{s}/{n}]"),
             (None, None, n) if n > 0 && fallback_done > 0 => format!("[{fallback_done}/{n}]"),
             (_, _, n) if n > 0 => format!("[0/{n}]"),
+            // The plan enumerates no phase (a search alone: its
+            // coordinates are chosen as it runs), so there is a count
+            // of phases reached and no total to set it against.
+            (Some(s), _, _) | (None, Some(s), _) => format!("[{s}/-]"),
             _ => "[-/-]".to_string(),
         };
         let leaf = running

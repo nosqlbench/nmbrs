@@ -330,6 +330,7 @@ fn render_phases(state: &RunState) -> String {
         let kind = match p.kind {
             EntryKind::Phase => "phase",
             EntryKind::Scope => "scope",
+            EntryKind::Search => "search",
             EntryKind::Root => "root",
         };
         let labels = if p.labels.is_empty() {
@@ -415,8 +416,10 @@ fn render_tree(state: &RunState) -> String {
     for p in &state.phases {
         let indent = " ".repeat(p.depth);
         match p.kind {
-            EntryKind::Scope => {
-                s.push_str(&format!("{indent}· {}\n", p.labels));
+            // A header's description is its name; its labels are
+            // empty.
+            EntryKind::Scope | EntryKind::Search => {
+                s.push_str(&format!("{indent}· {}\n", p.name));
             }
             EntryKind::Phase => {
                 let labels = if p.labels.is_empty() {

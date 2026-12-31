@@ -144,6 +144,24 @@ phases without fragmenting identity.
 > historical "task #19 drift"); the dispatch-time token is the only
 > correct key under concurrency.
 
+**The plan grows while it runs (amendment 2026-12-31, implemented).** A
+display's tree is a copy of the plan made when the plan was laid
+(`scenario_pre_mapped`). The executor's plan gains nodes after that: a
+scope and a phase for each coordinate an `optimize:` search evaluates
+(SRD-86 A12), and for each pass of a loop the plan pass did not reach.
+Ahead of each phase's start the observer sends the node's **lineage**:
+the node and its ancestors, outermost first, read from the executor's
+plan. The display places the node under those ancestors, making the ones
+it does not hold, and keeps its own id for it beside the executor's. The
+lifecycle events that follow carry the executor's id and are routed
+through that pairing, so a node added during the run has a row of its
+own under its real parents. Without a lineage (a source that lays no
+plan) a phase is still given a row under the root, as before.
+
+Every node of the executor's plan is one activation's: an iteration of a
+comprehension, a pass of a loop and an evaluation of a search each have
+their own, so no row's lifecycle is written over by a later activation.
+
 ## 5. The keyed live model
 
 - **Eliminate `status_render`.** No cached pre-rendered status. Each
@@ -312,7 +330,9 @@ This SRD must preserve, and is constrained by:
 - **`expected_total_phases` is pinned at `install_tree`** — it is the
   stable Y denominator; a multi-running **numerator** must not move Y.
   Concurrent/daemon/runtime-materialized phases may push the numerator
-  past Y honestly (N > Y) but must not change Y.
+  past Y honestly (N > Y) but must not change Y. A plan that enumerates
+  no phase (a search alone) has no Y: the gutter shows the count of
+  phases reached and no total (`[3/-]`).
 - **Per-phase `FrameAck` end-of-phase render guarantee** holds **per phase**
   under concurrency (every phase completion gets ≥1 rendered frame before
   the executor proceeds) — not collapsed into a session-level ack.

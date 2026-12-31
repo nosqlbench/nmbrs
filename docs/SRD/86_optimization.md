@@ -305,6 +305,34 @@ this seam; the executor only ever sees a clean `FeedbackSource`.
   budget + current best (not a fixed list), and dryrun/describe report the spec
   and budget bound, never a fabricated enumeration. A discrete candidate grid
   may inform the *space*, but it is never the node's *representation*.
+
+  **In the plan tree (amendment 2026-12-31, implemented).** The search's
+  header is a node of kind `Search`. It names the phase its evaluations run
+  and states the method, the objective, the axes and the budget. The plan
+  pass and a structural dry run put nothing under it: no coordinate is
+  known before the search runs, and a node for one the search never
+  reached would stand at the end as a phase that did not run. A dry run
+  therefore shows the header and no phase, and its log says what the search
+  is. What the plan needs of the phase before the run (its adapter for the
+  resource pre-map of SRD-35, its ops for an adapter's plan hook) is read
+  from the header, which is how the phase is in the plan with no phase node.
+
+  Each coordinate the search evaluates then adds nodes of its own under the
+  header: a scope named by the coordinate (`ef=3.0`) and the phase under
+  it, the shape an iteration of a `for_each` has (SRD-100). An evaluation's
+  identity is the phase's name and its coordinate, each coordinate runs
+  once (§4), so no two evaluations share a node and none is written over.
+  The run's count of phases is the count of coordinates that ran. A search
+  that evaluates no coordinate fails and says so: its plan held no phase
+  that would otherwise be reported as not run.
+
+  A display holds a copy of the plan made when it was laid, so it is told
+  where each new node belongs when its phase starts (SRD-100 §4), and shows
+  each evaluation under the search.
+
+  *Not built:* the TUI's progress of a search against its budget, and its
+  current best. The gutter shows the count of phases reached with no total
+  (`[3/-]`) where the plan enumerates no phase.
 - **A11 — A settle verdict is only valid when the signal is viable.** A
   steady-state reading requires viability (warmup elapsed + enough distinct,
   fresh samples). The detector emits **three** states — *indeterminate* (hold),
@@ -878,9 +906,12 @@ The optimizer follows the **adapter/plugin pattern** — inverted from a naive
 **Landed + verified (continued):**
 6. **Node-level search wiring — ✓ LANDED (discrete / categorical / continuous,
    single + multi-axis).** `dispatch_optimization` (executor) drives an
-   `optimize:` phase as a **search** (A12: a distinct Search scene node,
-   depth-gated — pre-map represents + pre-maps the subtree once, execution runs
-   the adaptive sequential loop). Axes auto-gathered from the phase's multi-clause
+   `optimize:` phase as a **search** (A12: a `Search` node in the plan tree
+   that lists no coordinate, and under it a scope and a phase for each
+   coordinate evaluated; execution runs the adaptive sequential loop. The
+   node kind and the per-evaluation nodes are of 2026-12-31: until then the
+   header was an ordinary scope and every evaluation shared one phase
+   node). Axes auto-gathered from the phase's multi-clause
    `for_each` grid (`CoordEval::Enumerated`) or, for float ranges, sampled
    (`CoordEval::Synthesized`); the objective read off each iteration's kernel.
    Validated end-to-end — `sweep` (pull), `nelder_mead`/`cmaes` (feedback via

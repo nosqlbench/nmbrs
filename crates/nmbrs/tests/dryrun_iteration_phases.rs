@@ -2,15 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A phase-depth dry run (`dryrun=phase`) walks every phase it reaches,
-//! the per-iteration phases of a phase-level `for_each` and of an
-//! `optimize:` search included.
+//! the per-iteration phases of a phase-level `for_each` included, and
+//! leaves none reported as not run.
 //!
 //! Those phases go through the iteration terminal rather than the
 //! ordinary phase branch. The terminal skipped them without marking
 //! them walked, so the post-run check reported them as never run
 //! ("pre-mapped phase(s) were not executed") and the dry run exited 2
-//! with no other explanation. These tests drive the real binary in a
-//! sandbox cwd and session path.
+//! with no other explanation.
+//!
+//! An `optimize:` search is the other case. Its coordinates are chosen
+//! as it runs, so its plan is a header that lists none (SRD-86 A12),
+//! and a dry run reaches that header and no phase: nothing is counted
+//! and nothing is left not run.
+//!
+//! These tests drive the real binary in a sandbox cwd and session
+//! path.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -84,8 +91,8 @@ phases:
 }
 
 #[test]
-fn an_optimize_search_is_walked() {
-    assert_walked(
+fn a_dry_run_of_an_optimize_search_reaches_its_header_and_no_phase() {
+    let (code, out) = dry_run(
         "optimize",
         r#"
 phases:
@@ -103,6 +110,14 @@ phases:
         adapter: stdout
         stmt: "ef={ef}"
 "#,
-        1,
     );
+    assert!(
+        !out.contains("were not executed"),
+        "a search's plan holds no phase to leave not run:\n{out}"
+    );
+    assert!(
+        out.contains("phases:  none executed"),
+        "a dry run evaluates no coordinate of a search:\n{out}"
+    );
+    assert_eq!(code, Some(0), "a clean dry run exits 0:\n{out}");
 }

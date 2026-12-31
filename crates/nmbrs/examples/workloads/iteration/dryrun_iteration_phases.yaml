@@ -1,11 +1,19 @@
 #!/usr/bin/env nmbrs
+# Copyright 2024-2026 Jonathan Shook
+# SPDX-License-Identifier: Apache-2.0
+#
 # dryrun_iteration_phases.yaml — a phase-depth dry run walks the
 # phases an iteration makes (SRD-18, SRD-126).
 #
 # `dryrun=phase` walks every phase a scenario reaches without running
-# its ops. A phase-level `for_each` makes one activation per value,
-# and an `optimize:` search makes its evaluations as it goes. Both are
-# walked and counted as completed; none is left "not run".
+# its ops. A phase-level `for_each` makes one activation per value:
+# each is walked and counted as completed, and none is left "not run".
+#
+# An `optimize:` search chooses its coordinates as it runs, so its plan
+# is a header that lists none (SRD-86 A12). A dry run reaches the
+# header and no phase: it counts nothing, leaves nothing "not run", and
+# the session's scenario tree shows the search and its budget. Run for
+# real, the search has a phase for each coordinate it evaluates.
 #
 #   nmbrs run workload=dryrun_iteration_phases.yaml dryrun=phase
 #   nmbrs run workload=dryrun_iteration_phases.yaml scenario=search dryrun=phase
@@ -43,9 +51,12 @@ phases:
 #@ case a_dry_run_walks_each_activation_of_a_for_each
 #@   run scenario=each dryrun=phase
 #@   expect 3 completed, 0 failed, 0 not run
-#@ case a_dry_run_walks_an_optimize_search
+#@ case a_dry_run_of_a_search_reaches_its_header_and_no_phase
 #@   run scenario=search dryrun=phase
-#@   expect 1 completed, 0 failed, 0 not run
+#@   expect phases:\s+none executed
+#@ case the_search_has_a_phase_for_each_coordinate_it_evaluates
+#@   run scenario=search
+#@   expect 3 completed, 0 failed, 0 not run
 #@ case the_for_each_runs
 #@   run scenario=each
 #@   expect 3 completed, 0 failed, 0 not run

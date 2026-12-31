@@ -393,6 +393,7 @@ impl nmbrs_runtime::observer::RunObserver for TuiObserver {
         concurrency: usize,
     ) {
         self.ensure_tui_started();
+        self.state.send(RunStateCmd::plan_node(scene_node_id));
         self.state.send(RunStateCmd::PhaseStarting {
             exec_id: nmbrs_runtime::execution_context::current_exec_id(),
             scene_node_id,
@@ -681,6 +682,12 @@ pub fn print_post_run_summary(
 
     if phases_only.is_empty() {
         eprintln!("phases:  none executed");
+        // A plan can hold headers and no phase: a search alone, which
+        // lists no coordinate until it runs (SRD-86 A12), walked by a
+        // structural dry run. Its header is what the run has to show.
+        if !s.phases.is_empty() {
+            persist_scenario_tree(&s.phases, session_dir);
+        }
     } else {
         let mut s_buf = String::with_capacity(96);
         {
@@ -695,45 +702,7 @@ pub fn print_post_run_summary(
             );
         }
         eprintln!("{s_buf}");
-
-        // The full `[ok]` scenario-tree walk used to print here.
-        // On large runs (hundreds of phases) it scrolled the live
-        // session output off-screen and duplicated data available
-        // elsewhere, so it no longer prints to stderr. Instead the
-        // same view — rendered through the same `scope_header` /
-        // `phase_summary` readouts — is persisted to
-        // `<session_dir>/scenario_tree.txt` and replayable on
-        // demand via `nmbrs replay --format=tree`. The header above
-        // (session / logs / phases) plus the focused failures inset
-        // below are all that remain inline.
-        let tree = render_scenario_tree(&s.phases);
-        // `None` ⇒ no directory this run owns, so skip the write rather than put
-        // this run's tree in another session's directory. `nmbrs replay
-        // --format=tree` then has nothing to read for a dry-run, which is the
-        // correct trade against corrupting a real run. Only the write is skipped
-        // — the failures inset below still prints.
-        if let Some(tree_dir) = session_dir {
-            let tree_path = tree_dir.join("scenario_tree.txt");
-            match std::fs::write(&tree_path, &tree) {
-                Ok(()) => {
-                    eprintln!("scenario tree: nmbrs replay --format=tree");
-                }
-                Err(e) => {
-                    // Best-effort: a write failure must not crash the
-                    // post-run summary or hide the useful header. Note
-                    // it (not silently) and carry on without the
-                    // pointer, since the artifact it points at is
-                    // missing.
-                    nmbrs_runtime::observer::log(
-                        nmbrs_runtime::observer::LogLevel::Warn,
-                        &format!(
-                            "could not persist scenario tree to {}: {e}",
-                            tree_path.display()
-                        ),
-                    );
-                }
-            }
-        }
+        persist_scenario_tree(&s.phases, session_dir);
     }
 
     // Focused error inset: for each failed phase, print the
@@ -910,7 +879,7 @@ fn render_scenario_tree(phases: &[PhaseEntry]) -> String {
     for phase in phases.iter() {
         let indent = " ".repeat(phase.depth);
 
-        if phase.kind == EntryKind::Scope {
+        if phase.kind.is_header() {
             // Group header — no status glyph. Scope nodes store
             // their descriptor (e.g. `for_each k=10`) in `name`;
             // `labels` is reserved for phase identity. Routes
@@ -964,6 +933,48 @@ fn render_scenario_tree(phases: &[PhaseEntry]) -> String {
     out
 }
 
+/// Write the run's scenario tree to `<session_dir>/scenario_tree.txt`
+/// and say how to read it back.
+///
+/// The full `[ok]` scenario-tree walk used to print to stderr. On
+/// large runs (hundreds of phases) it scrolled the live session output
+/// off-screen and duplicated data available elsewhere, so the same
+/// view, rendered through the same `scope_header` / `phase_summary`
+/// readouts, is kept in the session and replayed on demand with
+/// `nmbrs replay --format=tree`.
+///
+/// `None` for the directory means the run owns none, and nothing is
+/// written: this run's tree is not put in another session's
+/// directory. `nmbrs replay --format=tree` then has nothing to read
+/// for such a run, which is the correct trade against corrupting a
+/// real one.
+fn persist_scenario_tree(phases: &[PhaseEntry], session_dir: Option<&std::path::Path>) {
+    let Some(tree_dir) = session_dir else {
+        return;
+    };
+    let tree = render_scenario_tree(phases);
+    let tree_path = tree_dir.join("scenario_tree.txt");
+    match std::fs::write(&tree_path, &tree) {
+        Ok(()) => {
+            eprintln!("scenario tree: nmbrs replay --format=tree");
+        }
+        Err(e) => {
+            // Best-effort: a write failure must not crash the
+            // post-run summary or hide the useful header. Note
+            // it (not silently) and carry on without the
+            // pointer, since the artifact it points at is
+            // missing.
+            nmbrs_runtime::observer::log(
+                nmbrs_runtime::observer::LogLevel::Warn,
+                &format!(
+                    "could not persist scenario tree to {}: {e}",
+                    tree_path.display()
+                ),
+            );
+        }
+    }
+}
+
 /// Render `elapsed_secs` so the integer-seconds part takes
 /// just enough columns and the fractional part fills the
 /// remaining width up to a 7-character target. Once the
@@ -1004,7 +1015,7 @@ fn scope_ancestors(phases: &[PhaseEntry], target_idx: usize) -> Vec<usize> {
     let mut ancestors: Vec<usize> = Vec::new();
     for i in (0..target_idx).rev() {
         let p = &phases[i];
-        if p.kind == EntryKind::Scope && p.depth < needed_depth {
+        if p.kind.is_header() && p.depth < needed_depth {
             ancestors.push(i);
             needed_depth = p.depth;
             if needed_depth == 0 {
