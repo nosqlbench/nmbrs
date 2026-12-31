@@ -6012,9 +6012,10 @@ extern keyspace: str
     }
 }
 
-/// Strict mode reaches every synthesized scope, and each still compiles:
-/// strict refuses a source with no `input` declaration, and a synthesized
-/// scope's coordinates are its parent's, so they are declared for it.
+/// Strict mode reaches every synthesized scope, and each still compiles.
+/// A synthesized scope's coordinates are its parent's and are declared
+/// for it; one under a parent with no coordinates declares none, which
+/// strict takes as it is.
 #[cfg(test)]
 mod strict_synthesis_tests {
     use super::*;
@@ -6040,6 +6041,25 @@ mod strict_synthesis_tests {
         )
         .expect("a phase scope compiles under strict");
         assert!(kernel.input_names().iter().any(|n| n == "cycle"));
+    }
+
+    #[test]
+    fn a_phase_scope_under_a_parent_with_no_coordinate_compiles_under_strict() {
+        let parent = crate::scope_kernel::ScopeKernel::compile("const k_values := \"1, 10\"\n")
+            .expect("parent scope");
+        let manifest = crate::runner::extract_manifest(parent.program());
+        let kernel = build_phase_scope_kernel(
+            &nmbrs_workload::model::BindingsDef::PolydatSource("x := 5\n".into()),
+            &manifest,
+            &parent,
+            &HashMap::new(),
+            Vec::new(),
+            None,
+            true,
+            "strict phase, no coordinate",
+        )
+        .expect("a scope that reads no input compiles under strict");
+        assert_eq!(kernel.coord_count(), 0);
     }
 
     #[test]

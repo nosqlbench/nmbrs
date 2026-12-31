@@ -489,10 +489,11 @@ impl SourceMatter {
 /// A scope's source with its parent's coordinates declared, each with the
 /// type the parent declares it by. A scope's coordinates are its parent's,
 /// positioned through the kernel chain, whether or not its own body reads
-/// them, so that the scopes beneath it have them too. (Strict mode also
-/// compiles no source without an explicit `input` declaration.) A body
-/// that declares its own inputs, or a parent with no coordinates, is left
-/// as it is, and so is a body given as statements, which a predicate is;
+/// them, so that the scopes beneath it have them too. That is the only
+/// reason for the declarations: strict mode asks for none of a source
+/// that reads no input (SRD-15 §"Input Declaration"). A body that
+/// declares its own inputs, or a parent with no coordinates, is left as
+/// it is, and so is a body given as statements, which a predicate is;
 /// the declarations follow any leading `pragma` lines.
 fn declare_chain_coordinates(
     parent: &dyn Kernel,

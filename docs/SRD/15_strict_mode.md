@@ -92,19 +92,20 @@ input `cycle`, and one that reads neither has none. Which scope takes
 an inferred input, what counts as polydat source, and how many inputs a
 scope may infer are in SRD-10 §"Names a Scope Reads".
 
-A program that reads no input has none to declare, in either mode.
+A program that reads no input has none to declare, in either mode. So
+a workload that declares no input and reads none runs under strict, and
+so does the scope a stop condition's predicate is compiled in, which
+never declares one. A scope built under a parent reads its parent's
+names without declaring them, and a name neither declares is refused
+with both named: `` `turn` read by `y` … is declared neither by this
+module nor by the scope this module is built under``
+(`crates/nmbrs/tests/strict_inputs.rs`).
 
-**Open (2026-12-31).** polydat's strict compile refuses any program
-that carries no `input` line, one that reads no input included
-("strict mode: no `input` declaration"), which its own grammar document
-does not ask for (polydat_grammar.md §4: a strict program declares
-every input, and a name read and declared nowhere is refused). So a
-strict run stops at the first scope built without an `input` line: the
-workload root of a workload that declares none, and the scope a stop
-condition's predicate is compiled in, which never has one. The removed
-default had hidden the first of these, since every scope then carried a
-declared input. The change is polydat's to make (request pending);
-nmbrs adds no declaration of its own to pass the check.
+This holds from polydat 0.22.0 (closing the note of 2026-12-31 that
+stood here). Before it, polydat's strict compile refused every program
+that carried no `input` line, one that read no input included, so a
+strict run stopped at the first scope built without one. nmbrs added no
+declaration of its own to pass that check, and adds none now.
 
 **Rationale:** Inference keeps a small workload small. Declaration
 makes the interface contract visible and turns a misspelt name into a
