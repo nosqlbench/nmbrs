@@ -282,7 +282,9 @@ fn comprehension_range_inclusive_with_step() {
 
 #[test]
 fn comprehension_gen_fib_count() {
-    // fib(7) → first 7 Fibonacci: 1, 1, 2, 3, 5, 8, 13.
+    // fib(7) → first 7 Fibonacci: 1, 1, 2, 3, 5, 8, 13. The scenario
+    // zips the source with its positions, so each of the two 1s is an
+    // iteration of its own.
     let (stdout, stderr, ok) = run_scenario("gen_fib_count");
     assert!(ok, "scenario failed: {stderr}");
     let lines = lines_with_prefix(&stdout, "cmp/n ");

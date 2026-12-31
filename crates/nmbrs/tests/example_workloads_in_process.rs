@@ -19,8 +19,8 @@
 //! its diagnostic log + a synthesised `phases:  C completed, F failed …`
 //! rollup built from the RunState phase tally — **the same source and
 //! count the subprocess summary prints**, so counts agree by
-//! construction (including dynamic loops, where per-iteration callbacks
-//! would over-count: a `do_until` body that runs 3× shows 2 completed).
+//! construction (including dynamic loops: each pass of a `do_until` is an
+//! iteration with its own phases, so a body that runs 3× shows 3 completed).
 //!
 //! In-process, so the adapter / GK inventory the examples use is
 //! force-linked (this binary isn't `nmbrs`).

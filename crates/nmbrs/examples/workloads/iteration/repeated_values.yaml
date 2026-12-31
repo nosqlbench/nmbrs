@@ -1,0 +1,84 @@
+#!/usr/bin/env nmbrs
+# repeated_values.yaml — an iteration is told apart by the values it
+# binds (SRD-18b §"Scope coordinates").
+#
+# A phase runs once for each set of values the iterations around it
+# bind, and what it records is kept under its name and those values.
+# Two iterations that bind the same values would run the phase twice
+# under one identity, the second recorded over the first, so the
+# workload is refused when it is planned, before any phase runs:
+#
+#   - `repeated`: one source yields a value twice. `fib(7)` is
+#     1, 1, 2, 3, 5, 8, 13, and `n=1` comes round twice.
+#   - `shared`: two iterations beside each other bind a value in
+#     common. Both reach `n=3`.
+#
+# The way to keep every value is to bind something beside it that the
+# iterations do not share:
+#
+#   - `by_position`: zip the source with its positions. `(i, n)` walks
+#     `1..=7` and `fib(7)` in step, so the two 1s are `i=1, n=1` and
+#     `i=2, n=1`. This is the scenario a bare run takes.
+#   - `told_apart`: give each of the two iterations a variable of its
+#     own, here `sweep`.
+#
+#   nmbrs run workload=repeated_values.yaml
+#   nmbrs run workload=repeated_values.yaml scenario=repeated
+
+scenarios:
+  default:
+    - scenario: by_position
+  by_position:
+    - for: "(i, n) in (1..=7, fib(7))"
+      phases: [emit_at]
+  told_apart:
+    - for: 'sweep in "low", n in 1..=3'
+      phases: [emit_in]
+    - for: 'sweep in "high", n in 3..=5'
+      phases: [emit_in]
+  repeated:
+    - for: "n in fib(7)"
+      phases: [emit]
+  shared:
+    - for: "n in 1..=3"
+      phases: [emit]
+    - for: "n in 3..=5"
+      phases: [emit]
+
+phases:
+  emit:
+    adapter: stdout
+    cycles: 1
+    ops:
+      out:
+        stmt: "row n={n}"
+  emit_at:
+    adapter: stdout
+    cycles: 1
+    ops:
+      out:
+        stmt: "row i={i} n={n}"
+  emit_in:
+    adapter: stdout
+    cycles: 1
+    ops:
+      out:
+        stmt: "row sweep={sweep} n={n}"
+
+#@ case a_repeated_value_is_kept_by_binding_its_position
+#@   run scenario=by_position
+#@   expect row i=1 n=1
+#@   expect row i=2 n=1
+#@   expect row i=7 n=13
+#@   expect 7 completed, 0 failed
+#@ case two_iterations_are_told_apart_by_a_variable_of_their_own
+#@   run scenario=told_apart
+#@   expect row sweep=low n=3
+#@   expect row sweep=high n=3
+#@   expect 6 completed, 0 failed
+#@ case a_source_that_yields_a_value_twice_is_refused
+#@   run scenario=repeated
+#@   expect-fail phase 'emit' would run twice under
+#@ case two_iterations_that_bind_a_value_in_common_are_refused
+#@   run scenario=shared
+#@   expect-fail phase 'emit' would run twice under

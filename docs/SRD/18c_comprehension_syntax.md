@@ -425,6 +425,16 @@ parallel groups):
 
 Bundle `(x, y)` parallel-iter, cross-product with `z`.
 
+**Pairing a value with its position.** Two iterations may not bind
+the same values ([SRD-18b](18b_scenario_tree_and_scheduler.md) §"Scope
+coordinates"), so a source that yields a value twice is refused when
+the run is planned. Zipping it with a range of its positions keeps
+every value, each under a coordinate of its own:
+
+```text
+(i, n) in (1..=7, fib(7))
+```
+
 **Length-mismatch policy:** strict by default — the comprehension
 errors at scope-init if `len(expr_i)` differ across the parallel
 group. Truncate-to-shortest and cycle-the-shorter behaviors are

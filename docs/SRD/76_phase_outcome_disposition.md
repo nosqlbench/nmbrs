@@ -414,16 +414,24 @@ CREATE TABLE phase_errors (
 `phase_labels` is the activation's coordinate path as the walker
 carries it ([SRD-18b](18b_scenario_tree_and_scheduler.md) §"The
 walker's copy"): `(n=2)` for the second iteration of a sweep over
-`n`, empty for a phase under no iteration. Each activation of a
-swept phase therefore has its own row, and `refine`'s skip set and
-`nmbrs replay` see them one by one
+`n`, empty for a phase under no iteration. A pass of a `do_while` /
+`do_until` is an iteration too, by the loop's counter: `(attempt=2)`.
+Each activation of a swept or looped phase therefore has its own
+row, and `refine`'s skip set and `nmbrs replay` see them one by one
 (`crates/nmbrs-runtime/src/executor.rs`, `ExecCtx::coord_path`).
 
 The reporter writes both rows in a single
 transaction at phase end — atomic. Insert-or-replace
-on `phase_outcomes` (same phase identity = same row;
-last write wins, which is correct because a phase
-runs once per identity per session); `phase_errors`
+on `phase_outcomes` (same phase identity = same row),
+which is correct because a phase runs once per identity
+per execution: a workload that would run one twice is
+refused when it loads
+([SRD-18b](18b_scenario_tree_and_scheduler.md) §"Scope
+coordinates"). So the row is replaced only by the same
+activation writing its outcome again (an error promoted
+after the phase ended), and by a resumed run re-running
+the phase, which [SRD-44](44_workload_checkpointing.md)
+states as its own rule. `phase_errors`
 deletes its rows for that identity before inserting,
 keeping the table consistent with the latest outcome.
 

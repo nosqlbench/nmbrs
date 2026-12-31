@@ -244,6 +244,66 @@ path, so what the plan declares for an activation and what the run
 records for it are the same string on either engine;
 `tests/sweep_identity.rs` holds that for both forms of a sweep.
 
+**A loop's pass is an iteration.** A `do_while` / `do_until` scope
+owns one coordinate, its counter, and each pass of the loop is an
+iteration of that scope. For the pass the walker extends
+`ExecCtx::coord_path` with the stratum `(counter=k)` and puts the
+path back after, as it does for a comprehension's iteration step, and
+the pass has its own node in the plan tree, named by that binding,
+under the loop's node. A phase in the body of a loop therefore has
+one identity per pass (`(attempt=2)`), in its labels, its checkpoint
+identity, its outcome row and its metrics alike. How many passes
+there are is not known before the loop runs: the plan pass walks a
+loop as the run does, pass by pass, as far as its condition takes it.
+
+**One identity, one activation.** A phase's identity is its name and
+its coordinate path, and within an execution a phase runs once per
+identity ([SRD-76](76_phase_outcome_disposition.md) keys its outcome
+by it). The upstream values that tell one pass from another are the
+coordinates; no other number is kept for it. A workload that would
+run one phase twice under one coordinate path is refused when it
+loads, before anything runs (ruling of 2026-12-31):
+
+- A `do_while` / `do_until` with no `counter:` whose body runs a
+  phase: its passes have no coordinate. The refusal names the loop
+  and asks for a `counter:`.
+- A phase named twice where no coordinate tells the two apart: twice
+  in one scenario list, or in a list and in a scenario that list
+  includes. The refusal names the phase and says to wrap one in an
+  iteration.
+
+Two more cases are known only when the iteration sources are
+evaluated, and are refused when the run is planned (ruling of
+2026-12-31). The plan pass evaluates every source and reaches every
+phase activation before any phase runs; it claims each activation's
+name and coordinate path, and the second claim of one identity is the
+refusal, in strict mode and out of it:
+
+- One source that yields a value twice: `n in fib(7)` is 1, 1, 2, 3,
+  5, 8, 13, and a phase under it would run twice under `n=1`.
+- Two iterations beside each other that bind a value in common: `n in
+  1..=3` and `n in 3..=5` both reach `n=3`.
+
+The refusal names the phase and the repeated values. The way to keep
+every value is to bind something beside it that the iterations do not
+share. A value that repeats within one source is paired with its
+position by a zip ([SRD-18c](18c_comprehension_syntax.md) §7a):
+
+```yaml
+- for: "(i, n) in (1..=7, fib(7))"   # i=1, n=1 and i=2, n=1
+  phases: [emit]
+```
+
+Two iterations beside each other are each given a variable of their
+own (`sweep in "low", n in 1..=3` and `sweep in "high", n in 3..=5`).
+The example `iteration/repeated_values.yaml` runs all four forms.
+
+Open: an `optimize:` search runs its phase once for each coordinate it
+evaluates ([SRD-86](86_optimization.md)), and a search that evaluates
+one coordinate again runs the phase again under that coordinate. The
+plan holds the search as one node, so this is not refused, and the
+later evaluation's outcome row replaces the earlier one's.
+
 ### Classification rule
 
 The structural data model carries the rule:

@@ -220,10 +220,14 @@ scenarios:
   default:
     - scenario: fulltest
 
+  # A phase runs once for each set of values the iterations above it
+  # bind, so `tune_cluster` is named once here and the two sweeps are
+  # included without it. `test_oracles` and `test_fknn` are each sweep
+  # with its own tuning, to run alone.
   fulltest:
     - tune_cluster
-    - scenario: test_oracles
-    - scenario: test_fknn
+    - scenario: oracles_sweep
+    - scenario: fknn_sweep
 
   # Rerank-pinned variant: `set:` shadows the `rerank_mode`
   # workload-param over the inner phase tree, so every query
@@ -240,6 +244,9 @@ scenarios:
   # Per-profile partition test (label_00..label_11)
   test_oracles:
     - tune_cluster
+    - scenario: oracles_sweep
+
+  oracles_sweep:
     - for: "profile in matching_profiles('{dataset}', '{oracles_prefix}')"
       phases:
         - for: "table in vec_{profile}"
@@ -270,6 +277,9 @@ scenarios:
 
   test_fknn:
     - tune_cluster
+    - scenario: fknn_sweep
+
+  fknn_sweep:
     - for: "profile in fknn_profile, table in fknn_{profile}"
       phases:
         - teardown

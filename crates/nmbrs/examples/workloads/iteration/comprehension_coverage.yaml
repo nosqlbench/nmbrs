@@ -121,7 +121,12 @@ scenarios:
   # ─────────────────────────────────────────────────────────────
 
   gen_fib_count:
-    - for: "n in fib(7)"
+    # `fib(7)` is 1, 1, 2, 3, 5, 8, 13: the value 1 comes round twice.
+    # Two iterations may not bind the same values (SRD-18b §"Scope
+    # coordinates"), so the source is zipped with its positions and
+    # the two 1s are `i=1, n=1` and `i=2, n=1`. See
+    # `repeated_values.yaml`.
+    - for: "(i, n) in (1..=7, fib(7))"
       phases: [emit_n]
 
   gen_pow2_count:

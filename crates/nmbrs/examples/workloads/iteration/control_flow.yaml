@@ -182,10 +182,10 @@ phases:
 #@   expect 2 completed, 0 failed
 #@ case do_until
 #@   run scenario=test_do_until
-#@   expect 2 completed, 0 failed
+#@   expect 3 completed, 0 failed
 #@ case do_while
 #@   run scenario=test_do_while
-#@   expect 2 completed, 0 failed
+#@   expect 3 completed, 0 failed
 # One pass leaves one series of the body's cycle count: the counter is
 # a label of it.
 #@ case do_until_runs_its_body_before_its_condition_is_read
@@ -204,7 +204,7 @@ phases:
 #@     series one
 #@ case mixed
 #@   run scenario=test_mixed
-#@   expect 7 completed, 0 failed
+#@   expect 9 completed, 0 failed
 #@ case triple
 #@   run scenario=test_triple
 #@   expect completed, 0 failed

@@ -116,6 +116,9 @@ pub mod phase_outcome;
 /// (`<phase-pattern>.<param>=<value>`).
 pub(crate) mod phase_params;
 pub mod phase_watch;
+/// The phase activations a plan holds, one for each identity
+/// (SRD-18b §"Scope coordinates").
+pub mod planned_activations;
 pub mod polydat_audit;
 pub mod polydat_nodes;
 pub(crate) mod profiler;

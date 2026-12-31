@@ -168,10 +168,36 @@ scenarios:
 }
 
 #[test]
-fn diamond_include_is_allowed() {
+fn diamond_include_resolves_where_an_iteration_tells_the_occurrences_apart() {
     // a includes b; b includes c; a also includes c directly.
     // Not a cycle — c is reachable along two paths but never
-    // visited recursively from itself.
+    // visited recursively from itself. The second occurrence is under
+    // an iteration, whose value tells its `search` from the first.
+    let yaml = format!(
+        r#"
+scenarios:
+  c:
+    - search
+  b:
+    - scenario: c
+  a:
+    - scenario: b
+    - for_each: "pass in 1,2"
+      phases:
+        - scenario: c
+{PHASES}
+"#
+    );
+    let a = nodes(&yaml, "a");
+    assert_eq!(a.len(), 2);
+    assert!(matches!(a[0], ScenarioNode::IncludedScenario { ref name, .. } if name == "b"));
+    assert!(matches!(a[1], ScenarioNode::Comprehension { .. }));
+}
+
+#[test]
+fn diamond_include_under_one_coordinate_path_is_refused() {
+    // The same two paths with nothing between them: `search` would run
+    // twice under one identity (SRD-18b §"Scope coordinates").
     let yaml = format!(
         r#"
 scenarios:
@@ -185,10 +211,11 @@ scenarios:
 {PHASES}
 "#
     );
-    let a = nodes(&yaml, "a");
-    assert_eq!(a.len(), 2);
-    assert!(matches!(a[0], ScenarioNode::IncludedScenario { ref name, .. } if name == "b"));
-    assert!(matches!(a[1], ScenarioNode::IncludedScenario { ref name, .. } if name == "c"));
+    let err = parse_workload(&yaml, &HashMap::new()).unwrap_err();
+    assert!(
+        err.contains("'search'") && err.contains("named twice") && err.contains("'a'"),
+        "got: {err}"
+    );
 }
 
 #[test]

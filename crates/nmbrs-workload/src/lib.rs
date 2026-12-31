@@ -78,6 +78,7 @@
 //!   constructs (`for_each`, `do_while`, `do_until`,
 //!   `for_combinations`)
 
+mod activation_identity;
 pub mod bindpoints;
 /// The one boolean spelling (`true` / `false`) for params, fields
 /// and env flags.

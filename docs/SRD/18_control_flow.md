@@ -516,8 +516,24 @@ message; an unknown scenario name errors with a list of the
 known scenarios.
 
 The diamond case — `A` reaches `C` via two distinct paths but
-never recursively from itself — is allowed and resolves once
-per occurrence.
+never recursively from itself — resolves once per occurrence.
+It runs where a coordinate tells the occurrences apart: an
+include binds no value, and a phase runs once for each
+coordinate path it is under
+([SRD-18b](18b_scenario_tree_and_scheduler.md) §"Scope
+coordinates"). Two occurrences of `C` under one coordinate path
+would run each of its phases twice under one identity, and the
+workload is refused when it loads. Put the second occurrence
+under an iteration:
+
+```yaml
+scenarios:
+  both:
+    - scenario: smoke
+    - for_each: 'pass in "again"'
+      phases:
+        - scenario: smoke
+```
 
 At runtime the wrapper is **transparent**: there is no extra
 binding scope, no extra label, no extra concurrency boundary.
@@ -577,7 +593,12 @@ condition evaluated after iteration `k` sees `k + 1`, the iteration
 it decides. So `do_while: "{i} < 3"` runs iterations 0, 1 and 2, and
 `do_until: "{attempt} >= 3"` the same three.
 
-The counter is a label of each iteration's metrics.
+The counter is the loop scope's coordinate: each iteration of the
+loop is an activation of its own, with the counter in the identity of
+every phase the body runs
+([SRD-18b](18b_scenario_tree_and_scheduler.md) §"Scope coordinates").
+A loop whose body runs a phase must therefore declare `counter:`; one
+that does not is refused when the workload loads.
 
 ---
 

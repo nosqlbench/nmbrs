@@ -334,6 +334,13 @@ pub fn parse_workload(
         }
     }
 
+    // SRD-18b §"Scope coordinates": a phase runs once per identity (its
+    // name and coordinate path) in an execution. A scenario that would
+    // run one twice under one path is refused here.
+    for (scenario_name, nodes) in &scenarios {
+        crate::activation_identity::check(scenario_name, nodes)?;
+    }
+
     // Doc-root `status_metrics:` — workload-wide default that
     // any phase without its own `status_metrics:` inherits.
     // Same accept-list shapes as the per-phase parser: list of
@@ -5097,30 +5104,39 @@ phases:
 scenarios:
   rampup:
     - prep
+  query:
+    - probe
   composed:
     - scenarios:
         - rampup
-        - { scenario: rampup }
+        - { scenario: query }
 
 phases:
   prep:
     ops:
       create:
         raw: "select 1"
+  probe:
+    ops:
+      read:
+        raw: "select 2"
 "#;
         let workload = parse_workload(yaml, &HashMap::new()).unwrap();
         let composed = workload.scenarios.get("composed").unwrap();
-        // Both list entries should resolve to an IncludedScenario
-        // wrapping the same `prep` phase.
+        // Each list entry resolves to an IncludedScenario wrapping
+        // its scenario's phase, whichever form named it.
         assert_eq!(composed.len(), 2);
-        for node in composed {
+        for (node, (scenario, phase)) in composed
+            .iter()
+            .zip([("rampup", "prep"), ("query", "probe")])
+        {
             match node {
                 ScenarioNode::IncludedScenario { name, children } => {
-                    assert_eq!(name, "rampup");
+                    assert_eq!(name, scenario);
                     assert!(
                         children
                             .iter()
-                            .any(|c| matches!(c, ScenarioNode::Phase(p) if p == "prep"))
+                            .any(|c| matches!(c, ScenarioNode::Phase(p) if p == phase))
                     );
                 }
                 other => panic!("expected IncludedScenario, got {other:?}"),
@@ -5352,7 +5368,8 @@ phases:
         let yaml = r#"
 scenarios:
   default:
-    - do_while: "true"
+    - do_while: "{pass} < 3"
+      counter: pass
       phases:
         - probe
 phases:

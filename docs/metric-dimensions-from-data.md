@@ -289,6 +289,14 @@ Where an op's measurements are placed is the blueprint's to say
   `Stopped` before the second attaches — and re-materialising an identity later
   is one identity sampled again over time, not a second identity.
 
+  (2026-12-31: that workload is now refused when it is planned. A phase runs
+  once for each name and coordinate path within an execution, and two
+  iterations that bind the same values are refused before any phase runs;
+  see `docs/SRD/18b_scenario_tree_and_scheduler.md` §"Scope coordinates".
+  The check described here is unchanged, and the sequential reuse it allows
+  is what remains outside the plan: a phase that runs again on resume, and
+  an optimizer search that evaluates one coordinate again.)
+
   Liveness rides on a token each component holds until `ComponentState::Stopped`
   (cleared in `set_state`, the single transition choke point); the parent indexes
   `Weak` clones per own-label set and prunes the one bucket it touches. So the

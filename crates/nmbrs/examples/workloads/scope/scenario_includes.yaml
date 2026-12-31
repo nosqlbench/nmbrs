@@ -13,6 +13,13 @@
 # resolver semantics (forward refs, cycle detection, diamond
 # inclusion).
 #
+# An include binds no value, so it does not tell one run of a phase
+# from another. A phase runs once for each set of values the
+# iterations above it bind: a scenario may be included again only
+# where an iteration's value tells the second run from the first
+# (`composed` below). Naming a phase twice with nothing to tell the
+# two apart is refused when the workload loads.
+#
 # Usage:
 #   nmbrs run scenario_includes.yaml scenario=top_level
 #   nmbrs run scenario_includes.yaml scenario=nested_in_for_each
@@ -46,21 +53,27 @@ scenarios:
 
   # --- Mixed list -----------------------------------------------
   # `phases:` lists can interleave bare phase references and
-  # includes freely.
+  # includes freely, as long as no phase comes up twice.
   mixed_phases:
     - for_each: "x in a,b"
       phases:
-        - setup
-        - scenario: smoke
         - search
+        - scenario: smoke
 
   # --- Composed scenarios ---------------------------------------
   # Includes nest: `composed` includes `top_level`, which
   # itself includes `smoke`. The scope tree retains every layer
   # so the operator sees the full include hierarchy.
+  #
+  # `smoke` is then included a second time. Its phases have already
+  # run here, so the second inclusion sits under an iteration: the
+  # value `again` is what tells these runs of `setup` and `rampup`
+  # from the first ones.
   composed:
     - scenario: top_level
-    - scenario: smoke
+    - for_each: 'pass in "again"'
+      phases:
+        - scenario: smoke
 
 # A trio of trivial phases. Each prints the cycle's bound
 # values so running each scenario makes the iteration shape

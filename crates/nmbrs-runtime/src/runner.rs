@@ -3259,6 +3259,7 @@ async fn run_execution(
             // Completed. Flipped back to false at line ~2675
             // before the real execution pass.
             pre_map_only: true,
+            planned_activations: Default::default(),
             seq_type,
             concurrency,
             rate,
@@ -3321,6 +3322,13 @@ async fn run_execution(
         // logs and continues — downstream code handles the partial
         // / empty tree.
         let pre_map_result = crate::executor::execute_tree(&mut exec_ctx, &scenario_nodes).await;
+        // A phase that would run twice under one name and coordinate
+        // path is refused here, before anything runs and whatever the
+        // mode is: its second run would be recorded over its first
+        // (SRD-18b §"Scope coordinates").
+        if let Some(refusal) = exec_ctx.planned_activations.refusal() {
+            return Err(refusal);
+        }
         let pre_mapped_tree = match pre_map_result {
             Ok(()) => {
                 let tree = crate::scene_tree::current();

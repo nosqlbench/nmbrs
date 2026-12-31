@@ -171,6 +171,11 @@ pub struct ExecCtx {
     /// `dryrun=phase` and the real execution paths both leave
     /// this `false`. Only the pre-map pass sets it.
     pub pre_map_only: bool,
+    /// The phase identities the plan pass has claimed (SRD-18b §"Scope
+    /// coordinates"). The walker claims each phase activation here
+    /// while [`Self::pre_map_only`] is set, and the runner asks for the
+    /// refusal when that pass ends, before anything runs.
+    pub planned_activations: crate::planned_activations::PlannedActivations,
     pub seq_type: SequencerType,
     pub concurrency: usize,
     pub rate: Option<f64>,
@@ -1691,6 +1696,14 @@ fn execute_node<'a>(
                     // run_phase's later `set_phase_running(name,
                     // &phase_labels, ..)` find_phase lookup matches.
                     let phase_labels = canonical_phase_label(&ctx.coord_path.clone());
+                    // One activation for each identity: the plan pass
+                    // claims this one, and a second claim of the name
+                    // and coordinate path is the refusal.
+                    if ctx.pre_map_only
+                        && let Err(refusal) = ctx.planned_activations.claim(name, &phase_labels)
+                    {
+                        return crate::phase_outcome::Outcome::failed().with_reason(refusal);
+                    }
                     let mut phase_path = ctx.scene_tree_path.clone();
                     phase_path.push(PathSegment::Phase(name.clone()));
                     // Clone `phase_labels` before moving it into
@@ -1921,6 +1934,13 @@ fn execute_node<'a>(
                 // applied to a Union samples across the union
                 // as a whole (PR 9c-4 spec amendment).
                 let coord_names = comprehension.coordinate_names();
+                // TODO: the iteration node keeps no position in the
+                // workload file, so an error from it is located by the
+                // first place its first variable's name appears in the
+                // text. For a short name that is some earlier word, and
+                // the line reported is then wrong. Keeping the clause's
+                // text on the node (as a phase's `for_each` does) would
+                // locate it.
                 let needle = coord_names.first().cloned().unwrap_or_default();
                 let steps = match runtime_iterate(
                     ctx,
@@ -2564,6 +2584,21 @@ fn dispatch_comprehension<'a>(
             // step list here is a source that yielded no values and
             // was let through with its warning: nothing to run.
             return crate::phase_outcome::Outcome::completed();
+        }
+
+        // A phase's own `for_each`: each iteration is an activation of
+        // the phase. The plan pass claims them all before one is
+        // dispatched, and a second claim of the name and coordinate
+        // path is the refusal.
+        if ctx.pre_map_only
+            && let Some((phase_name, _, _)) = &phase_terminal_meta
+        {
+            for step in &steps {
+                let labels = canonical_phase_label(&step.coord_path);
+                if let Err(refusal) = ctx.planned_activations.claim(phase_name, &labels) {
+                    return crate::phase_outcome::Outcome::failed().with_reason(refusal);
+                }
+            }
         }
 
         // The schedule spec's limit at this depth. A serial schedule
@@ -3274,6 +3309,13 @@ fn run_hybrid_search<'a>(
 
 /// Push the per-evaluation scene node (mirrors `dispatch_comprehension`'s
 /// per-iter Phase node) and run the iteration inline (sequential).
+///
+/// TODO(SRD-18b §"Scope coordinates", open): an evaluation's identity is
+/// the phase's name and the coordinate evaluated. A search that
+/// evaluates one coordinate again runs the phase again under that
+/// identity, and the later evaluation's outcome row replaces the
+/// earlier one's. The plan holds the search as one node, so the plan
+/// pass does not see it.
 async fn run_one_eval(
     ctx: &mut ExecCtx,
     step: &IterationStep,
@@ -3641,8 +3683,14 @@ fn fire_scope_lifecycle(
 /// after pass `k` sees `k + 1`.
 ///
 /// One kernel serves the whole loop, so a value a pass leaves in the
-/// loop's scope is there for the next pass and for the condition. The
-/// counter is a label of each pass's metrics.
+/// loop's scope is there for the next pass and for the condition.
+///
+/// Each pass is an iteration of the loop's scope (SRD-18b §"Scope
+/// coordinates"). The counter is the scope's coordinate: for the pass
+/// it is on [`ExecCtx::coord_path`], so it is in the identity of every
+/// phase the body runs (labels, checkpoint entry, outcome row), and it
+/// is a label of the pass's metrics. The pass has its own node in the
+/// plan tree, under the loop's.
 async fn run_do_loop(
     ctx: &mut ExecCtx,
     condition: &str,
@@ -3786,7 +3834,30 @@ async fn run_do_loop(
             writer.emit_scope_enter(kind, iter_coords.clone(), path.clone());
         }
 
+        // The pass is an iteration of the loop's scope (SRD-18b
+        // §"Scope coordinates"): the counter is that scope's
+        // coordinate, on the path for the length of the pass, and the
+        // pass has its own node in the plan tree, as an iteration of a
+        // comprehension has. Every phase the body runs then has this
+        // pass in its identity. A loop that runs a phase always has a
+        // counter; the loader refuses one that does not.
+        let enclosing_coords = ctx.coord_path.len();
+        let loop_node = ctx.scene_tree_parent_id;
+        if let Some(c) = counter {
+            let binding = [(c.to_string(), polydat::ast::Value::U64(counter_value))];
+            ctx.scene_tree_parent_id = push_scope_scene_node(
+                loop_node,
+                ctx.scene_tree_path.clone(),
+                format_iter_label(&binding),
+                do_loop_own_names(ctx, condition, counter, invert),
+            );
+            ctx.coord_path.push(ScopeCoord::from(binding));
+        }
+
         let res = execute_tree_at(ctx, children, depth).await;
+
+        ctx.coord_path.truncate(enclosing_coords);
+        ctx.scene_tree_parent_id = loop_node;
 
         if let Some(writer) = ctx.checkpoint_writer.as_ref() {
             let outcome = if !res.is_failure() {
