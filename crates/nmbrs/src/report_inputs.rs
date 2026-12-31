@@ -111,6 +111,17 @@ pub(crate) fn stored_reference(db_path: &Path) -> Result<Vec<ReferenceSeries>, S
     }
 }
 
+/// The views the session stored with its report (SRD-113): what each
+/// `@<view>` of a stored item stands for. A session that stored none
+/// has none.
+pub(crate) fn stored_views(db_path: &Path) -> Result<nmbrs_workload::report::ViewSet, String> {
+    let conn = open_read_only(db_path)?;
+    match latest_execution_metadata_value(&conn, nmbrs_workload::report::views::STORED_KEY) {
+        Some(text) => nmbrs_workload::report::views::from_stored(&text),
+        None => Ok(Default::default()),
+    }
+}
+
 /// The document the session stored with its report (SRD-116 §1). A
 /// session that stored none renders as the default document.
 pub(crate) fn stored_document(db_path: &Path) -> Result<Document, String> {

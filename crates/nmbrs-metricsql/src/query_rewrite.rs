@@ -106,7 +106,7 @@ fn inject_into_metric(m: &mut MetricExpr, id: u64) {
 }
 
 /// Visit every vector selector of `expr`.
-fn each_selector(expr: &mut Expr, visit: &mut dyn FnMut(&mut MetricExpr)) {
+pub(crate) fn each_selector(expr: &mut Expr, visit: &mut dyn FnMut(&mut MetricExpr)) {
     match expr {
         Expr::Metric(m) => visit(m),
         Expr::Func(f) => {

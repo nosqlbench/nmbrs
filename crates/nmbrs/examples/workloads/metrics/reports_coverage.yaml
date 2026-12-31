@@ -69,7 +69,7 @@ report:
     text detail_intro
       label "Detail intro"
       Items above this line live in summary.md.
-    file detail.md as 'Detail'
+    file detail.md label 'Detail'
     text detail_body
       label "Detail body"
       Items below the `file` directive live in detail.md.

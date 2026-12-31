@@ -1033,9 +1033,9 @@ report:
   # normalized to milliseconds in-query (service time is stored
   # in nanoseconds per the project standard).
   key_metrics_section: |
-    file key_metrics.md as 'Vector Search Key Metrics'
+    file key_metrics.md label 'Vector Search Key Metrics'
 
-    text key_metrics_overview as "Overview":
+    text key_metrics_overview label "Overview":
      Key vector-search benchmark metrics for this run. Mapping:
      load_duration_s is the measured bulk-load wall clock;
      build_wait_s is the index-readiness wait (the await_index
@@ -1090,7 +1090,7 @@ report:
       query: qps: avg(cycles_total_rate{phase="stream_probe"}) by (stage_frac)
       query: p99_ms: avg(cycles_servicetime_p99{phase="stream_probe"}) by (stage_frac) / 1000000
 
-    text capacity_note as "Capacity":
+    text capacity_note label "Capacity":
      The capacity analog (max load before the first refusal) is
      the fill_until_refusal batch count below; rows_inserted_total
      is session-wide and reads as the loaded vector count only

@@ -784,9 +784,7 @@ pub fn log(level: LogLevel, message: &str) {
 /// sink keeps them out of its scrollback (they show in its managed
 /// phase-history region instead).
 pub fn log_tagged(level: LogLevel, tag: EventTag, message: &str) {
-    if level >= retain_level()
-        && let Some(sink) = crate::log_sink::global()
-    {
+    if level >= retain_level() {
         let tag = match level {
             LogLevel::Trace => "TRC",
             LogLevel::Debug => "DBG",
@@ -810,7 +808,13 @@ pub fn log_tagged(level: LogLevel, tag: EventTag, message: &str) {
             crate::readouts::snapshot::strip_ansi(message)
         )
         .into_bytes();
-        let _ = sink.try_send(line);
+        // Before the session's log exists the line is held for it.
+        match crate::log_sink::global() {
+            Some(sink) => {
+                let _ = sink.try_send(line);
+            }
+            None => crate::log_sink::hold(line),
+        }
     }
     // SRD-88: route through the current execution's observer (task-local) or
     // the process-global default; `global_observer()` resolves both.

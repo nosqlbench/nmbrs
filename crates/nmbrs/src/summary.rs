@@ -119,29 +119,44 @@ fn load_workload_summaries(path: &Path) -> Result<Vec<(String, String)>, String>
 ///
 /// `format` is `md` or `csv`; anything else renders as markdown, the
 /// convention of the older summary path.
+///
+/// `scope` is what the table's place in its report adds to each of
+/// its queries (SRD-113): the labels of the views it is keyed by,
+/// which its `group_by` already names, and the tuple one rendering of
+/// a split is restricted to.
 fn render_declared_table(
     db_path: &Path,
     cfg: &SummaryConfig,
     reference: &[nmbrs_workload::report::ReferenceSeries],
     format: &str,
     table_name: &str,
+    scope: &crate::report_views::ViewScope,
 ) -> Result<TableRendering, String> {
-    // SRD-77: the executions a table reads are its `executions:`
-    // directive's, and the latest of each instance when it has none.
-    // The data source applies the selection, so nothing here names
-    // an `exec_id`.
-    let selection = cfg
-        .raw
+    let selection = table_selection(&cfg.raw)?;
+    match crate::report_source::ReportSource::open(db_path, selection, reference)? {
+        Some(source) => crate::table_render::render(
+            &source.within(scope.clone()),
+            &cfg.table,
+            format,
+            table_name,
+        ),
+        // A session with no samples yet has no rows for any table.
+        None => Ok(TableRendering::empty()),
+    }
+}
+
+/// The executions a table reads (SRD-77): its `executions:`
+/// directive's, and the latest of each instance when it has none. The
+/// data source applies the selection, so nothing names an `exec_id`.
+pub(crate) fn table_selection(
+    raw: &str,
+) -> Result<nmbrs_metrics::queryapi::sqlite::ExecutionSelection, String> {
+    Ok(raw
         .lines()
         .find_map(|l| l.trim().strip_prefix("executions:"))
         .map(|v| crate::plot_metrics::parse_execution_selection(v.trim()))
         .transpose()?
-        .unwrap_or(nmbrs_metrics::queryapi::sqlite::ExecutionSelection::LatestPerInstance);
-    match crate::report_source::ReportSource::open(db_path, selection, reference)? {
-        Some(source) => crate::table_render::render(&source, &cfg.table, format, table_name),
-        // A session with no samples yet has no rows for any table.
-        None => Ok(TableRendering::empty()),
-    }
+        .unwrap_or(nmbrs_metrics::queryapi::sqlite::ExecutionSelection::LatestPerInstance))
 }
 
 /// Render the tables an invocation names.
@@ -151,6 +166,19 @@ fn render_declared_table(
 /// Each is also printed where it happened. The caller decides what a
 /// failure costs; a table with no rows is not one.
 pub fn summary_command(args: &[String]) -> Vec<String> {
+    summary_tables(args, None)
+}
+
+/// [`summary_command`], for a report that renders one of its tables.
+///
+/// `scope` is that table's, which the report resolved (SRD-113). With
+/// `None` the command stands alone: a stored table it renders by name
+/// is keyed by the views it was stored with, and one that is split is
+/// refused, since laying out its renderings is the report's.
+pub(crate) fn summary_tables(
+    args: &[String],
+    scope: Option<&crate::report_views::ViewScope>,
+) -> Vec<String> {
     let opts = parse_args(args);
 
     // Resolve the effective db path. With one db (or none) the
@@ -168,7 +196,10 @@ pub fn summary_command(args: &[String]) -> Vec<String> {
     };
     for db in &effective_dbs {
         if !db.exists() {
-            eprintln!("nmbrs summary: metrics db not found at '{}'.", db.display());
+            eprintln!(
+                "nmbrs report table: metrics db not found at '{}'.",
+                db.display()
+            );
             eprintln!();
             eprintln!("Did a previous run finish? `logs/latest/` should be");
             eprintln!("a symlink to the most recent session directory.");
@@ -183,7 +214,7 @@ pub fn summary_command(args: &[String]) -> Vec<String> {
                 path
             }
             Err(e) => {
-                eprintln!("nmbrs summary: failed to merge dbs: {e}");
+                eprintln!("nmbrs report table: failed to merge dbs: {e}");
                 std::process::exit(1);
             }
         }
@@ -197,7 +228,10 @@ pub fn summary_command(args: &[String]) -> Vec<String> {
     let mut reporter = match SqliteReporter::new(&db_path) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("nmbrs summary: failed to open '{}': {e}", db_path.display());
+            eprintln!(
+                "nmbrs report table: failed to open '{}': {e}",
+                db_path.display()
+            );
             std::process::exit(1);
         }
     };
@@ -233,11 +267,14 @@ pub fn summary_command(args: &[String]) -> Vec<String> {
     ) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("nmbrs summary: {e}");
+            eprintln!("nmbrs report table: {e}");
             std::process::exit(1);
         }
     };
     let reference = resolved.reference;
+    // What each stored table takes from the views of its report.
+    let mut stored_keys: std::collections::HashMap<String, Vec<String>> = Default::default();
+    let mut stored_split: std::collections::HashMap<String, Vec<String>> = Default::default();
     let stored: Vec<(String, String)> = if resolved.synthesized {
         Vec::new()
     } else {
@@ -245,15 +282,25 @@ pub fn summary_command(args: &[String]) -> Vec<String> {
             .items
             .into_iter()
             .filter(|i| matches!(i.kind, nmbrs_workload::report::Kind::Table))
-            .map(|i| (i.name, i.body))
+            .map(|i| {
+                stored_keys.insert(i.name.clone(), i.view_keys);
+                stored_split.insert(i.name.clone(), i.split_by);
+                (i.name, i.body)
+            })
             .collect()
     };
+    // A stored table is rendered as stored; a literal one has only
+    // the scope it was handed.
+    let renders_stored = matches!(
+        (opts.name.as_deref(), opts.create, opts.spec.as_deref()),
+        (Some(_), false, None) | (None, false, Some("all"))
+    );
     let to_render: Vec<(String, SummaryConfig)> =
         match (opts.name.as_deref(), opts.create, opts.spec.as_deref()) {
             // Case 6a: --create without --name has no place to
             // store the spec. Reject early with a clear message.
             (None, true, _) => {
-                eprintln!("nmbrs summary: --create requires --name <NAME>");
+                eprintln!("nmbrs report table: --create requires --name <NAME>");
                 std::process::exit(1);
             }
             // Case 4b: --name + positional spec without --create
@@ -280,14 +327,14 @@ pub fn summary_command(args: &[String]) -> Vec<String> {
             // Case 6c: --create --name N but no spec — nothing to
             // persist.
             (Some(_), true, None) => {
-                eprintln!("nmbrs summary: --create --name <NAME> needs a positional spec");
+                eprintln!("nmbrs report table: --create --name <NAME> needs a positional spec");
                 std::process::exit(1);
             }
             // Case 3: render stored by name.
             (Some(name), false, None) => {
                 let Some((found, raw)) = stored.iter().find(|(n, _)| n == name) else {
                     eprintln!(
-                        "nmbrs summary: no stored summary named '{name}' in '{}'",
+                        "nmbrs report table: no stored summary named '{name}' in '{}'",
                         db_path.display()
                     );
                     if !stored.is_empty() {
@@ -305,7 +352,7 @@ pub fn summary_command(args: &[String]) -> Vec<String> {
             (None, false, Some("all")) => {
                 if stored.is_empty() {
                     eprintln!(
-                        "nmbrs summary: '{}' has no stored named \
+                        "nmbrs report table: '{}' has no stored named \
                            summaries to render. Use `nmbrs summary '*'` \
                            for an ad-hoc all-metrics report, or \
                            `--name <N> --create <spec>` to persist \
@@ -331,7 +378,7 @@ pub fn summary_command(args: &[String]) -> Vec<String> {
             (None, false, None) => {
                 if stored.is_empty() {
                     eprintln!(
-                        "nmbrs summary: '{}' has no stored named \
+                        "nmbrs report table: '{}' has no stored named \
                            summaries.",
                         db_path.display()
                     );
@@ -344,7 +391,7 @@ pub fn summary_command(args: &[String]) -> Vec<String> {
                     eprintln!("spec into the db so future runs can replay it.");
                 } else {
                     eprintln!(
-                        "nmbrs summary: '{}' has stored named summaries —",
+                        "nmbrs report table: '{}' has stored named summaries —",
                         db_path.display()
                     );
                     eprintln!("pick one with --name, or use `summary all` for every.");
@@ -388,6 +435,7 @@ pub fn summary_command(args: &[String]) -> Vec<String> {
     // reports "no rows" diagnostics, it just isn't delivered.
     let dests = opts.destinations();
     let to_session = dests.contains(&nmbrs_workload::report::Destination::SessionDir);
+    let to_html = dests.contains(&nmbrs_workload::report::Destination::Html);
     let to_stdout = dests.contains(&nmbrs_workload::report::Destination::Stdout);
     let to_stderr = dests.contains(&nmbrs_workload::report::Destination::Stderr);
     let mut any_nonempty = false;
@@ -397,19 +445,57 @@ pub fn summary_command(args: &[String]) -> Vec<String> {
         // derive from the stored name's suffix; default to md.
         let (basename, derived_format) = derive_name_and_format(name);
         let format = cli_format.clone().unwrap_or(derived_format);
+        // The table's scope (SRD-113): the one its report handed
+        // over, or, standing alone, the views it was stored with.
+        let own_scope;
+        let scope = match scope {
+            Some(given) => given,
+            None => {
+                if renders_stored
+                    && let Some(split) = stored_split.get(name).filter(|s| !s.is_empty())
+                {
+                    let message = format!(
+                        "table '{name}' is split by `{}`, one rendering for each tuple. \
+                         `nmbrs report {name}` renders them",
+                        split.join(", ")
+                    );
+                    eprintln!("nmbrs report table: {message}");
+                    failures.push(message);
+                    continue;
+                }
+                own_scope = crate::report_views::ViewScope {
+                    by: renders_stored
+                        .then(|| stored_keys.get(name).cloned())
+                        .flatten()
+                        .unwrap_or_default(),
+                    only: Vec::new(),
+                };
+                &own_scope
+            }
+        };
         // SRD-46 v2: native metricsql tables route through a
         // dedicated renderer; legacy DSL tables stay on the
         // SqliteReporter path.
         let rendered = if !cfg.table.columns.is_empty() {
-            match render_declared_table(&db_path, cfg, &reference, &format, name) {
+            match render_declared_table(&db_path, cfg, &reference, &format, name, scope) {
                 Ok(s) => s,
                 Err(e) => {
                     let message = format!("table '{name}': {e}");
-                    eprintln!("nmbrs summary: {message}");
+                    eprintln!("nmbrs report table: {message}");
                     failures.push(message);
                     continue;
                 }
             }
+        } else if !scope.is_empty() {
+            // The older form has no queries to key or restrict.
+            let message = format!(
+                "table '{name}' takes a view, and is written in the older `metric=` form, \
+                 which has no queries to group by the view's labels. Write its columns as \
+                 `query:` or `column` blocks"
+            );
+            eprintln!("nmbrs report table: {message}");
+            failures.push(message);
+            continue;
         } else {
             // SRD-77 — default to the latest execution's data
             // when the operator hasn't explicitly opted into an
@@ -426,16 +512,23 @@ pub fn summary_command(args: &[String]) -> Vec<String> {
             let exec_id_filter =
                 nmbrs_runtime::refine_plan::ExecutionQualifier::latest(&session_dir).specific_id();
             let report_cfg = report_config_from_summary(cfg, exec_id_filter);
+            for unselected in reporter.unselected_columns(&report_cfg) {
+                eprintln!(
+                    "nmbrs report table: table '{name}': `{unselected}` selects no measure this \
+                     session recorded; the table is drawn without it."
+                );
+            }
             // The legacy SQL renderer has one form, used for both destinations.
             let legacy = reporter.format_summary_with_format(&report_cfg, &format);
             TableRendering {
+                html: crate::report_html::prose(&legacy),
                 console: legacy.clone(),
                 markdown: legacy,
             }
         };
         if rendered.is_empty() {
             eprintln!(
-                "nmbrs summary: '{name}' produced no rows \
+                "nmbrs report table: '{name}' produced no rows \
                        (db='{}').",
                 db_path.display()
             );
@@ -454,7 +547,7 @@ pub fn summary_command(args: &[String]) -> Vec<String> {
                 && let Err(e) = std::fs::create_dir_all(parent)
             {
                 eprintln!(
-                    "nmbrs summary: failed to create output dir '{}': {e}",
+                    "nmbrs report table: failed to create output dir '{}': {e}",
                     parent.display()
                 );
                 std::process::exit(1);
@@ -463,26 +556,43 @@ pub fn summary_command(args: &[String]) -> Vec<String> {
             // headings — so it stays a real table when rendered. No fence needed.
             if let Err(e) = std::fs::write(&output_path, &rendered.markdown) {
                 eprintln!(
-                    "nmbrs summary: failed to write '{}': {e}",
+                    "nmbrs report table: failed to write '{}': {e}",
                     output_path.display()
                 );
                 std::process::exit(1);
             }
+            nmbrs_runtime::report_manifest::wrote_artifact(&output_path);
             eprintln!("summary: {}", output_path.display());
         }
 
-        // Upsert into the framing markdown report (default
-        // `<db_dir>/summary.md`). Only Markdown summaries embed
+        // The table's section: in the framing markdown report (default
+        // `<db_dir>/summary.md`), and in that file's HTML document.
+        let report_path = opts.report.clone().unwrap_or_else(|| {
+            let dir = output_anchor
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            dir.join("summary.md")
+        });
+        let label = opts
+            .label
+            .clone()
+            .unwrap_or_else(|| nmbrs_workload::report::heading::prettify_name(&basename));
+        let heading_display =
+            crate::report::section_heading(opts.headings, &label, "table", opts.figure_num);
+        if to_html {
+            crate::report_html::section(
+                &report_path,
+                &basename,
+                &heading_display,
+                rendered.html.clone(),
+            );
+        }
+
+        // Upsert into the markdown report. Only Markdown summaries embed
         // inline; CSV/other formats record a link to the file
         // since rendering them inline would be unreadable.
         if to_session && !opts.report_disabled {
-            let report_path = opts.report.clone().unwrap_or_else(|| {
-                let dir = output_anchor
-                    .parent()
-                    .map(|p| p.to_path_buf())
-                    .unwrap_or_else(|| PathBuf::from("."));
-                dir.join("summary.md")
-            });
             // Don't recursively upsert into the same file we're
             // rendering when --output happens to be summary.md.
             if report_path != output_path {
@@ -496,12 +606,6 @@ pub fn summary_command(args: &[String]) -> Vec<String> {
                         .unwrap_or_else(|| output_path.to_string_lossy().into_owned());
                     format!("[{leaf}]({leaf})\n")
                 };
-                let label = opts
-                    .label
-                    .clone()
-                    .unwrap_or_else(|| crate::report::prettify_name(&basename));
-                let heading_display =
-                    crate::report::section_heading(opts.headings, &label, "table", opts.figure_num);
                 let mode = opts.report_mode.unwrap_or(crate::report::WriteMode::Update);
                 match crate::report::write_named_section(
                     &report_path,
@@ -569,7 +673,7 @@ fn parse_spec_or_exit(name: &str, raw: &str) -> SummaryConfig {
     match SummaryConfig::parse(raw) {
         Ok(cfg) => cfg,
         Err(e) => {
-            eprintln!("nmbrs summary: table '{name}': {e}");
+            eprintln!("nmbrs report table: table '{name}': {e}");
             std::process::exit(1);
         }
     }
@@ -767,7 +871,7 @@ fn parse_args(args: &[String]) -> SummaryOpts {
                     match nmbrs_workload::report::Destination::parse_list(v) {
                         Ok(d) => opts.to = Some(d),
                         Err(e) => {
-                            eprintln!("nmbrs summary: --to: {e}");
+                            eprintln!("nmbrs report table: --to: {e}");
                             std::process::exit(2);
                         }
                     }
@@ -783,11 +887,11 @@ fn parse_args(args: &[String]) -> SummaryOpts {
             "--headings" => match iter.next().map(|v| crate::report::parse_headings(v)) {
                 Some(Ok(h)) => opts.headings = h,
                 Some(Err(e)) => {
-                    eprintln!("nmbrs summary: {e}");
+                    eprintln!("nmbrs report table: {e}");
                     std::process::exit(2);
                 }
                 None => {
-                    eprintln!("nmbrs summary: --headings takes numbered or plain");
+                    eprintln!("nmbrs report table: --headings takes numbered or plain");
                     std::process::exit(2);
                 }
             },

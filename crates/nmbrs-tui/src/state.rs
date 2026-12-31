@@ -336,6 +336,10 @@ pub struct RunState {
     /// sampler is enabled. Refreshed every sample interval; `None` when the
     /// sampler is off, so display surfaces add nothing.
     pub sysmon: Option<nmbrs_runtime::sysmon::SysmonSample>,
+    /// The directory of the session this run made, once it has made one.
+    /// `None` until then, and for good when the run was refused before its
+    /// session existed (SRD-45): a workload that does not load makes none.
+    pub session_dir: Option<std::path::PathBuf>,
     /// Side-map of the session clock reading captured when each leaf
     /// reached a terminal state (completed/failed), keyed by
     /// `SceneNodeId`. Mirrors `summaries`; feeds `PhaseEntry::session_elapsed`
@@ -449,6 +453,7 @@ impl RunState {
             tree: SceneTree::new(),
             summaries: HashMap::new(),
             sysmon: None,
+            session_dir: None,
             phase_session_elapsed: HashMap::new(),
             phase_session_started: HashMap::new(),
             phase_ops: HashMap::new(),

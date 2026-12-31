@@ -14,17 +14,21 @@
 ## What a report is
 
 A *report* is the set of named, renderable outputs a workload
-declares. There are four item kinds:
+declares. There are five item kinds:
 
 - **plot** — image rendered from a metrics-db query.
 - **table** — markdown table aggregated from metrics-db rows.
+- **stat** — one number; the stats that stand together in a group
+  are one row (SRD-116 §4).
 - **text** — markdown prose embedded in the assembled report.
 - **file** — scope directive that switches the output file
   for subsequent items in the same group.
 
 Plot and table items are *figures* — they carry data and earn
-a figure number. Text is prose; file is meta. Neither
-participates in figure numbering.
+a figure number. A stat carries data and is not a figure: its row
+is in the page and has no file or number of its own. Text is
+prose; file is meta. None of the three participates in figure
+numbering.
 
 > **Amended 2026-12-02.** SRD-116 extends
 > this model: a reserved `document` key (title, frame, heading
@@ -40,9 +44,9 @@ participates in figure numbering.
 > named item, so two groups may name the same file (§"Shared
 > file targets"); and Run Details is written on every render,
 > not only at the end of a run. The report merge, the `none`
-> form and both of these points are implemented; the `@<view>`
-> label sets are not. What of SRD-116 is built is listed under
-> its "Staging".
+> form, both of these points and the `@<view>` label sets are
+> implemented. What of SRD-116 is built is listed under its
+> "Staging".
 >
 > **Amended 2026-12-30.** SRD-116 §14 gives a `text` block its
 > body by indentation, which the sentence on indentation under
@@ -67,7 +71,7 @@ report:
     height: 640
 
   intro_section: |
-    file overview.md as 'Overview'
+    file overview.md label 'Overview'
       text This is the operational summary for the demo
        workload. It contains a short narrative followed by
        a single chart.
@@ -96,9 +100,9 @@ report:
   directive string (single-line or multi-line block scalar).
 
 A group's value is one or more **items**. Each item begins with
-a kind keyword (`plot`, `table`, `text`, or `file`) and
+a kind keyword (`plot`, `table`, `stat`, `text`, or `file`) and
 continues until the next kind keyword or end of string. For
-`plot` and `table` the next token is the canonical name; for
+`plot`, `table` and `stat` the next token is the canonical name; for
 `file` it's the output filename; for `text` the body starts
 immediately after the keyword (auto-named `text_NNN`).
 
@@ -109,7 +113,7 @@ a markdown section heading.
 
 ## File scoping (text + file kinds)
 
-A `file <filename> [as '<label>']` directive opens a new
+A `file <filename> [label '<label>']` directive opens a new
 output-file scope. Every subsequent item in the same group
 inherits the filename as its `target_file` until either:
 
@@ -120,6 +124,16 @@ Items declared *before* any `file` directive in a group land
 in the default `summary.md`. Scopes are tracked by order, not by
 indent level. Indentation carries meaning in one place only: a
 `text` block owns the lines indented under it (SRD-116 §14).
+
+**Amended 2026-12-30: one word for each of two things.** The words
+an item is headed by are its `label`, on every kind: the `label
+"<text>"` directive of a plot or a table, `text <name> label
+"<text>":`, and `file <filename> label '<text>'`. `as <stem>` is the
+file stem a plot or a table is written to, and nothing else. Through
+0.16.0 the first line of a `text` or a `file` item spelt its label
+`as`, so one word meant a heading on two kinds and a file name on the
+other two. That spelling is now a parse error that gives the line to
+write; it is not read as a second name for `label`.
 
 Each item carries a resolved `target_file: Option<String>`. The
 markdown assembler routes that item's section into the named
@@ -202,9 +216,10 @@ Destinations:
 | `sessiondir` | the standalone artifact plus the markdown upsert into `summary.md` (or the item's `file` target) |
 | `stdout`     | the console form on stdout |
 | `stderr`     | the console form on stderr |
+| `html`       | the item's section of the HTML document beside the page, `<report file stem>.html` (SRD-116 §7) |
 | `none`       | render nothing — suppresses the item without deleting it |
 
-These four names are the whole vocabulary, matched exactly
+These five names are the whole vocabulary, matched exactly
 (case-sensitive); `session`, `session_dir`, and `off` are errors that
 name `sessiondir` / `none`. A list is comma- or whitespace-separated.
 `none` is a suppression, not a peer: it must stand alone — `none`
@@ -216,6 +231,12 @@ cancelling it.
 whole report. Unlike a style field, an inner declaration
 **replaces** the outer set rather than unioning with it: routing
 you cannot take back would make an outer default a trap.
+
+Every kind that renders is routed: a plot, a table, a row of stats
+and a text. A text has no console form, so `stdout` and `stderr`
+alone put it nowhere and the render says so; `none` leaves it out
+of the page. A plot's companion table (`with-table`) goes where its
+plot goes.
 
 ### The default is files, never stdout
 
@@ -248,7 +269,9 @@ request to see the report, so an explicit invocation renders to
 the session directory **and** stdout regardless of what the
 workload declared — otherwise a workload declaring
 `to: sessiondir` would make an explicit report command appear to
-do nothing.
+do nothing. One declared destination is kept: an item that routes to
+`html` is written to the document as well, so that rendering a
+report again does not leave its document behind the page.
 
 `--to <list>` overrides on either path, and takes the same
 vocabulary:
@@ -288,14 +311,14 @@ session-scoped. See SRD-88 §5b for the mechanism.
 
 | Directive | Purpose | Plots | Tables |
 | --- | --- | --- | --- |
-| `as <stem>` | Override default filename stem | yes | yes |
+| `as <stem>` | The stem of the item's own files, in place of its name (below) | yes | yes |
 | `label "<text>"` | Display title / caption | yes | yes |
 | `palette <name\|N>` | Color sequence | line colors | cell-highlight colors |
 | `line=<style>` | Line dash: `solid`, `dashed`, `dotted`, `dashdot`, `none` | yes | ignored on cascade |
 | `width=<n>` | Stroke width (px) | yes | ignored on cascade |
 | `marker=<shape>` | Point shape: `auto`, `none`, `circle`, `square`, `triangle`, `diamond`, `plus`, `cross`. `auto` cycles a distinct shape per series (circle→square→triangle→diamond, wrapping) — literature-style, so lines are distinguishable in grayscale; the legend key carries each series' shape. A per-series `marker=<shape>` override still wins. | yes | ignored on cascade |
 | `size=<n>` | Marker radius (px) | yes | ignored on cascade |
-| `color=#RRGGBB` | Override per-figure / per-series color | yes | default text color |
+| `color=#RRGGBB` | Override per-figure / per-series color. On a plot it is the color of every series; a `style` override still colors its own series | yes | default text color |
 | `over <x>` | X-axis label key | yes | yes |
 | `by <key>[,...]` / `by *` | Series discriminator(s) | yes | yes |
 | `where <k>=<v>[,...]` | Row filter | yes | yes |
@@ -345,6 +368,21 @@ Outermost → innermost, last wins:
 4. Item body (`plot <name> <directives>`)
 5. Per-series sub-block
 
+**The files of a figure** (amended 2026-12-30; `as` was parsed and
+stored and no renderer read it). A plot writes its image as
+`<name>_plot.png` and a table writes `<name>_table.md`; a plot's
+companion tables are `<name>_table.md` and, one for each facet,
+`<name>__<key>_<value>.md`. `as <stem>` puts the stem in place of the
+name and drops the kind's suffix: the image is `<stem>.png`, the
+table is `<stem>.md`, and the companions are `<stem>_table.md` and
+`<stem>__<key>_<value>.md`. A stem ending `.svg` or `.png` chooses the
+plot's format and is the image's whole name.
+
+A stem is a file name and not a path: letters, digits, `_`, `-` and
+`.`, not beginning with `.`. Anything else is a parse error. Two items
+written `as` one stem are a parse error naming both, because they
+would write one file.
+
 `as` and `label` apply only at the per-item level (not
 inheritable defaults).
 
@@ -366,7 +404,10 @@ following it within the same group.
 ## Palettes
 
 Eight built-in colorblind-safe palettes, sorted alphabetically
-for stable indexing. White-background-friendly.
+for stable indexing. White-background-friendly. A ninth,
+`light_dark`, has a step for a light page and a step for a dark one
+for each of its eight series; it is the palette of the HTML
+document (SRD-116 §7), is named only, and has no index.
 
 | Index | Name | Source |
 | --- | --- | --- |
@@ -506,6 +547,35 @@ all defined items, active or not — so post-run
 no `workload=` is given. The report's `document` and its
 `reference` series are persisted beside them, under
 `report_document` and `report_reference` (SRD-116 §1, §12).
+
+An item is persisted with the style the cascade gives it. The
+session holds the items and no `defaults`, so each stored item
+carries its own: the workload's `report.defaults`, then its group's,
+then what the item itself writes. A plot stores all of it; a table
+stores what applies to a table; a stat stores its routing, its
+`split_by` and the row it is in (`row <name>`, the name of the stat
+that begins the row), so that stats stored one at a time read back
+as the rows the workload declared; a text block and a file scope
+store their routing (`to`) and nothing else, since any other line
+among a text's stored lines would be read as its prose. A render from the
+session applies the stored style and routes the item where its `to`
+says, exactly as a render from the workload does.
+
+(Until 2026-12-30 an item was stored with only the directives
+written on the item, and a render from the session applied none of
+them. The render a run makes when it ends is a render from the
+session, so it drew every plot in the default palette, line, marker
+and size, ignored each `style` override, and routed every item as
+though it had no `to`.)
+
+A label is stored as a workload writes it: between one pair of
+quotes, with nothing inside them escaped. A label is what lies
+between the first quote and the last, so a quote or a backslash
+within it, as a value's matcher has (`[[ max(depth{phase="probe"})
+]]`), is part of the label and reads back as written. (Until
+2026-12-30 the stored form escaped both, and nothing read the escapes
+back: a label that held a quote rendered from the workload and failed
+to parse from the session.)
 
 A render fills `{param}` in an item with the value the session
 ran with, whichever way the report is reached: from the session

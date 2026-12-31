@@ -200,6 +200,35 @@ impl Walk {
     }
 }
 
+/// The views the workload's scenarios declare (SRD-113): each
+/// `anchor: <view>` name with the coordinate labels of its node, in
+/// clause order. An explicit report's `@<view>` stands for those
+/// labels.
+///
+/// This is the walk the synthesized report makes, over every
+/// scenario, so a view means the same labels in both. Anchors that
+/// share a name and disagree about its labels are an error.
+pub fn anchor_views(workload: &Workload) -> Result<crate::report::ViewSet, String> {
+    let mut walk = Walk {
+        views: BTreeMap::new(),
+        attachments: BTreeMap::new(),
+        errors: Vec::new(),
+    };
+    let mut scenario_names: Vec<&String> = workload.scenarios.keys().collect();
+    scenario_names.sort();
+    for name in scenario_names {
+        walk.walk_nodes(&workload.scenarios[name], None, None);
+    }
+    if let Some(error) = walk.errors.into_iter().next() {
+        return Err(error);
+    }
+    Ok(walk
+        .views
+        .into_iter()
+        .map(|(name, view)| (name, view.coords))
+        .collect())
+}
+
 /// Synthesize the report mapping for a workload with no explicit
 /// `report:` block. `Ok(None)` when the workload has an explicit
 /// block (synthesis suppressed). Errors are the SRD-109
@@ -318,7 +347,7 @@ pub fn synthesize_forced_for(
         .collect();
     let mut spine = String::new();
     spine.push_str(
-        "text phases_intro as \"Workload phases — outcomes at a glance\":\n \
+        "text phases_intro label \"Workload phases — outcomes at a glance\":\n \
          One row per workload phase, keyed by the `phase` label. Column \
          headers carry each value's definition (aggregate over the \
          phase's samples). Each anchored sweep in the scenario renders \
@@ -326,7 +355,7 @@ pub fn synthesize_forced_for(
     );
     if !looped_unanchored.is_empty() {
         spine.push_str(&format!(
-            "text phases_unanchored as \"Not tabulated\":\n \
+            "text phases_unanchored label \"Not tabulated\":\n \
              Looped phases with no anchor and no designations — activations \
              would aggregate silently, so no rows are synthesized: {}.\n",
             looped_unanchored
@@ -416,7 +445,7 @@ pub fn synthesize_forced_for(
             .collect::<Vec<_>>()
             .join(" and ");
         let about = format!(
-            "text {view_name}_about as \"{view_name} — one row per {by}\":\n \
+            "text {view_name}_about label \"{view_name} — one row per {by}\":\n \
              Rows are the iterations of {defs}; the {by} label(s) \
              identify each row within the workload. Columns aggregate \
              each iteration's activations of: {}. Headers carry each \

@@ -63,6 +63,11 @@ in the same file. They're switchable per-plot via
 `palette=<name>` on a `report:` block. Readouts currently
 only use Wong; future revisions may add a runtime selector.
 
+All of those were chosen for a white background. `light_dark` is
+the one palette with a colour for each series on a light page and
+another on a dark one; a plot that goes to a report's HTML document
+is drawn in it (see [reports](reports.md), "An HTML document").
+
 ---
 
 ## Semantic style names

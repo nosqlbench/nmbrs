@@ -1,0 +1,117 @@
+#!/usr/bin/env nmbrs
+# views_report.yaml — a report laid out by the workload's own sweeps
+# (SRD-113, "Anchor views in explicit reports").
+#
+# A scenario `for` node that says `anchor: <view>` names a view, and
+# the view has that node's labels. A report refers to it as `@<view>`,
+# so its tables and plots follow the sweep without naming its labels
+# in every query:
+#
+#   group_by: @<view>    a table has a row for each value of the view.
+#   series: @<view>      a plot has a series for each.
+#   split_by: @<view>    the item is rendered once for each value, each
+#                        rendering with its own section and files.
+#
+# Each of the three can be written on an item, on a group's `defaults`
+# line, or in `report.defaults`, and they add up from the outside in.
+# Change a sweep's labels and the report follows.
+#
+#   nmbrs run workload=views_report.yaml
+#
+# The page is `summary.md` in the session directory. What to look for:
+#
+#   Cycles at each depth     keyed by `@sweep` from `report.defaults`.
+#                            `prime` ran outside the sweep: its row has
+#                            an empty key, and the render says so.
+#   Cycles in each lane      one line for each depth (`series: @sweep`).
+#   Lanes at one depth       one table for each depth, from the group's
+#                            `split_by=@sweep`: `by_lane__depth_10` and
+#                            `by_lane__depth_100`. The value quoted in
+#                            its label is computed for each.
+#
+# The session stores what each view stands for, so the same page
+# renders later from the session alone:
+#
+#   nmbrs report all
+#   nmbrs report list              shows what each item takes
+#   nmbrs report table --help      lists these lines
+
+#@ case the_report_follows_the_sweep
+#@   run
+#@   expect 5 completed, 0 failed
+#@   expect rendered 4 item\(s\); 0 failure\(s\)
+#@   expect phase `prime` ran outside the view
+#@   metric max(max_over_time(cycles_total{phase="probe"}[30d])) by (depth)
+#@     series each
+#@     at-least 10
+
+description: |
+  A sweep of two nested loops, each a view, and a report whose tables
+  and plots are keyed and split by them.
+
+scenarios:
+  default:
+    # Outside both views.
+    - prime
+    - for: "depth in 10, 100"
+      anchor: sweep
+      phases:
+        - for: "lane in a, b"
+          anchor: lanes
+          phases:
+            - probe
+
+phases:
+
+  prime:
+    adapter: stdout
+    cycles: 50
+    rate: 400
+    ops:
+      one:
+        stmt: "prime"
+
+  probe:
+    adapter: stdout
+    cycles: "{depth}"
+    rate: 400
+    ops:
+      one:
+        stmt: "probe"
+
+report:
+
+  # Every table of the report is keyed by the sweep.
+  defaults:
+    group_by: "@sweep"
+
+  overview: |
+    text about label "What ran":
+      `prime` ran once, then `probe` in each lane at each depth.
+
+    # No `group_by` and no `by (…)` here: the view gives both.
+    table tally
+      label "Cycles at each depth"
+      column cycles:
+        query: max(max_over_time(cycles_total[30d]))
+        title: "all phases: cycles run (count)"
+
+    plot curve
+      label "Cycles in each lane"
+      series: @sweep
+      x: lane
+      y1: max(max_over_time(cycles_total{phase="probe"}[30d])) by (lane)
+      y1-label: "probe: cycles run (count)"
+
+  # Every table and plot of this group is rendered once for each depth.
+  # The depth is one value in each rendering, so it is not a column
+  # there, though `report.defaults` keys every table by it.
+  detail: |
+    defaults split_by=@sweep
+
+    table by_lane
+      label "Lanes at one depth ([[ max(max_over_time(cycles_total{phase="probe"}[30d])) | precision=0 ]] cycles at most)"
+      group_by: lane
+      column cycles:
+        query: max(max_over_time(cycles_total{phase="probe"}[30d])) by (lane)
+        title: "probe: cycles run (count)"

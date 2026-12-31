@@ -58,12 +58,14 @@ pub mod eval;
 pub mod grammar;
 mod label_fns;
 pub mod lexer;
+pub mod operand_rewrite;
 pub mod parser;
 pub mod prettifier;
 pub mod query_rewrite;
 #[cfg(feature = "runtime")]
 pub mod runtime;
 pub mod streaming;
+pub mod view_rewrite;
 // SRD-86 — the `metricsql_*` polydat node family + the Vector→Value
 // projector. Behind `polydat-nodes` so the engine stays polydat-free
 // for parse/evaluate-only consumers.

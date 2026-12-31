@@ -147,6 +147,9 @@ pub fn write_named_section(
         }
     };
 
+    // The section is this item's whether it was written now or kept
+    // as it was (`AddIfMissing`): either way the report still has it.
+    nmbrs_runtime::report_manifest::wrote_section(report_path, anchor);
     if !modified {
         return Ok(false);
     }
@@ -158,8 +161,7 @@ pub fn write_named_section(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create dir '{}': {e}", parent.display()))?;
     }
-    std::fs::write(report_path, updated)
-        .map_err(|e| format!("write '{}': {e}", report_path.display()))?;
+    write_report_file(report_path, updated)?;
     Ok(true)
 }
 
@@ -182,6 +184,16 @@ pub fn write_named_section(
 ///
 /// <body>
 /// ```
+/// Write a report file, and say so to the render's manifest
+/// (SRD-116 §6): a report file is what `--clean` may later remove, and
+/// it is one because it was written here.
+fn write_report_file(report_path: &Path, text: String) -> Result<(), String> {
+    std::fs::write(report_path, text)
+        .map_err(|e| format!("write '{}': {e}", report_path.display()))?;
+    nmbrs_runtime::report_manifest::wrote_target(report_path);
+    Ok(())
+}
+
 fn render_section(anchor: &str, heading_display: &str, body: &str) -> String {
     let body_trimmed = body.trim_end_matches('\n');
     format!("<a id=\"{anchor}\"></a>\n## {heading_display}\n\n{body_trimmed}\n\n")
@@ -255,8 +267,8 @@ pub fn write_named_section_first(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create dir '{}': {e}", parent.display()))?;
     }
-    std::fs::write(report_path, updated)
-        .map_err(|e| format!("write '{}': {e}", report_path.display()))?;
+    write_report_file(report_path, updated)?;
+    nmbrs_runtime::report_manifest::wrote_section(report_path, anchor);
     Ok(true)
 }
 
@@ -299,8 +311,7 @@ pub fn set_title_block(
     }
     let updated = format!("{block}{}", &current[first_section_start(&current)..]);
     if updated != current {
-        std::fs::write(report_path, updated)
-            .map_err(|e| format!("write '{}': {e}", report_path.display()))?;
+        write_report_file(report_path, updated)?;
     }
     Ok(())
 }
@@ -317,8 +328,7 @@ pub fn remove_named_section(report_path: &Path, anchor: &str) -> Result<bool, St
         return Ok(false);
     };
     let updated = format!("{}{}", &current[..start], &current[end..]);
-    std::fs::write(report_path, updated)
-        .map_err(|e| format!("write '{}': {e}", report_path.display()))?;
+    write_report_file(report_path, updated)?;
     Ok(true)
 }
 
@@ -410,26 +420,6 @@ fn find_section_by_anchor(text: &str, anchor: &str) -> Option<(usize, usize)> {
         text.len()
     };
     Some((start_byte, end_byte))
-}
-
-/// Pretty-print a snake_case canonical name as a heading-friendly
-/// title. `recall_at_k10` → `Recall At K10`. Used as a fallback
-/// when no `label "…"` directive was supplied.
-pub fn prettify_name(name: &str) -> String {
-    let mut out = String::new();
-    let mut next_upper = true;
-    for ch in name.chars() {
-        if ch == '_' || ch == '-' {
-            out.push(' ');
-            next_upper = true;
-        } else if next_upper {
-            out.extend(ch.to_uppercase());
-            next_upper = false;
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 /// Build a markdown image reference for a plot file. Uses the
@@ -842,13 +832,6 @@ mod tests {
         );
         assert!(content.contains("fresh body"));
         assert!(!content.contains("old body"));
-    }
-
-    #[test]
-    fn prettify_simple() {
-        assert_eq!(prettify_name("recall_at_k10"), "Recall At K10");
-        assert_eq!(prettify_name("p99-latency"), "P99 Latency");
-        assert_eq!(prettify_name("recall"), "Recall");
     }
 
     #[test]

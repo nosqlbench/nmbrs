@@ -98,7 +98,7 @@ fn explicit_report_block_suppresses_synthesis() {
 params: { adapter: testkit }
 report:
   g: |
-    text t as \"T\":
+    text t label \"T\":
      body
 phases:
   tick: { ops: { t: { stmt: \"X\" } } }
@@ -125,4 +125,52 @@ scenarios:
         e.contains("aggregate qualification required") && e.contains("min, max, avg"),
         "{e}"
     );
+}
+
+/// The views an explicit report's `@<view>` stands for are the ones
+/// the synthesized report keys its tables by (SRD-113).
+#[test]
+fn the_views_of_a_workload_are_its_anchors_with_their_labels() {
+    let y = format!(
+        "{BASE}
+scenarios:
+  default:
+    - plain
+    - for: \"ds in a,b\"
+      anchor: cell
+      phases:
+        - for: \"round in 1,2\"
+          anchor: pass
+          phases: [tick]
+  other:
+    - for: \"ds in a,b\"
+      anchor: cell
+      phases: [tick]
+"
+    );
+    let views = anchor_views(&wl(&y)).expect("views agree");
+    assert_eq!(views.len(), 2);
+    assert_eq!(views["cell"], ["ds"]);
+    assert_eq!(views["pass"], ["round"]);
+
+    // A workload with no anchor has no view.
+    let none = format!("{BASE}\nscenarios:\n  default:\n    - plain\n");
+    assert!(anchor_views(&wl(&none)).unwrap().is_empty());
+
+    // Two anchors of one name that disagree about its labels.
+    let split = format!(
+        "{BASE}
+scenarios:
+  default:
+    - for: \"ds in a,b\"
+      anchor: cell
+      phases: [tick]
+  other:
+    - for: \"tier in a,b\"
+      anchor: cell
+      phases: [tick]
+"
+    );
+    let err = anchor_views(&wl(&split)).unwrap_err();
+    assert!(err.contains("anchor view 'cell'"), "{err}");
 }

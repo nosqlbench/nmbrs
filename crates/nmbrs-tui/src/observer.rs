@@ -370,11 +370,11 @@ impl nmbrs_runtime::observer::RunObserver for TuiObserver {
     }
 
     fn session_dir_ready(&self, dir: &std::path::Path) {
-        // Opens <dir>/transcript.log in the actor and flushes everything
-        // buffered since actor start.
+        // The actor opens <dir>/transcript.log, flushes everything buffered
+        // since it started, and records the directory as this run's.
         self.state
-            .send(crate::run_state_actor::RunStateCmd::OpenTranscript(
-                dir.join("transcript.log"),
+            .send(crate::run_state_actor::RunStateCmd::SessionDirReady(
+                dir.to_path_buf(),
             ));
     }
 
@@ -601,11 +601,12 @@ impl nmbrs_runtime::observer::RunObserver for TuiObserver {
 /// indication anything happened. Fails-soft if the state lock
 /// is poisoned.
 ///
-/// `session_dir` is `None` when the caller cannot name a directory this run owns
-/// — a dry-run without an explicit `--session*`, whose own directory the CLI
-/// never learns. The summary still prints; only the artifact write is skipped.
-/// Passing the previous session's directory instead would write this run's
-/// artifacts into an unrelated real session.
+/// `session_dir` is `None` when there is no directory of this run's to write
+/// into: a dry-run without an explicit `--session*`, or a run refused before
+/// it made a session (the snapshot's `session_dir` is then `None` too, and the
+/// line says so). The summary still prints; only the artifact write is
+/// skipped. Passing the previous session's directory instead would write this
+/// run's artifacts into an unrelated real session.
 pub fn print_post_run_summary(
     run_state: &RunStateHandle,
     run_result: &Result<(), String>,
@@ -669,6 +670,10 @@ pub fn print_post_run_summary(
     }
     match session_dir {
         Some(d) => eprintln!("logs:    {}", d.display()),
+        // A workload refused when it loads makes no session (SRD-45).
+        None if s.session_dir.is_none() => {
+            eprintln!("logs:    (none; the run was refused before its session was made)")
+        }
         // Naming `sessions/latest` here would be a lie: a dry-run does not claim
         // it, so it still points at the previous real run.
         None => eprintln!("logs:    (dry-run session; not linked as latest)"),

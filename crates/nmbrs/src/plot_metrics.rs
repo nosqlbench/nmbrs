@@ -48,7 +48,22 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use nmbrs_workload::report::heading::prettify_name;
 use plotters::prelude::*;
+
+use crate::report_html::Mark;
+
+mod axis_title;
+mod axis_unit;
+#[cfg(test)]
+mod body_help_tests;
+mod categories;
+mod compact_expr;
+mod further;
+mod inline;
+mod reading;
+
+pub(crate) use further::y_queries_of;
 
 /// Bundled font so PNG output is hermetic — plotters' bitmap
 /// backend would otherwise need fontconfig to find a system
@@ -81,6 +96,7 @@ pub(crate) const FLAGS_TAKING_VALUE: &[&str] = &[
     "--line-width",
     "--marker",
     "--marker-size",
+    "--color",
     "--figure-num",
     "--headings",
     "--title",
@@ -292,6 +308,7 @@ fn parse_spec(spec: &str) -> Result<PlotMetricsOpts, String> {
     let mut deferred_y_ranges: Option<String> = None;
     let mut deferred_y_legends: Option<String> = None;
     let mut deferred_y_labels: Option<String> = None;
+    let mut deferred_y_units: Option<String> = None;
     for raw_line in &lines_vec {
         // Bare `y:` (the primary query) is handled here;
         // every other `y*-*` form goes through
@@ -303,31 +320,15 @@ fn parse_spec(spec: &str) -> Result<PlotMetricsOpts, String> {
         // explains the migration.
         let line: &str = raw_line;
 
-        if let Some(rest) = line.strip_prefix("y:").map(str::trim) {
-            // Compact pair shorthand: `(M1, M2){labels} by (...)`
-            // and friends expand into separate x1 and y1
-            // queries. See `try_decompose_compact_pair`.
-            if let Some(pair) = try_decompose_compact_pair(rest) {
-                opts.x_query = Some(pair.x_query);
-                opts.query = Some(pair.y_query);
-                if let Some(spec) = pair.point_label {
-                    opts.point_label1 = Some(spec);
-                }
-            } else {
-                opts.query = Some(rest.to_string());
-            }
-        } else if let Some(rest) = line.strip_prefix("y1:").map(str::trim) {
-            // Same compact-pair handling as `y:` — the two
-            // names are synonyms for the primary axis.
-            if let Some(pair) = try_decompose_compact_pair(rest) {
-                opts.x_query = Some(pair.x_query);
-                opts.query = Some(pair.y_query);
-                if let Some(spec) = pair.point_label {
-                    opts.point_label1 = Some(spec);
-                }
-            } else {
-                opts.query = Some(rest.to_string());
-            }
+        if let Some(rest) = line
+            .strip_prefix("y:")
+            .or_else(|| line.strip_prefix("y1:"))
+            .map(str::trim)
+        {
+            // The plot's first query, or a further one on axis 1;
+            // either may be a compact pair, which names the x too
+            // (`further::primary_query_line`).
+            further::primary_query_line(&mut opts, rest)?;
         } else if let Some(rest) = line.strip_prefix("series:").map(str::trim) {
             // Comma-separated list of label keys (or `*` to
             // auto-detect every varying label) that define
@@ -403,6 +404,19 @@ fn parse_spec(spec: &str) -> Result<PlotMetricsOpts, String> {
             }
         } else if let Some(rest) = line.strip_prefix("x:").map(str::trim) {
             opts.x_label = Some(rest.to_string());
+        } else if let Some(rest) = line.strip_prefix("x-unit:").map(str::trim) {
+            opts.x_unit = Some(strip_quotes(rest).to_string());
+        } else if let Some(rest) = line.strip_prefix("x-stored:").map(str::trim) {
+            opts.x_stored = Some(axis_unit::parse_stored("x", strip_quotes(rest))?);
+        } else if line.starts_with("y-unit:") {
+            // A bare `y-` names no axis (SRD-65).
+            return Err(
+                "`y-unit:` names no axis: write `y1-unit:` for axis 1, or `y-units: [..]` to \
+                 give each axis its unit"
+                    .to_string(),
+            );
+        } else if line.starts_with("y-stored:") {
+            return Err("`y-stored:` names no axis: write `y1-stored:` for axis 1".to_string());
         } else if let Some(rest) = line.strip_prefix("x-label:").map(str::trim) {
             opts.xlabel = Some(strip_quotes(rest).to_string());
         } else if let Some(rest) = line.strip_prefix("x-legend:").map(str::trim) {
@@ -477,14 +491,20 @@ fn parse_spec(spec: &str) -> Result<PlotMetricsOpts, String> {
             // through one helper instead of N hand-rolled
             // arms. `parse_y_axis_directive` returns the
             // axis number, sub-directive name (`""` for the
-            // bare query), and the value bytes after `:`.
-            apply_axis_directive(
-                &mut opts,
-                &mut axis_seen,
-                parsed.axis_num,
-                parsed.sub,
-                parsed.value,
-            )?;
+            // bare query), and the value bytes after `:`. A
+            // query on an axis that has one is a further query
+            // on that axis (SRD-116 §5).
+            let repeated = parsed.sub.is_empty()
+                && further::repeated_secondary_line(&mut opts, parsed.axis_num, parsed.value);
+            if !repeated {
+                apply_axis_directive(
+                    &mut opts,
+                    &mut axis_seen,
+                    parsed.axis_num,
+                    parsed.sub,
+                    parsed.value,
+                )?;
+            }
         } else if let Some(rest) = line.strip_prefix("legend:").map(str::trim) {
             opts.legend = Some(rest.to_string());
         } else if let Some(rest) = line.strip_prefix("x-ticks:").map(str::trim) {
@@ -505,6 +525,8 @@ fn parse_spec(spec: &str) -> Result<PlotMetricsOpts, String> {
             deferred_y_legends = Some(rest.to_string());
         } else if let Some(rest) = line.strip_prefix("y-labels:").map(str::trim) {
             deferred_y_labels = Some(rest.to_string());
+        } else if let Some(rest) = line.strip_prefix("y-units:").map(str::trim) {
+            deferred_y_units = Some(rest.to_string());
         } else if let Some(rest) = line
             .strip_prefix("style ")
             .map(str::trim)
@@ -544,10 +566,13 @@ fn parse_spec(spec: &str) -> Result<PlotMetricsOpts, String> {
         apply_y_plural_ranges(&mut opts, &mut axis_seen, v)?;
     }
     if let Some(v) = deferred_y_legends.as_deref() {
-        apply_y_plural_legends(&mut opts, v)?;
+        further::apply_legends(&mut opts, v)?;
     }
     if let Some(v) = deferred_y_labels.as_deref() {
         apply_y_plural_labels(&mut opts, &mut axis_seen, v)?;
+    }
+    if let Some(v) = deferred_y_units.as_deref() {
+        axis_unit::apply_plural(&mut opts, v)?;
     }
     opts.validate_axis_contiguity()?;
     let by_lines = residual_lines.join(";");
@@ -738,6 +763,18 @@ fn apply_kv_directive(opts: &mut PlotMetricsOpts, line: &str) -> Result<bool, St
         "marker" => opts.marker = Some(value.to_string()),
         "marker-size" => opts.marker_size = Some(parse_f32_pos(value, "marker-size")?),
 
+        // A label as the x axis (SRD-116 §5).
+        "kind" => opts.kind = categories::PlotKind::parse(value)?,
+        "x-order" => {
+            opts.x_order = Some(
+                split_array_value(value)
+                    .map_err(|e| format!("x-order: {e}"))?
+                    .iter()
+                    .map(|item| strip_quotes(item).to_string())
+                    .collect(),
+            )
+        }
+
         _ => return Ok(false),
     }
     Ok(true)
@@ -916,6 +953,10 @@ struct PlotMetricsOpts {
     marker: Option<String>,
     /// Marker radius in pixels. `None` ⇒ 3.
     marker_size: Option<f32>,
+    /// One color for every series of the plot (SRD-46 `color=#RRGGBB`
+    /// on the plot), in place of the palette's. A per-series `style`
+    /// override still wins for its series.
+    color: Option<plotters::style::RGBColor>,
     /// Channel encoding — color hue keyed to the *value* of this
     /// label (one hue per distinct value), instead of one hue per
     /// series. Lets a dense `series:` tuple (e.g. one line per
@@ -1002,6 +1043,32 @@ struct PlotMetricsOpts {
     /// (positional spec, `metric`, filters) writes through
     /// them directly.
     secondary_axes: Vec<AxisOpts>,
+    /// Queries after the first on an axis: a repeated `yN:` line of
+    /// the body, in declaration order (SRD-116 §5).
+    further_queries: Vec<further::FurtherQuery>,
+    /// How the series are drawn (`kind:`, SRD-116 §5).
+    kind: categories::PlotKind,
+    /// The order of a categorical x axis's values (`x-order:`).
+    x_order: Option<Vec<String>>,
+    /// The unit the x axis is displayed in (`x-unit:`, SRD-116 §5).
+    x_unit: Option<String>,
+    /// The unit axis 1 is displayed in (`y1-unit:`).
+    y_unit: Option<String>,
+    /// The unit the x axis's values are in, when its query or label
+    /// does not say (`x-stored:`).
+    x_stored: Option<nmbrs_workload::report::present::TimeUnitName>,
+    /// The unit axis 1's values are in (`y1-stored:`).
+    y_stored: Option<nmbrs_workload::report::present::TimeUnitName>,
+    /// The reference series the plot's queries read beside the
+    /// session's own (SRD-116 §12), when a report renders the plot.
+    /// `None` for a plot rendered on its own: it reads the reference
+    /// the session stored with its report.
+    reference: Option<Vec<nmbrs_workload::report::ReferenceSeries>>,
+    /// What the plot's place in its report adds to each of its
+    /// queries (SRD-113): the labels of the views its series are keyed
+    /// by, and the tuple one rendering of a split is restricted to.
+    /// Empty for a plot that takes no view.
+    view: crate::report_views::ViewScope,
     /// Per-series style overrides — one entry per `style
     /// key=value:directives` directive. The renderer's
     /// per-series loop in `draw_chart` looks up overrides by
@@ -1063,6 +1130,11 @@ struct AxisOpts {
     /// for series partitioned by `k`. Unknown placeholders
     /// (no matching label on the series) are left verbatim.
     legend_format: Option<String>,
+    /// The unit the axis is displayed in (`yN-unit:`, SRD-116 §5).
+    unit: Option<String>,
+    /// The unit the axis's values are in, when its queries do not say
+    /// (`yN-stored:`).
+    stored: Option<nmbrs_workload::report::present::TimeUnitName>,
     /// Which side of the chart this axis's curves render
     /// on: `Some("left")` projects values into axis 1's
     /// (primary) coord space; `Some("right")` projects
@@ -1231,6 +1303,9 @@ struct ResolvedSecondaryAxis {
     /// a placeholder legend entry so the operator sees the
     /// axis exists and is waiting on data.
     pending: bool,
+    /// Whether this is an axis of its own, or a further query on an
+    /// axis already in the list.
+    joined: further::Joined,
 }
 
 /// One parsed `yN[-sub]:value` directive. Returned by
@@ -1309,6 +1384,13 @@ fn parse_y_axis_directive(line: &str) -> Option<ParsedAxisDirective<'_>> {
     })
 }
 
+/// What follows `yN-` in a per-axis line of an axis after the first
+/// (`y2-side:`). The parser's own list: its error names these, and
+/// the test of the plot help holds each to a line of help.
+const AXIS_SUBS: &[&str] = &[
+    "label", "legend", "unit", "stored", "side", "min", "max", "scale", "ticks", "range",
+];
+
 /// Write one `yN[-sub]:value` directive into the
 /// appropriate slot in `opts.secondary_axes`. Mutates the
 /// shared [`AxisDirectiveTracker`] so range/min/max
@@ -1348,6 +1430,12 @@ fn apply_axis_directive(
         "legend" => {
             axis.legend_format = Some(strip_quotes(value).to_string());
         }
+        "unit" => {
+            axis.unit = Some(strip_quotes(value).to_string());
+        }
+        "stored" => {
+            axis.stored = Some(axis_unit::parse_stored(&axis.name, strip_quotes(value))?);
+        }
         "side" => {
             let v = value.trim().to_string();
             if v != "left" && v != "right" {
@@ -1379,8 +1467,8 @@ fn apply_axis_directive(
         }
         other => {
             return Err(format!(
-                "unknown {prefix} sub-directive `{prefix}-{other}` — accepted: \
-             label, legend, side, min, max, scale, ticks, range"
+                "unknown {prefix} sub-directive `{prefix}-{other}` — accepted: {}",
+                AXIS_SUBS.join(", ")
             ));
         }
     }
@@ -1409,6 +1497,12 @@ fn apply_primary_axis_directive(
         }
         "legend" => {
             opts.y_legend_format = Some(strip_quotes(value).to_string());
+        }
+        "unit" => {
+            opts.y_unit = Some(strip_quotes(value).to_string());
+        }
+        "stored" => {
+            opts.y_stored = Some(axis_unit::parse_stored("y1", strip_quotes(value))?);
         }
         "min" => {
             axis_seen.note(AxisKey::Y, AxisRole::Min, "y1-min")?;
@@ -1587,10 +1681,11 @@ fn format_point_label(
     point: &PlotPoint,
     spec: &PointLabelSpec,
     series_labels: &[String],
+    x_names: &[String],
 ) -> String {
     let value_for = |token: &str| -> String {
         match token {
-            "x" => format_x(point.x),
+            "x" => categories::x_text(point.x, x_names),
             "y" => format_datapoint(point.y),
             "n" => point.count.to_string(),
             other => point
@@ -1731,17 +1826,6 @@ struct CompactPair {
 /// `*` for auto-vary, otherwise a single label name. To
 /// project multiple labels per point, use the long-form
 /// `point-label1:` directive instead.
-/// If `value` is one of the compact pair shorthand forms,
-/// return just the underlying y-query — for callers that need
-/// raw metricsql (label-tuple discovery, with-tables faceting,
-/// etc.) and would otherwise choke on the shorthand's plot-DSL
-/// extensions (`*` point-label sentinel, inline-labels third
-/// element, etc.). Returns `None` when `value` is a plain
-/// query that's already valid metricsql.
-pub(crate) fn try_decompose_y_query(value: &str) -> Option<String> {
-    try_decompose_compact_pair(value).map(|pair| pair.y_query)
-}
-
 fn try_decompose_compact_pair(value: &str) -> Option<CompactPair> {
     let value = value.trim();
 
@@ -1905,6 +1989,9 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
 /// expansion. `labels` may be empty (no filter); `by_part`
 /// may be empty (no `by (...)` clause).
 fn build_avg(metric: &str, labels: &str, by_part: &str) -> String {
+    if let Some(rewritten) = compact_expr::aggregate_each("avg", metric, labels, by_part) {
+        return rewritten;
+    }
     let mut out = format!("avg({metric}{labels})");
     if !by_part.is_empty() {
         out.push(' ');
@@ -1916,6 +2003,9 @@ fn build_avg(metric: &str, labels: &str, by_part: &str) -> String {
 /// Build `<fn>(<metric><labels>) <by>` for a caller-named
 /// aggregation function.
 fn build_fn_call(fn_name: &str, metric: &str, labels: &str, by_part: &str) -> String {
+    if let Some(rewritten) = compact_expr::aggregate_each(fn_name, metric, labels, by_part) {
+        return rewritten;
+    }
     let mut out = format!("{fn_name}({metric}{labels})");
     if !by_part.is_empty() {
         out.push(' ');
@@ -1933,6 +2023,9 @@ fn inject_labels_and_by(expr: &str, labels: &str, by_clause: &str) -> Option<Str
     // before the closing `)` of the outermost call.
     let expr = expr.trim();
     let labels = labels.trim();
+    if let Some(rewritten) = compact_expr::qualify_each(expr, labels, by_clause) {
+        return Some(rewritten);
+    }
     let labels_inner = labels.strip_prefix('{')?.strip_suffix('}')?;
     let mut out = expr.to_string();
     if let Some(open) = out.find('{') {
@@ -2216,34 +2309,6 @@ fn apply_y_plural_ranges(
     Ok(())
 }
 
-/// Apply `y-legends: [t1, t2, t3, …]` positionally — entry
-/// `i` lands on axis `i + 1`'s legend template
-/// (`yN-legend`). Quoted strings have their outer quotes
-/// stripped so `["oracle [profile]", PVS, overscan]` works
-/// uniformly.
-fn apply_y_plural_legends(opts: &mut PlotMetricsOpts, value: &str) -> Result<(), String> {
-    let items = split_array_value(value).map_err(|e| format!("y-legends: {e}"))?;
-    let max_axes = 1 + opts.secondary_axes.len();
-    if items.len() > max_axes {
-        return Err(format!(
-            "y-legends: {} entries supplied but only {} y-axis(es) declared",
-            items.len(),
-            max_axes,
-        ));
-    }
-    for (i, item) in items.iter().enumerate() {
-        let template = strip_quotes(item).to_string();
-        if i == 0 {
-            opts.y_legend_format = Some(template);
-        } else {
-            let axis_num = i + 1;
-            let axis = opts.ensure_secondary_axis(axis_num)?;
-            axis.legend_format = Some(template);
-        }
-    }
-    Ok(())
-}
-
 /// Apply `y-labels: [left_title, right_title]` — entry 0
 /// sets `yl-label` (axis 1 / left rail), entry 1 sets
 /// `yr-label` (axis 2 / right rail). At most two entries;
@@ -2420,6 +2485,7 @@ impl Default for PlotMetricsOpts {
             to: None,
             label: None,
             palette: None,
+            color: None,
             line: None,
             line_width: None,
             marker: None,
@@ -2436,6 +2502,15 @@ impl Default for PlotMetricsOpts {
             secondary_side_default: None,
             datapoints_mode: DatapointsMode::default(),
             secondary_axes: Vec::new(),
+            further_queries: Vec::new(),
+            kind: categories::PlotKind::default(),
+            x_order: None,
+            x_unit: None,
+            y_unit: None,
+            x_stored: None,
+            y_stored: None,
+            reference: None,
+            view: Default::default(),
             series_overrides: Vec::new(),
             x_ticks: TickSpec::None,
             y_ticks: TickSpec::None,
@@ -2569,12 +2644,23 @@ pub fn strip_no_data_prefix(msg: &str) -> String {
     msg.replace(PLOT_NO_DATA_PREFIX, "")
 }
 
-/// First identifier in a metricsql expression that is NOT an
-/// aggregation function or grammar keyword — the metric family
-/// the query reads. Used for default axis titles and synthetic
-/// metric names so internal tokens (`avg`, `__x_value__`) never
-/// surface in a rendered chart.
+/// The metric family a query reads: the name of its first vector
+/// selector. Used for default axis titles and synthetic metric names,
+/// so that neither a function (`avg`, `max_over_time`) nor an internal
+/// token (`__x_value__`) ever surfaces in a rendered chart.
+///
+/// A query the MetricsQL parser reads gives its selector's name. One
+/// it does not read (a plot's older spec forms are not MetricsQL)
+/// gives its first identifier that is not an aggregation function or
+/// a grammar keyword.
 pub(crate) fn metric_name_from_query(q: &str) -> Option<String> {
+    if let Ok(mut parsed) = nmbrs_metricsql::parse(q)
+        && let Some(name) = nmbrs_metricsql::operand_rewrite::metric_names(&mut parsed)
+            .into_iter()
+            .next()
+    {
+        return Some(name);
+    }
     const SKIP: &[&str] = &[
         "avg", "mean", "sum", "min", "max", "count", "rate", "p50", "p90", "p95", "p99", "by",
         "without", "topk", "bottomk", "stddev", "quantile",
@@ -2599,28 +2685,55 @@ pub(crate) fn metric_name_from_query(q: &str) -> Option<String> {
     None
 }
 
-/// Same as [`plot_metrics_command`] but returns errors instead
-/// of `process::exit`-ing. Used by `nmbrs report all` so a
-/// per-item failure (e.g. a metric with no rows in the db)
-/// doesn't abort the rest of the batch.
-///
-/// Mirrors the full dispatch in `plot_metrics_command`: stored-
-/// mode (`--name <N>` / `all`) routes through `run_stored`, the
-/// ad-hoc form goes through `parse_args` + `render_one`.
-pub fn plot_metrics_command_result(args: &[String]) -> Result<(), String> {
+/// Render one plot of a report: `args` are the plot's body and the
+/// flags that resolve its style and output, and `reference` the
+/// series the report declares, which the plot's queries read as the
+/// report's tables do. `view` is what the plot's place in the report
+/// adds to its queries (SRD-113). Returns the error instead of
+/// exiting, so one plot with no rows does not end a `report all`.
+pub(crate) fn plot_item(
+    args: &[String],
+    reference: &[nmbrs_workload::report::ReferenceSeries],
+    view: &crate::report_views::ViewScope,
+) -> Result<(), String> {
     register_bundled_font();
-    if let Some(stored_args) = peel_stored_mode(args) {
-        run_stored_result(stored_args)
-    } else {
-        let opts = parse_args(args)?;
-        render_one(opts)
+    let mut opts = parse_args(args)?;
+    opts.reference = Some(reference.to_vec());
+    opts.view = view.clone();
+    render_one(opts)
+}
+
+/// The queries a plot's body holds, and the executions they read: what
+/// a split looks through for its tuples (SRD-113).
+pub(crate) fn queries_of(
+    body: &str,
+) -> Result<
+    (
+        Vec<String>,
+        nmbrs_metrics::queryapi::sqlite::ExecutionSelection,
+    ),
+    String,
+> {
+    let opts = parse_spec(body)?;
+    let mut queries: Vec<String> = Vec::new();
+    queries.extend(opts.x_query.clone());
+    queries.extend(opts.query.clone());
+    queries.extend(opts.secondary_axes.iter().filter_map(|a| a.query.clone()));
+    queries.extend(opts.further_queries.iter().map(|f| f.query.clone()));
+    if queries.is_empty() {
+        return Err(
+            "a view needs queries to find its labels in, and this plot is written in the \
+             older `<metric> over <label>` form. Write its axes as `y1:` queries"
+                .to_string(),
+        );
     }
+    Ok((queries, opts.execution_selection))
 }
 
 /// Run one plot end-to-end given pre-parsed options.
 /// Extracted so `run_stored` (the `--name <N>` / `all` modes)
 /// can reuse the same pipeline.
-fn render_one(opts: PlotMetricsOpts) -> Result<(), String> {
+fn render_one(mut opts: PlotMetricsOpts) -> Result<(), String> {
     // Closed-vocabulary style values are checked before any query
     // runs, so a bad `legend:` / `*-scale:` errors even when the plot
     // then has no data (which returns before the renderer).
@@ -2633,6 +2746,7 @@ fn render_one(opts: PlotMetricsOpts) -> Result<(), String> {
     for axis in &opts.secondary_axes {
         check_axis_scale(&format!("{}-scale", axis.name), &axis.scale)?;
     }
+    categories::check_written(&opts)?;
     // SRD-46 routing, resolved once. `none` suppresses the item
     // before any query runs; a plot's only rendered form is the
     // image in the session directory (plus its markdown section),
@@ -2653,6 +2767,7 @@ fn render_one(opts: PlotMetricsOpts) -> Result<(), String> {
         return Ok(());
     }
     let to_session = dests.contains(&Destination::SessionDir);
+    let to_html = dests.contains(&Destination::Html);
     for console in [Destination::Stdout, Destination::Stderr] {
         if dests.contains(&console) {
             eprintln!(
@@ -2666,8 +2781,13 @@ fn render_one(opts: PlotMetricsOpts) -> Result<(), String> {
             );
         }
     }
-    if !to_session {
+    if !to_session && !to_html {
         return Ok(());
+    }
+    // A document follows its reader's theme, so the palette of a chart
+    // in one has steps for both (SRD-116 §7). Checked before any query.
+    if to_html {
+        inline::palette(opts.palette.as_deref()).map_err(|e| format!("plot '{what}': {e}"))?;
     }
 
     // Effective db list: explicit `dbs` if non-empty, else
@@ -2763,6 +2883,36 @@ fn render_one(opts: PlotMetricsOpts) -> Result<(), String> {
     // which axes resolved and which are still waiting on data.
     let db_path = &primary_db;
     let paired_mode = opts.x_query.is_some() && opts.query.is_some();
+    // The reference series the queries read beside the session's own
+    // (SRD-116 §12): the report's, when a report renders this plot,
+    // and otherwise the one the session stored with its report.
+    let reference_owned = match &opts.reference {
+        Some(given) => given.clone(),
+        None => crate::report_inputs::stored_reference(&primary_db)?,
+    };
+    let reference = reference_owned.as_slice();
+    // What every query of this plot reads.
+    let view = opts.view.clone();
+    let read = reading::Reading {
+        db: &query_db,
+        selection: opts.execution_selection,
+        reference,
+        view: &view,
+    };
+    // The labels of the views the plot takes key its series, ahead of
+    // the ones it names (SRD-113). Where the plot names none and its x
+    // is a label, the series are the labels that vary, and the view's
+    // are among them once every aggregation keeps them.
+    let names_series = opts.series_labels.iter().any(|s| s != "*");
+    if !view.by.is_empty() && (paired_mode || names_series) {
+        let own: Vec<String> = opts
+            .series_labels
+            .iter()
+            .filter(|s| s.as_str() != "*")
+            .cloned()
+            .collect();
+        opts.series_labels = crate::report_views::ahead_of(&view.by, &own);
+    }
 
     // Canonical per-series shape across both paths: one
     // `Vec<PlotPoint>` per series. Paired mode produces points
@@ -2777,7 +2927,9 @@ fn render_one(opts: PlotMetricsOpts) -> Result<(), String> {
     // vec — tick auto-detect on x-label is meaningless when
     // x comes from a metric query (use explicit `x-ticks:`
     // for those).
-    let rows: Vec<DbRow>;
+    let mut rows: Vec<DbRow>;
+    // The categories of the x label, when its values are not numbers.
+    let mut x_categories: Option<categories::Categories> = None;
 
     if paired_mode {
         rows = Vec::new();
@@ -2797,14 +2949,7 @@ fn render_one(opts: PlotMetricsOpts) -> Result<(), String> {
             .filter(|s| s.as_str() != "*")
             .cloned()
             .collect();
-        aggregated = pair_xy_coordinates(
-            &query_db,
-            xq,
-            yq,
-            &series_labels,
-            reduce,
-            opts.execution_selection,
-        )?;
+        aggregated = pair_xy_coordinates(read, xq, yq, "y1", &series_labels, reduce)?;
         if aggregated.is_empty() {
             return Err(format!(
                 "{PLOT_NO_DATA_PREFIX}x1/y1 pairing produced no series in '{}'",
@@ -2815,7 +2960,8 @@ fn render_one(opts: PlotMetricsOpts) -> Result<(), String> {
         // Classic label-driven path: y-query (metricsql or
         // legacy SQL) → rows → bucket_rows → aggregate.
         rows = if let Some(q) = opts.query.as_deref() {
-            let r = rows_via_metricsql(&query_db, q, opts.execution_selection)
+            let r = read
+                .rows(q)
                 .map_err(|e| format!("metricsql failed against '{}': {e}", query_db.display()))?;
             eprintln!(
                 "plot: y1 query against '{}': `{q}` → {} row(s)",
@@ -2833,6 +2979,14 @@ fn render_one(opts: PlotMetricsOpts) -> Result<(), String> {
             );
             r
         };
+        // A label whose values are not all numbers is a categorical
+        // axis (SRD-116 §5). Its values are numbered here so the rows
+        // bucket as rows with a numeric label do, and are placed in
+        // their order once every query has been read.
+        x_categories = categories::Categories::detect(&rows, x_label);
+        if let Some(found) = x_categories.as_mut() {
+            found.encode(&mut rows, x_label);
+        }
         if rows.is_empty() {
             let mut msg = if let Some(q) = opts.query.as_deref() {
                 format!(
@@ -2914,25 +3068,6 @@ fn render_one(opts: PlotMetricsOpts) -> Result<(), String> {
             .collect();
     }
 
-    // --verbose: dump the aggregation table to stderr.
-    if opts.verbose {
-        emit_verbose_table(&aggregated, x_label, &series_labels, &opts.agg);
-    }
-
-    // --csv-also: write the same data as CSV.
-    if let Some(csv_path) = opts.csv_also.as_ref() {
-        write_csv(
-            csv_path,
-            &aggregated,
-            x_label,
-            &series_labels,
-            metric,
-            &opts.agg,
-        )
-        .map_err(|e| format!("failed to write CSV '{}': {e}", csv_path.display()))?;
-        eprintln!("csv:  {}", csv_path.display());
-    }
-
     // 3. Output path. Default to PNG — the bundled DejaVu Sans
     //    font (registered by `register_bundled_font`) makes the
     //    bitmap backend hermetic, no system fonts required.
@@ -2948,119 +3083,54 @@ fn render_one(opts: PlotMetricsOpts) -> Result<(), String> {
         dir.join(format!("plot_{safe_metric}_over_{safe_x}.png"))
     });
 
-    // Secondary-axis pipeline (SRD-65). Each declared y2/y3/y4
-    // axis runs the same query→bucket→aggregate shape as the
-    // primary, with its own auto-detected series-discriminator
-    // labels (so y2's `by(limit)` doesn't get partitioned on y1's
-    // `profile`). The renderer iterates over the resolved bundle
-    // — no per-axis branches.
-    let mut secondary_resolved: Vec<ResolvedSecondaryAxis> = Vec::new();
-    for axis in &opts.secondary_axes {
-        let q = match axis.query.as_deref() {
-            Some(q) => q,
-            None => continue, // shouldn't happen post-validate, but safe
-        };
-        let rows2 = rows_via_metricsql(&query_db, q, opts.execution_selection).map_err(|e| {
-            format!(
-                "{} metricsql failed against '{}': {e}",
-                axis.name,
-                query_db.display()
-            )
-        })?;
-        eprintln!(
-            "plot: {} query against '{}': `{q}` → {} row(s)",
-            axis.name,
-            query_db.display(),
-            rows2.len()
-        );
-        // Empty-result handling: instead of failing the whole
-        // plot when one secondary axis has no rows yet, mark
-        // the axis as "pending" and continue. The renderer
-        // skips drawing for pending axes but emits a placeholder
-        // legend entry with a `(pending)` suffix so the operator
-        // sees the axis exists and is waiting on data. This is
-        // the right behaviour for live plotting against an
-        // ongoing run where some phases haven't started yet.
-        if rows2.is_empty() {
-            eprintln!("plot: {} → no data yet — marking pending", axis.name,);
-            secondary_resolved.push(ResolvedSecondaryAxis {
-                name: axis.name.clone(),
-                cfg: axis.clone(),
-                series: BTreeMap::new(),
-                ticks: Vec::new(),
-                pending: true,
-            });
-            continue;
+    // Every y query after the first (SRD-65, SRD-116 §5): each
+    // declared y2/y3/y4 axis, then each further query on an axis.
+    // Each has its own series-discriminator labels, so y2's
+    // `by(limit)` isn't partitioned on y1's `profile`. The renderer
+    // iterates over the resolved bundle — no per-axis branches.
+    let mut secondary_resolved = further::resolve(
+        &further::XSource {
+            db: &query_db,
+            x_label,
+            opts: &opts,
+            reference,
+        },
+        &mut x_categories,
+    )?;
+
+    // Every query is read, so the x axis is known: numeric, or the
+    // categories in their order (SRD-116 §5). What is written for the
+    // other kind of axis is refused here, before anything is drawn.
+    let placed = x_categories.map(|found| found.finish(opts.x_order.as_deref()));
+    categories::check_axis(&opts, placed.as_ref(), x_label)?;
+    let mut aggregated = aggregated;
+    if let Some(placed) = placed.as_ref() {
+        placed.place(&mut aggregated, x_label);
+        for axis in secondary_resolved.iter_mut() {
+            placed.place(&mut axis.series, x_label);
         }
-        let axis_series_labels: Vec<String> =
-            // "*" (wildcard) or no labels both mean auto-detect.
-            if opts.series_labels.is_empty() || opts.series_labels.iter().any(|s| s == "*") {
-                auto_detect_series_labels(&rows2, x_label)
-            } else {
-                opts.series_labels.clone()
-            };
-        let buckets = bucket_rows(&rows2, x_label, &axis_series_labels);
-        if buckets.is_empty() {
-            // Same pending-axis treatment for the
-            // rows-matched-but-no-(x,value)-pairs case.
-            eprintln!(
-                "plot: {} rows matched but none yielded a usable \
-                 ({x_label}, value) pair — marking pending",
-                axis.name,
-            );
-            secondary_resolved.push(ResolvedSecondaryAxis {
-                name: axis.name.clone(),
-                cfg: axis.clone(),
-                series: BTreeMap::new(),
-                ticks: Vec::new(),
-                pending: true,
-            });
-            continue;
-        }
-        let axis_bucket_labels = collect_bucket_labels(&rows2, x_label, &axis_series_labels);
-        let series: BTreeMap<String, Vec<PlotPoint>> = buckets
-            .iter()
-            .map(|(sname, by_x)| {
-                let labels_for_series = axis_bucket_labels.get(sname);
-                let mut points: Vec<PlotPoint> = by_x
-                    .iter()
-                    .map(|(xk, ys)| PlotPoint {
-                        x: xk.0,
-                        y: aggregate(&opts.agg, ys),
-                        count: ys.len(),
-                        labels: labels_for_series
-                            .and_then(|m| m.get(xk))
-                            .cloned()
-                            .unwrap_or_default(),
-                    })
-                    .collect();
-                points.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
-                (sname.clone(), points)
-            })
-            .collect();
-        let total_pts: usize = series.values().map(|v| v.len()).sum();
-        eprintln!(
-            "plot: {} → {} series, {} point(s)",
-            axis.name,
-            series.len(),
-            total_pts
-        );
-        let ticks = resolve_tick_spec(
-            &axis.ticks,
-            &TickSource::Rows {
-                rows: &rows2,
-                x_label,
-            },
-            &query_db,
-            TickAxis::YValue,
-        )?;
-        secondary_resolved.push(ResolvedSecondaryAxis {
-            name: axis.name.clone(),
-            cfg: axis.clone(),
-            series,
-            ticks,
-            pending: false,
-        });
+    }
+    let x_names: &[String] = placed.as_ref().map_or(&[], |p| p.names.as_slice());
+
+    // --verbose: dump the aggregation table to stderr. This and the
+    // CSV hold the values as stored; an axis unit is the figure's.
+    if opts.verbose {
+        emit_verbose_table(&aggregated, x_label, &series_labels, &opts.agg, x_names);
+    }
+
+    // --csv-also: write the same data as CSV.
+    if let Some(csv_path) = opts.csv_also.as_ref() {
+        write_csv(
+            csv_path,
+            &aggregated,
+            x_label,
+            &series_labels,
+            metric,
+            &opts.agg,
+            x_names,
+        )
+        .map_err(|e| format!("failed to write CSV '{}': {e}", csv_path.display()))?;
+        eprintln!("csv:  {}", csv_path.display());
     }
 
     // Resolve tick specs for the primary axes (X and Y1).
@@ -3084,67 +3154,107 @@ fn render_one(opts: PlotMetricsOpts) -> Result<(), String> {
             x_label,
         }
     };
-    let x_ticks_resolved = resolve_tick_spec(
-        &opts.x_ticks,
-        &primary_tick_source,
-        &query_db,
-        TickAxis::XLabel,
+    let mut x_ticks_resolved =
+        resolve_tick_spec(&opts.x_ticks, &primary_tick_source, read, TickAxis::XLabel)?;
+    let mut y_ticks_resolved =
+        resolve_tick_spec(&opts.y_ticks, &primary_tick_source, read, TickAxis::YValue)?;
+
+    // Axis units (SRD-116 §5): every axis that declares one is
+    // converted here, once the series and the ticks read from them
+    // are known, so the renderer draws displayed values and nothing
+    // after this point holds a stored one.
+    axis_unit::apply(
+        &mut opts,
+        &mut aggregated,
+        &mut secondary_resolved,
+        &mut x_ticks_resolved,
+        &mut y_ticks_resolved,
+        placed.is_some(),
     )?;
-    let y_ticks_resolved = resolve_tick_spec(
-        &opts.y_ticks,
-        &primary_tick_source,
-        &query_db,
-        TickAxis::YValue,
-    )?;
 
-    // 4. Render.
-    render_plot(
-        &aggregated,
-        &secondary_resolved,
-        &opts,
-        x_label,
-        metric,
-        &out_path,
-        &x_ticks_resolved,
-        &y_ticks_resolved,
-        &series_labels,
-    )
-    .map_err(|e| format!("render failed: {e}"))?;
+    // 4. Render: the image in the session directory, the chart of the
+    // HTML document, or both.
+    if to_session {
+        render_plot(
+            &aggregated,
+            &secondary_resolved,
+            &opts,
+            x_label,
+            metric,
+            Drawing::File(&out_path),
+            &x_ticks_resolved,
+            &y_ticks_resolved,
+            &series_labels,
+            x_names,
+        )
+        .map_err(|e| format!("render failed: {e}"))?;
 
-    let total_points: usize = aggregated.values().map(|v| v.len()).sum();
-    let series_count = aggregated.len();
-    eprintln!(
-        "plot: {} ({} series, {} points)",
-        out_path.display(),
-        series_count,
-        total_points
-    );
+        let total_points: usize = aggregated.values().map(|v| v.len()).sum();
+        let series_count = aggregated.len();
+        eprintln!(
+            "plot: {} ({} series, {} points)",
+            out_path.display(),
+            series_count,
+            total_points
+        );
+    }
 
-    // Upsert into the framing markdown report (default
-    // `<db_dir>/summary.md`) unless `--no-report` /
-    // `--report=skip` was passed. The anchor uses the plot's
-    // file stem so `nmbrs report plot --name X` and a re-run of the
-    // same name update the same section in place.
-    if !opts.report_disabled {
-        let report_path = opts.report.clone().unwrap_or_else(|| {
-            let dir = db_path
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| PathBuf::from("."));
-            dir.join("summary.md")
-        });
-        let stem = out_path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "plot".into());
-        let anchor_name = stem.strip_prefix("plot_").unwrap_or(&stem).to_string();
+    // The plot's section: in the framing markdown report (default
+    // `<db_dir>/summary.md`), and in that file's HTML document. The
+    // anchor uses the plot's file stem so `nmbrs report plot --name X`
+    // and a re-run of the same name update the same section in place.
+    let report_path = opts.report.clone().unwrap_or_else(|| {
+        let dir = db_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        dir.join("summary.md")
+    });
+    let stem = out_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "plot".into());
+    let anchor_name = stem.strip_prefix("plot_").unwrap_or(&stem).to_string();
+    let label = opts
+        .label
+        .clone()
+        .unwrap_or_else(|| prettify_name(&anchor_name));
+    let heading_display =
+        crate::report::section_heading(opts.headings, &label, "plot", opts.figure_num);
+
+    if to_html {
+        // Drawn again, as a vector, in the palette that has a step for
+        // each theme.
+        let own_palette = opts
+            .palette
+            .replace(crate::palette::LIGHT_DARK_NAME.to_string());
+        let mut svg = String::new();
+        let drawn = render_plot(
+            &aggregated,
+            &secondary_resolved,
+            &opts,
+            x_label,
+            metric,
+            Drawing::Inline(&mut svg),
+            &x_ticks_resolved,
+            &y_ticks_resolved,
+            &series_labels,
+            x_names,
+        );
+        opts.palette = own_palette;
+        let marks = drawn.map_err(|e| format!("render failed: {e}"))?;
+        crate::report_html::section(
+            &report_path,
+            &anchor_name,
+            &heading_display,
+            crate::report_html::chart(&svg, &marks, &label, x_label),
+        );
+    }
+
+    // Upsert into the markdown report unless `--no-report` /
+    // `--report=skip` was passed.
+    if to_session && !opts.report_disabled {
         let body = crate::report::image_section_body(&report_path, &out_path);
-        let label = opts
-            .label
-            .clone()
-            .unwrap_or_else(|| crate::report::prettify_name(&anchor_name));
-        let heading_display =
-            crate::report::section_heading(opts.headings, &label, "plot", opts.figure_num);
         match crate::report::write_named_section(
             &report_path,
             &anchor_name,
@@ -3250,7 +3360,7 @@ fn run_stored(stored: StoredArgs) {
     // Source the spec list: `workload=<path>` wins (use the
     // workload's `plot:` block); otherwise use the metrics
     // db's `session_metadata` table.
-    let stored_specs: Vec<(String, String)> =
+    let stored_specs: Vec<crate::report_cmd::NamedPlot> =
         match load_plot_specs(stored.workload.as_deref(), Some(&db_path)) {
             Ok(specs) => specs,
             Err(e) => {
@@ -3282,21 +3392,21 @@ fn run_stored(stored: StoredArgs) {
         }
         std::process::exit(1);
     }
-    let to_render: Vec<(String, String)> = match stored.target {
+    let to_render: Vec<crate::report_cmd::NamedPlot> = match stored.target {
         Some(name) => {
-            let Some(spec) = stored_specs.iter().find(|(n, _)| n == &name) else {
+            let Some(at) = stored_specs.iter().position(|p| p.name == name) else {
                 eprintln!(
                     "nmbrs report plot: no stored plot named '{name}' in '{}'",
                     db_path.display()
                 );
                 eprintln!();
                 eprintln!("Available:");
-                for (n, _) in &stored_specs {
-                    eprintln!("  {n}");
+                for plot in &stored_specs {
+                    eprintln!("  {}", plot.name);
                 }
                 std::process::exit(1);
             };
-            vec![spec.clone()]
+            stored_specs.into_iter().skip(at).take(1).collect()
         }
         None => stored_specs,
     };
@@ -3313,7 +3423,19 @@ fn run_stored(stored: StoredArgs) {
         );
     }
     let mut any_failed = false;
-    for (name, spec) in to_render {
+    for plot in to_render {
+        let (name, spec) = (plot.name, plot.body);
+        // A plot that is split is one item with several renderings,
+        // which the report lays out (SRD-113).
+        if !plot.split_by.is_empty() {
+            eprintln!(
+                "nmbrs report plot '{name}': the plot is split by `{}`, one rendering for each \
+                 tuple. `nmbrs report {name}` renders them",
+                plot.split_by.join(", ")
+            );
+            any_failed = true;
+            continue;
+        }
         // Build the args we'd have used for the direct path.
         let mut child_args: Vec<String> = vec![spec.clone()];
         // db override
@@ -3342,13 +3464,18 @@ fn run_stored(stored: StoredArgs) {
         // call plot_metrics_command (it'd re-enter peel mode if
         // `--name` re-appeared, but we don't add that flag), so
         // it's safe.
-        let opts = match parse_args(&child_args) {
+        let mut opts = match parse_args(&child_args) {
             Ok(o) => o,
             Err(e) => {
                 eprintln!("nmbrs report plot '{name}': {e}");
                 any_failed = true;
                 continue;
             }
+        };
+        // Its series are keyed by the views the report gave it.
+        opts.view = crate::report_views::ViewScope {
+            by: plot.view_keys,
+            only: Vec::new(),
         };
         if let Err(e) = render_one(opts) {
             eprintln!("nmbrs report plot '{name}': {e}");
@@ -3357,86 +3484,6 @@ fn run_stored(stored: StoredArgs) {
     }
     if any_failed {
         std::process::exit(1);
-    }
-}
-
-/// Result-returning sibling of [`run_stored`] used by
-/// `nmbrs report all`. Same logic, but errors bubble up
-/// instead of `process::exit`-ing.
-fn run_stored_result(stored: StoredArgs) -> Result<(), String> {
-    let db_path = stored
-        .db
-        .clone()
-        .unwrap_or_else(nmbrs_runtime::session::latest_metrics_db);
-    if !db_path.exists() {
-        return Err(format!("metrics db not found at '{}'", db_path.display()));
-    }
-    let stored_specs: Vec<(String, String)> =
-        load_plot_specs(stored.workload.as_deref(), Some(&db_path)).map_err(|e| {
-            match &stored.workload {
-                Some(path) => format!("workload '{}': {e}", path.display()),
-                None => e,
-            }
-        })?;
-    if stored_specs.is_empty() {
-        return match &stored.workload {
-            Some(path) => Err(format!(
-                "workload '{}' has no `plot:` entries",
-                path.display()
-            )),
-            None => Err(format!("'{}' has no stored named plots", db_path.display())),
-        };
-    }
-    let to_render: Vec<(String, String)> = match stored.target {
-        Some(name) => {
-            let Some(spec) = stored_specs.iter().find(|(n, _)| n == &name) else {
-                return Err(format!(
-                    "no stored plot named '{name}' in '{}'",
-                    db_path.display()
-                ));
-            };
-            vec![spec.clone()]
-        }
-        None => stored_specs,
-    };
-    let mut last_err: Option<String> = None;
-    for (name, spec) in to_render {
-        let mut child_args: Vec<String> = vec![spec.clone()];
-        child_args.push("--db".into());
-        child_args.push(db_path.to_string_lossy().into_owned());
-        // Stored-mode invocations always render to a per-name
-        // output path so the markdown anchor and PNG filename
-        // are unique per item — otherwise two plots with the
-        // same metric (e.g. `recall@10.mean over limit`) collide
-        // on `plot_recall_10.mean_over_limit.png` and the second
-        // overwrites the first in both file and section.
-        let mut output_overridden = false;
-        for a in &stored.extra {
-            if a == "--output" || a.starts_with("--output=") {
-                output_overridden = true;
-            }
-            child_args.push(a.clone());
-        }
-        if !output_overridden {
-            let out_path = derive_stored_output_path(&db_path, &name);
-            child_args.push("--output".into());
-            child_args.push(out_path.to_string_lossy().into_owned());
-        }
-        eprintln!("--- plot '{name}' ---");
-        let opts = match parse_args(&child_args) {
-            Ok(o) => o,
-            Err(e) => {
-                last_err = Some(format!("'{name}': {e}"));
-                continue;
-            }
-        };
-        if let Err(e) = render_one(opts) {
-            last_err = Some(format!("'{name}': {e}"));
-        }
-    }
-    match last_err {
-        Some(e) => Err(e),
-        None => Ok(()),
     }
 }
 
@@ -3449,7 +3496,7 @@ pub fn list_stored_plot_names(db_path: &Path) -> Vec<String> {
         return Vec::new();
     }
     load_plot_specs(None, Some(db_path))
-        .map(|s| s.into_iter().map(|(n, _)| n).collect())
+        .map(|s| s.into_iter().map(|p| p.name).collect())
         .unwrap_or_default()
 }
 
@@ -3458,7 +3505,7 @@ pub fn list_stored_plot_names(db_path: &Path) -> Vec<String> {
 /// completion is best-effort.
 pub fn list_workload_plot_names(workload_path: &Path) -> Vec<String> {
     load_plot_specs(Some(workload_path), None)
-        .map(|s| s.into_iter().map(|(n, _)| n).collect())
+        .map(|s| s.into_iter().map(|p| p.name).collect())
         .unwrap_or_default()
 }
 
@@ -3474,7 +3521,7 @@ pub fn metric_for_plot_name(
         load_plot_specs(wp, dbp)
             .ok()?
             .into_iter()
-            .find_map(|(n, s)| if n == name { Some(s) } else { None })
+            .find_map(|p| (p.name == name).then_some(p.body))
     };
     let spec = workload_path
         .and_then(|wp| find(Some(wp), None))
@@ -3547,7 +3594,7 @@ pub fn list_label_keys(db_path: &Path, metric_pattern: Option<&str>) -> Vec<Stri
     keys.into_iter().collect()
 }
 
-/// Source `(name, body)` pairs for every `plot` item — either
+/// Source every `plot` item by name — either
 /// from a workload YAML's `report:` block when `workload_path`
 /// is set, or from the metrics db's `session_metadata` table
 /// otherwise. Single chokepoint: delegates to
@@ -3558,7 +3605,7 @@ pub fn list_label_keys(db_path: &Path, metric_pattern: Option<&str>) -> Vec<Stri
 fn load_plot_specs(
     workload_path: Option<&Path>,
     db_path: Option<&Path>,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<Vec<crate::report_cmd::NamedPlot>, String> {
     crate::report_cmd::plot_body_specs(workload_path, db_path)
 }
 
@@ -3737,6 +3784,13 @@ fn parse_args(args: &[String]) -> Result<PlotMetricsOpts, String> {
                         .parse()
                         .map_err(|_| "--marker-size must be a number".to_string())?,
                 )
+            }
+            "--color" => {
+                let value = next(&mut iter, "color")?;
+                opts.color =
+                    Some(parse_hex_color_for_override(&value).ok_or_else(|| {
+                        format!("--color: `{value}` is not a color; write `#RRGGBB`")
+                    })?)
             }
             "--figure-num" => {
                 opts.figure_num = Some(
@@ -4109,137 +4163,6 @@ struct DbRow {
     labels: std::collections::HashMap<String, String>,
 }
 
-/// Evaluate a MetricsQL expression against the session db and
-/// project the resulting `Vec<Series>` into the same `DbRow`
-/// shape `query_rows` returns, so the downstream
-/// `bucket_rows` + per-cell aggregation pipeline doesn't need
-/// a separate code path. SRD-46 v2 §"Renderers consume
-/// `Vec<Series>`".
-///
-/// Each `Series` has a label set + a sequence of samples; each
-/// sample becomes one `DbRow` with the series's labels and the
-/// sample's value as `mean`. The `spec` is synthesised in
-/// PromQL-ish form (`__name__{labels...}`) for diagnostics.
-/// Evaluate `expr` against `db_path` and return the raw
-/// `Vec<Series>` from the metricsql engine, with timestamps
-/// preserved. Use this for the paired x1/y1 path where the
-/// downstream pair logic needs to align samples by their
-/// timestamps; legacy `rows_via_metricsql` is fine for paths
-/// that only need values.
-fn series_via_metricsql(
-    db_path: &Path,
-    expr: &str,
-    selection: nmbrs_metrics::queryapi::sqlite::ExecutionSelection,
-) -> Result<Vec<nmbrs_metricsql::eval::Series>, String> {
-    use nmbrs_metrics::queryapi::sqlite::SqliteDataSource;
-    use nmbrs_metricsql::eval::{EvalContext, evaluate};
-
-    // SRD-77 — the DataSource applies the execution selection (default
-    // per-instance-latest); no implicit single-`exec_id` injection.
-    let ds = SqliteDataSource::open(db_path)
-        .map_err(|e| format!("open metricsql sqlite adapter: {e}"))?
-        .with_execution_selection(selection);
-    let parsed = nmbrs_metricsql::parse(expr).map_err(|e| format!("parse metricsql: {e}"))?;
-    let (start_ms, end_ms) = match latest_sample_window(db_path) {
-        Some((s, e)) => (s, e),
-        None => return Ok(Vec::new()),
-    };
-    let ctx = EvalContext {
-        data: &ds,
-        start_ms,
-        end_ms,
-        step_ms: 60_000,
-        lookback_ms: Some(300_000),
-        query_start_ms: Some(start_ms),
-        query_end_ms: Some(end_ms),
-    };
-    evaluate(&ctx, &parsed).map_err(|e| format!("evaluate metricsql: {e}"))
-}
-
-fn rows_via_metricsql(
-    db_path: &Path,
-    expr: &str,
-    selection: nmbrs_metrics::queryapi::sqlite::ExecutionSelection,
-) -> Result<Vec<DbRow>, String> {
-    use nmbrs_metrics::queryapi::sqlite::SqliteDataSource;
-    use nmbrs_metricsql::eval::{EvalContext, evaluate};
-
-    // SRD-77 — the DataSource applies the execution selection
-    // (default per-instance-latest); no single-`exec_id` injection.
-    let ds = SqliteDataSource::open(db_path)
-        .map_err(|e| format!("open metricsql sqlite adapter: {e}"))?
-        .with_execution_selection(selection);
-    let parsed = nmbrs_metricsql::parse(expr).map_err(|e| format!("parse metricsql: {e}"))?;
-    // Anchor at the latest sample timestamp in the db so the
-    // instant query picks up the freshest values. Lookback
-    // covers cadence skew (counters and summaries land within
-    // ~ms of each other but not always at the exact same
-    // timestamp).
-    let (start_ms, end_ms) = match latest_sample_window(db_path) {
-        Some((s, e)) => (s, e),
-        None => return Ok(Vec::new()),
-    };
-    let ctx = EvalContext {
-        data: &ds,
-        start_ms,
-        end_ms,
-        step_ms: 60_000,
-        lookback_ms: Some(300_000),
-        query_start_ms: Some(start_ms),
-        query_end_ms: Some(end_ms),
-    };
-    let series = evaluate(&ctx, &parsed).map_err(|e| format!("evaluate metricsql: {e}"))?;
-    let mut rows: Vec<DbRow> = Vec::new();
-    for s in series {
-        let labels: std::collections::HashMap<String, String> = s
-            .labels
-            .iter()
-            .filter(|(k, _)| k != "__name__")
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let name = s
-            .labels
-            .iter()
-            .find(|(k, _)| k == "__name__")
-            .map(|(_, v)| v.clone())
-            .unwrap_or_else(|| "result".into());
-        let label_pairs: Vec<String> = labels.iter().map(|(k, v)| format!("{k}=\"{v}\"")).collect();
-        let spec = if label_pairs.is_empty() {
-            name.clone()
-        } else {
-            format!("{name}{{{}}}", label_pairs.join(","))
-        };
-        for sample in s.samples {
-            rows.push(DbRow {
-                spec: spec.clone(),
-                mean: Some(sample.value),
-                labels: labels.clone(),
-            });
-        }
-    }
-    Ok(rows)
-}
-
-/// Find the time window for an instant query: anchor at the
-/// latest sample timestamp in the db, with a wide enough
-/// reach to pull historical samples. `None` when the db has
-/// no samples.
-fn latest_sample_window(db_path: &Path) -> Option<(i64, i64)> {
-    let conn = rusqlite::Connection::open(db_path).ok()?;
-    let (min_ts, max_ts): (i64, i64) = conn
-        .query_row(
-            "SELECT COALESCE(MIN(timestamp_ms), 0), COALESCE(MAX(timestamp_ms), 0) \
-         FROM sample_value",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .ok()?;
-    if max_ts == 0 {
-        return None;
-    }
-    Some((min_ts, max_ts))
-}
-
 /// Pull every row whose metric family matches `metric_pattern`
 /// and whose labels include every `filter` k=v pair. The metric
 /// pattern matches a leading prefix on the spec — i.e. `metric_pattern`
@@ -4389,7 +4312,7 @@ impl Ord for F64Key {
 /// `k=10, optimize_for=RECALL`.
 /// Paired x/y coordinate join.
 ///
-/// Evaluates both `x_query` and `y_query` against `db_path`,
+/// Evaluates both `x_query` and `y_query` against what `read` reads,
 /// then for each label tuple appearing in BOTH:
 ///
 /// 1. Inner-joins samples by timestamp — only timestamps
@@ -4409,13 +4332,14 @@ impl Ord for F64Key {
 /// it's the per-tuple sample count, for `None` it's
 /// always 1 (each sample is its own point).
 fn pair_xy_coordinates(
-    db_path: &Path,
+    read: reading::Reading<'_>,
     x_query: &str,
     y_query: &str,
+    axis: &str,
     series_labels: &[String],
     reduce: ReduceOp,
-    selection: nmbrs_metrics::queryapi::sqlite::ExecutionSelection,
 ) -> Result<BTreeMap<String, Vec<PlotPoint>>, String> {
+    let db_path = read.db;
     use std::collections::HashMap;
     type LabelKey = Vec<(String, String)>;
     fn key_for(labels: &[(String, String)]) -> LabelKey {
@@ -4428,24 +4352,25 @@ fn pair_xy_coordinates(
         k
     }
 
-    let x_series = series_via_metricsql(db_path, x_query, selection)?;
-    let y_series = series_via_metricsql(db_path, y_query, selection)?;
+    let x_series = read.series(x_query)?;
+    let y_series = read.series(y_query)?;
     eprintln!(
         "plot: x1 query against '{}': `{x_query}` → {} series",
         db_path.display(),
         x_series.len()
     );
     eprintln!(
-        "plot: y1 query against '{}': `{y_query}` → {} series",
+        "plot: {axis} query against '{}': `{y_query}` → {} series",
         db_path.display(),
         y_series.len()
     );
 
     // Cadence-tolerance bucket for the timestamp join.
-    // Counters and summaries from the cadence reporter land
-    // within ~ms of each tick boundary but not at the exact
-    // same timestamp (see SqliteAdapter eval comment at
-    // `latest_sample_window`). Bucketing both sides to the
+    // Counters and summaries a cadence reporter wrote through
+    // release 0.16.0 land within ~ms of each tick boundary but
+    // not at the exact same timestamp; later sessions stamp a
+    // window's samples at one instant (SRD-40a §2.4), and the
+    // older ones are still read. Bucketing both sides to the
     // nearest `TICK_BUCKET_MS` makes them join within a
     // cadence tick while keeping cross-tick samples distinct.
     // Cadence is 30s in production; 1000ms tolerance is
@@ -4472,7 +4397,7 @@ fn pair_xy_coordinates(
     }
     if y_series.is_empty() {
         return Err(format!(
-            "{PLOT_NO_DATA_PREFIX}y1 query produced no series in '{}': `{y_query}`",
+            "{PLOT_NO_DATA_PREFIX}{axis} query produced no series in '{}': `{y_query}`",
             db_path.display(),
         ));
     }
@@ -4584,6 +4509,32 @@ fn pair_xy_coordinates(
             entry.push(p);
         }
         paired_tuples += 1;
+    }
+
+    // Nothing paired because the two sides are grouped differently:
+    // no later sample will pair them, so it is the plot that is
+    // wrong, not the data that is late (SRD-116 §5).
+    if out.is_empty() {
+        let keys_of = |tuples: &mut dyn Iterator<Item = &LabelKey>| -> Vec<String> {
+            let mut keys: Vec<String> = tuples
+                .flat_map(|t| t.iter().map(|(k, _)| k.clone()))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            keys.sort();
+            keys
+        };
+        let x_keys = keys_of(&mut x_by_tuple.keys());
+        let y_tuples: Vec<LabelKey> = y_series.iter().map(|s| key_for(&s.labels)).collect();
+        let y_keys = keys_of(&mut y_tuples.iter());
+        if x_keys != y_keys {
+            return Err(format!(
+                "{axis} pairs with no x1 series: x1's series carry the labels [{}] and {axis}'s \
+                 carry [{}]. Group both queries by the same labels.",
+                x_keys.join(", "),
+                y_keys.join(", "),
+            ));
+        }
     }
 
     let x_tuples: std::collections::HashSet<LabelKey> = x_by_tuple.keys().cloned().collect();
@@ -4842,6 +4793,8 @@ struct RenderedAxis<'a> {
     /// appended (the operator is taking full ownership of
     /// the label, including any axis disambiguation).
     legend_format: Option<&'a str>,
+    /// The unit the axis is displayed in, as its title shows it.
+    unit: Option<&'a str>,
     /// `true` when no data has been produced yet for this
     /// axis. Pending axes are not drawn but still emit a
     /// placeholder legend entry suffixed `(pending)` so
@@ -4855,6 +4808,9 @@ struct RenderedAxis<'a> {
     /// fallback). See SRD-65 followups for full
     /// rail-rendering of axes 3+ on the right.
     side: &'a str,
+    /// Whether this is an axis of its own, or a further query drawn
+    /// on an axis already in the list (SRD-116 §5).
+    joined: further::Joined,
 }
 
 /// A figure's output format, from its file extension: exactly `.svg`
@@ -4893,12 +4849,14 @@ fn render_plot(
     opts: &PlotMetricsOpts,
     x_label: &str,
     metric: &str,
-    out_path: &Path,
+    out: Drawing<'_>,
     x_ticks: &[f64],
     y_ticks: &[f64],
     series_labels: &[String],
-) -> Result<(), String> {
-    if let Some(parent) = out_path.parent()
+    x_names: &[String],
+) -> Result<Vec<Mark>, String> {
+    if let Drawing::File(out_path) = &out
+        && let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
     {
@@ -4944,6 +4902,42 @@ fn render_plot(
     // THEN we apply per-axis padding/scale resolution.
     let mut sec_extents: Vec<(f64, f64)> = Vec::with_capacity(secondary.len());
     for axis in secondary {
+        // A further query on an axis widens that axis's extent and
+        // has none of its own (SRD-116 §5). It follows the axes in
+        // the list, so the axis it joins is already measured.
+        if axis.joined != further::Joined::No {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for p in axis.series.values().flatten() {
+                if p.x.is_finite() {
+                    x_min = x_min.min(p.x);
+                    x_max = x_max.max(p.x);
+                }
+                if p.y.is_finite() {
+                    lo = lo.min(p.y);
+                    hi = hi.max(p.y);
+                }
+            }
+            if lo.is_finite() && hi.is_finite() {
+                match axis.joined {
+                    further::Joined::Primary => {
+                        y_min = y_min.min(lo);
+                        y_max = y_max.max(hi);
+                    }
+                    further::Joined::Secondary(owner) => {
+                        let (a, b) = sec_extents[owner];
+                        sec_extents[owner] = if secondary[owner].pending {
+                            (lo, hi)
+                        } else {
+                            (a.min(lo), b.max(hi))
+                        };
+                    }
+                    further::Joined::No => {}
+                }
+            }
+            sec_extents.push((0.0, 1.0));
+            continue;
+        }
         // Pending axes (no data yet) get a placeholder
         // extent. They aren't drawn, so the range value is
         // never actually rendered — but downstream code
@@ -4985,6 +4979,26 @@ fn render_plot(
         sec_extents.push((a_min, a_max));
     }
 
+    // Bars stand on zero (SRD-116 §5), so every axis that draws them
+    // shows it.
+    let bars = opts.kind == categories::PlotKind::Bar;
+    if bars {
+        y_min = y_min.min(0.0);
+        y_max = y_max.max(0.0);
+        for (extent, axis) in sec_extents.iter_mut().zip(secondary) {
+            if axis.joined == further::Joined::No && !axis.pending {
+                *extent = (extent.0.min(0.0), extent.1.max(0.0));
+            }
+        }
+    }
+    // A categorical axis's ticks are its categories, one to a place.
+    let category_ticks: Vec<f64> = (0..x_names.len()).map(|place| place as f64).collect();
+    let x_ticks: &[f64] = if x_names.is_empty() {
+        x_ticks
+    } else {
+        &category_ticks
+    };
+
     // Resolve log/linear scale ahead of range computation so
     // padding can be axis-appropriate. Linear axes get
     // additive padding (`(max - min) * 5%`); log axes get
@@ -5005,14 +5019,23 @@ fn render_plot(
             user == "log"
         }
     };
-    let x_log = resolve_scale(&opts.xscale, x_ticks);
+    let x_log = x_names.is_empty() && resolve_scale(&opts.xscale, x_ticks);
     let y_log = resolve_scale(&opts.yscale, y_ticks);
+    if bars {
+        categories::refuse_log_bars("y1", y_log)?;
+        for axis in secondary.iter().filter(|a| !a.pending) {
+            categories::refuse_log_bars(&axis.name, resolve_scale(&axis.cfg.scale, &axis.ticks))?;
+        }
+    }
 
     // Padding helper closures. Reused across primary and
     // every secondary axis — no per-axis branching.
     let pad_lo = |min: f64, max: f64, log: bool| -> f64 {
         if log && min > 0.0 {
             min / 1.05
+        } else if bars && min == 0.0 {
+            // A bar stands on the axis line, not above a margin.
+            0.0
         } else {
             min - linear_axis_pad(min, max)
         }
@@ -5020,6 +5043,8 @@ fn render_plot(
     let pad_hi = |min: f64, max: f64, log: bool| -> f64 {
         if log && max > 0.0 {
             max * 1.05
+        } else if bars && max == 0.0 {
+            0.0
         } else {
             max + linear_axis_pad(min, max)
         }
@@ -5049,7 +5074,12 @@ fn render_plot(
         opts.y_max.is_some(),
     );
 
-    let x_range = x_lo..x_hi;
+    // Half a place either side of the first and last category.
+    let x_range = if x_names.is_empty() {
+        x_lo..x_hi
+    } else {
+        -0.5..(x_names.len() as f64 - 0.5)
+    };
     let y_range = y_lo..y_hi;
 
     // Per-axis range + log resolution. Mirrors the primary
@@ -5075,34 +5105,44 @@ fn render_plot(
                 axis.cfg.min.is_some(),
                 axis.cfg.max.is_some(),
             );
-            // Right-rail title resolution order:
-            //   1. Explicit `yN-label:` / `yr-label:` (axis 2) /
-            //      `--yN-label` → `axis.cfg.label`. Operator-
-            //      supplied verbatim.
-            //   2. `yN-legend:` template, IF it has no `[name]`
-            //      placeholders. A static template like
-            //      `y2-legend: "pvs"` reads naturally as both
-            //      the legend label and the axis title.
-            //   3. Synthesise from the query's leading
-            //      identifier (legacy fallback).
-            //   4. Axis name (`y2`, `y3`, …) as last resort.
-            let label = axis.cfg.label.clone().unwrap_or_else(|| {
-                if let Some(template) = axis.cfg.legend_format.as_deref()
-                    && !template.contains('[')
-                {
-                    return template.to_string();
+            // The axis's title (SRD-116 §5): the plot's own text,
+            // else its single series' legend, else the metric
+            // families it reads. Never the expression. A further
+            // query on an axis is not titled; its label names its
+            // series in the legend, by the family it reads.
+            let label = if axis.joined == further::Joined::No {
+                let mut queries: Vec<(&str, Option<&str>)> = Vec::new();
+                let mut drawn: Vec<&String> = axis.series.keys().collect();
+                if let Some(q) = axis.cfg.query.as_deref() {
+                    queries.push((q, axis.cfg.legend_format.as_deref()));
                 }
+                for other in secondary
+                    .iter()
+                    .filter(|o| o.joined == further::Joined::Secondary(i))
+                {
+                    if let Some(q) = other.cfg.query.as_deref() {
+                        queries.push((q, other.cfg.legend_format.as_deref()));
+                    }
+                    drawn.extend(other.series.keys());
+                }
+                axis_title::AxisTitle {
+                    label: axis.cfg.label.as_deref(),
+                    queries,
+                    lone_series: match drawn.as_slice() {
+                        [only] => Some(only.as_str()),
+                        _ => None,
+                    },
+                    unit: axis.cfg.unit.as_deref(),
+                    fallback: &axis.name,
+                }
+                .text()
+            } else {
                 axis.cfg
                     .query
                     .as_deref()
-                    .map(|q| {
-                        q.chars()
-                            .take_while(|c| c.is_alphanumeric() || *c == '_')
-                            .collect::<String>()
-                    })
-                    .filter(|s| !s.is_empty())
+                    .and_then(axis_title::family_title)
                     .unwrap_or_else(|| axis.name.clone())
-            });
+            };
             AxisDerived {
                 label,
                 range: lo..hi,
@@ -5110,30 +5150,49 @@ fn render_plot(
             }
         })
         .collect();
+    // A further query is drawn in its axis's range, on its side.
+    let shared = |i: usize| -> (std::ops::Range<f64>, bool) {
+        match secondary[i].joined {
+            further::Joined::No => (derived[i].range.clone(), derived[i].is_log),
+            further::Joined::Primary => (y_range.clone(), y_log),
+            further::Joined::Secondary(owner) => {
+                (derived[owner].range.clone(), derived[owner].is_log)
+            }
+        }
+    };
     let rendered_secondary: Vec<RenderedAxis<'_>> = secondary
         .iter()
         .enumerate()
         .map(|(i, axis)| RenderedAxis {
             name: &axis.name,
             label: derived[i].label.clone(),
-            range: derived[i].range.clone(),
-            is_log: derived[i].is_log,
+            range: shared(i).0,
+            is_log: shared(i).1,
             ticks: &axis.ticks,
             series: &axis.series,
             legend_format: axis.cfg.legend_format.as_deref(),
+            unit: match axis.joined {
+                further::Joined::No => axis.cfg.unit.as_deref(),
+                further::Joined::Primary => opts.y_unit.as_deref(),
+                further::Joined::Secondary(owner) => secondary[owner].cfg.unit.as_deref(),
+            },
             pending: axis.pending,
+            joined: axis.joined,
             // Effective side: explicit `yN-side:` wins;
             // otherwise fall back to the workload-level
             // `y-side:` default; otherwise project into the
             // primary coord (left). Authors who want a
             // y2-rail layout opt in via `y-side: right` (for
             // every axis) or `y2-side: right` (just one).
-            side: axis
-                .cfg
-                .side
-                .as_deref()
-                .or(opts.secondary_side_default.as_deref())
-                .unwrap_or("left"),
+            side: if axis.joined == further::Joined::Primary {
+                "left"
+            } else {
+                axis.cfg
+                    .side
+                    .as_deref()
+                    .or(opts.secondary_side_default.as_deref())
+                    .unwrap_or("left")
+            },
         })
         .collect();
 
@@ -5167,47 +5226,61 @@ fn render_plot(
             format!("{metric} vs {x_label}{filter_summary}")
         });
 
-    let x_axis = opts.xlabel.clone().unwrap_or_else(|| {
-        // Paired-coordinate mode threads a placeholder x_label;
-        // the honest default axis title is the X QUERY's metric
-        // name — the placeholder must never reach the render.
-        if x_label == "__x_value__" {
-            opts.x_query
-                .as_deref()
-                .and_then(metric_name_from_query)
-                .unwrap_or_else(|| "x".to_string())
+    // Axis titles (SRD-116 §5): never an expression, and never the
+    // placeholder a paired plot threads through as its x label.
+    let x_axis = axis_title::AxisTitle {
+        label: opts.xlabel.as_deref(),
+        queries: opts
+            .x_query
+            .as_deref()
+            .map(|q| (q, None))
+            .into_iter()
+            .collect(),
+        lone_series: None,
+        unit: opts.x_unit.as_deref(),
+        fallback: if x_label == "__x_value__" {
+            "x"
         } else {
-            x_label.to_string()
+            x_label
+        },
+    }
+    .text();
+    let y_axis = {
+        let mut queries: Vec<(&str, Option<&str>)> = Vec::new();
+        let mut drawn: Vec<&String> = series.keys().collect();
+        if let Some(q) = opts.query.as_deref() {
+            queries.push((q, opts.y_legend_format.as_deref()));
         }
-    });
-    // Y-axis (left) title resolution order:
-    //   1. Explicit `yl-label:` / `y-label:` / `--ylabel`
-    //      → `opts.ylabel`. Operator-supplied verbatim.
-    //   2. `y-legend:` / `y1-legend:` template, IF it has
-    //      no `[name]` placeholders. A static template like
-    //      `y-legend: "oracle recall"` reads naturally as
-    //      both the legend label and the axis title; a
-    //      template with placeholders (`oracle [profile]`)
-    //      is per-series and not appropriate as an axis
-    //      title.
-    //   3. The metric name (`metric` arg to render_plot) —
-    //      legacy fallback.
-    let y_axis = opts
-        .ylabel
-        .clone()
-        .or_else(|| {
-            opts.y_legend_format
-                .as_deref()
-                .filter(|t| !t.contains('['))
-                .map(|t| t.to_string())
-        })
-        .unwrap_or_else(|| metric.to_string());
+        for other in secondary
+            .iter()
+            .filter(|o| o.joined == further::Joined::Primary)
+        {
+            if let Some(q) = other.cfg.query.as_deref() {
+                queries.push((q, other.cfg.legend_format.as_deref()));
+            }
+            drawn.extend(other.series.keys());
+        }
+        axis_title::AxisTitle {
+            label: opts.ylabel.as_deref(),
+            queries,
+            lone_series: match drawn.as_slice() {
+                [only] => Some(only.as_str()),
+                _ => None,
+            },
+            unit: opts.y_unit.as_deref(),
+            fallback: metric,
+        }
+        .text()
+    };
 
     // Pick the backend by output extension. SVG is the default
     // hermetic path; PNG goes through the bitmap backend (which
     // needs system fonts to render text labels — fails fast with
     // a clear error if they're missing).
-    let is_svg = figure_is_svg(out_path)?;
+    let is_svg = match &out {
+        Drawing::File(out_path) => figure_is_svg(out_path)?,
+        Drawing::Inline(_) => true,
+    };
 
     let legend_spec = parse_legend_spec(opts.legend.as_deref())?;
     let legend_explicit = opts.legend.is_some();
@@ -5279,74 +5352,78 @@ fn render_plot(
     let render_w = ((opts.width as f32 * scale).round() as u32).max(1);
     let render_h = ((opts.height as f32 * scale).round() as u32).max(1);
 
-    if is_svg {
-        let root = SVGBackend::new(out_path, (render_w, render_h)).into_drawing_area();
-        draw_chart(
-            &root,
-            series,
-            &rendered_secondary,
-            &title,
-            &x_axis,
-            &y_axis,
-            x_range,
-            y_range,
-            metric,
-            opts.palette.as_deref(),
-            opts.line.as_deref(),
-            opts.line_width,
-            opts.marker.as_deref(),
-            opts.marker_size,
-            opts.color_label.as_deref(),
-            opts.shape_label.as_deref(),
-            legend_spec,
-            legend_explicit,
-            &opts.series_overrides,
-            x_log,
-            y_log,
-            x_ticks,
-            y_ticks,
-            opts.y_legend_format.as_deref(),
-            opts.datapoints_mode,
-            opts.point_label1.as_ref(),
-            series_labels,
-            element_scale,
-        )?;
-        root.present().map_err(|e| format!("present: {e}"))?;
-    } else {
-        let root = BitMapBackend::new(out_path, (render_w, render_h)).into_drawing_area();
-        draw_chart(
-            &root,
-            series,
-            &rendered_secondary,
-            &title,
-            &x_axis,
-            &y_axis,
-            x_range,
-            y_range,
-            metric,
-            opts.palette.as_deref(),
-            opts.line.as_deref(),
-            opts.line_width,
-            opts.marker.as_deref(),
-            opts.marker_size,
-            opts.color_label.as_deref(),
-            opts.shape_label.as_deref(),
-            legend_spec,
-            legend_explicit,
-            &opts.series_overrides,
-            x_log,
-            y_log,
-            x_ticks,
-            y_ticks,
-            opts.y_legend_format.as_deref(),
-            opts.datapoints_mode,
-            opts.point_label1.as_ref(),
-            series_labels,
-            element_scale,
-        )?;
-        root.present().map_err(|e| format!("present: {e}"))?;
+    // An image stands alone and carries its title. A chart in a
+    // document is under a heading that says the same words.
+    let title_drawn: &str = match &out {
+        Drawing::File(_) => &title,
+        Drawing::Inline(_) => "",
+    };
+    // One drawing, on whichever backend the destination takes.
+    macro_rules! draw {
+        ($root:expr) => {{
+            let root = $root;
+            let marks = draw_chart(
+                &root,
+                series,
+                &rendered_secondary,
+                title_drawn,
+                &x_axis,
+                &y_axis,
+                x_range,
+                y_range,
+                metric,
+                opts.palette.as_deref(),
+                opts.line.as_deref(),
+                opts.line_width,
+                opts.marker.as_deref(),
+                opts.marker_size,
+                opts.color_label.as_deref(),
+                opts.shape_label.as_deref(),
+                legend_spec,
+                legend_explicit,
+                &opts.series_overrides,
+                x_log,
+                y_log,
+                x_ticks,
+                y_ticks,
+                opts.y_legend_format.as_deref(),
+                opts.datapoints_mode,
+                opts.point_label1.as_ref(),
+                series_labels,
+                categories::XShape {
+                    categories: x_names,
+                    kind: opts.kind,
+                },
+                opts.color,
+                element_scale,
+            )?;
+            root.present().map_err(|e| format!("present: {e}"))?;
+            marks
+        }};
     }
-    Ok(())
+    let size = (render_w, render_h);
+    let marks = match out {
+        Drawing::Inline(text) => draw!(SVGBackend::with_string(text, size).into_drawing_area()),
+        Drawing::File(out_path) => {
+            let marks = if is_svg {
+                draw!(SVGBackend::new(out_path, size).into_drawing_area())
+            } else {
+                draw!(BitMapBackend::new(out_path, size).into_drawing_area())
+            };
+            nmbrs_runtime::report_manifest::wrote_artifact(out_path);
+            marks
+        }
+    };
+    Ok(marks)
+}
+
+/// Where a plot is drawn.
+enum Drawing<'a> {
+    /// An image file: SVG or PNG, by its extension.
+    File(&'a Path),
+    /// An `<svg>` element, written into the string: the chart of an
+    /// HTML document (SRD-116 §7).
+    Inline(&'a mut String),
 }
 
 /// Resolved legend placement. `Suppressed` = `--legend none`.
@@ -5653,9 +5730,10 @@ impl<'a> TickSource<'a> {
 fn resolve_tick_spec(
     spec: &TickSpec,
     source: &TickSource<'_>,
-    query_db: &Path,
+    read: reading::Reading<'_>,
     axis: TickAxis,
 ) -> Result<Vec<f64>, String> {
+    let query_db = read.db;
     match spec {
         TickSpec::None => Ok(Vec::new()),
         TickSpec::Literal(v) => {
@@ -5673,17 +5751,15 @@ fn resolve_tick_spec(
         TickSpec::Query(expr) => {
             // Tick values define an axis range; use the default
             // per-instance-latest selection.
-            let rows = rows_via_metricsql(
-                query_db,
-                expr,
-                nmbrs_metrics::queryapi::sqlite::ExecutionSelection::LatestPerInstance,
-            )
-            .map_err(|e| {
-                format!(
-                    "tick metricsql `{expr}` against '{}': {e}",
-                    query_db.display()
-                )
-            })?;
+            let rows = read
+                .selecting(nmbrs_metrics::queryapi::sqlite::ExecutionSelection::LatestPerInstance)
+                .rows(expr)
+                .map_err(|e| {
+                    format!(
+                        "tick metricsql `{expr}` against '{}': {e}",
+                        query_db.display()
+                    )
+                })?;
             // For `Query` specs the source is the explicit
             // metricsql result; reuse the Rows extractor with
             // a transient TickSource.
@@ -6082,6 +6158,10 @@ fn draw_chart<DB>(
     datapoints_mode: DatapointsMode,
     point_label: Option<&PointLabelSpec>,
     series_labels: &[String],
+    // What the x axis is: its categories, and whether bars stand on them.
+    shape: categories::XShape<'_>,
+    // One color for every series, in place of the palette's.
+    plot_color: Option<plotters::style::RGBColor>,
     // `scale` — combined `scale * style_scale` multiplier applied
     // to every absolute-pixel value drawn by this chart (font
     // sizes, margins, axis areas, stroke widths, marker radii).
@@ -6093,12 +6173,15 @@ fn draw_chart<DB>(
     //   * `style-scale` — element-relative size (elements × style_scale)
     // `1.0` is the identity (legacy behaviour).
     scale: f32,
-) -> Result<(), String>
+) -> Result<Vec<Mark>, String>
 where
     DB: DrawingBackend,
     DB::ErrorType: 'static,
 {
     root.fill(&WHITE).map_err(|e| format!("fill: {e}"))?;
+    // Every point drawn, with where it is in the image: what an HTML
+    // document puts a target over (SRD-116 §7).
+    let mut marks: Vec<Mark> = Vec::new();
 
     // Sizing helpers — round every logical pixel value by the
     // density multiplier. Kept as closures so the call sites
@@ -6119,7 +6202,12 @@ where
     // margin is enough (legend / data labels can still
     // bleed slightly past the plot's right edge).
     let right_label_area = if secondary.iter().any(|a| a.side == "right") {
-        match secondary.len() {
+        // A further query on an axis has no rail of its own.
+        match secondary
+            .iter()
+            .filter(|a| a.joined == further::Joined::No)
+            .count()
+        {
             1 => fz(70),
             n => fz(70) + fz(30) * (n as i32 - 1),
         }
@@ -6145,8 +6233,13 @@ where
     let secondary_x = F64Axis::new(x_range_for_secondary, x_log, Vec::new());
     let secondary_y2 = F64Axis::new(sec_y_range, sec_y_log, sec_y_ticks);
 
-    let mut chart = ChartBuilder::on(root)
-        .caption(title, ("sans-serif", fz(24)))
+    let mut builder = ChartBuilder::on(root);
+    // A chart with no title of its own leaves no room for one: in an
+    // HTML document the section's heading is the title.
+    if !title.is_empty() {
+        builder.caption(title, ("sans-serif", fz(24)));
+    }
+    let mut chart = builder
         .margin(fz(20))
         .x_label_area_size(fz(50))
         .y_label_area_size(fz(70))
@@ -6155,14 +6248,46 @@ where
         .map_err(|e| format!("build chart: {e}"))?
         .set_secondary_coord(secondary_x, secondary_y2);
 
-    chart
-        .configure_mesh()
-        .x_desc(x_axis)
-        .y_desc(y_axis)
-        .label_style(("sans-serif", fz(14)))
-        .axis_desc_style(("sans-serif", fz(16)))
-        .draw()
-        .map_err(|e| format!("draw mesh: {e}"))?;
+    let bars = shape.kind == categories::PlotKind::Bar;
+    // Every series that draws bars, so each knows its share of a
+    // category's width.
+    let bar_slots = series.len()
+        + secondary
+            .iter()
+            .filter(|a| !a.pending)
+            .map(|a| a.series.len())
+            .sum::<usize>();
+    let category_name = |x: &f64| categories::x_text(*x, shape.categories);
+    // A point as a mark, when it is drawn inside the plot's area.
+    let (across, down) = chart.plotting_area().get_pixel_range();
+    let mark_of = |series: &str, p: &PlotPoint, at: (i32, i32), colour: RGBColor| -> Option<Mark> {
+        let inside =
+            (across.start..=across.end).contains(&at.0) && (down.start..=down.end).contains(&at.1);
+        (inside && p.x.is_finite() && p.y.is_finite()).then(|| Mark {
+            series: series.to_string(),
+            x: if shape.categories.is_empty() {
+                format_x(p.x)
+            } else {
+                categories::x_text(p.x, shape.categories)
+            },
+            y: format_datapoint(p.y),
+            at,
+            colour: (colour.0, colour.1, colour.2),
+        })
+    };
+    {
+        let mut mesh = chart.configure_mesh();
+        mesh.x_desc(x_axis)
+            .y_desc(y_axis)
+            .label_style(("sans-serif", fz(14)))
+            .axis_desc_style(("sans-serif", fz(16)));
+        if !shape.categories.is_empty() {
+            // The categories are the ticks (SRD-116 §5), and a grid
+            // line through each would only cross its bars or markers.
+            mesh.x_label_formatter(&category_name).disable_x_mesh();
+        }
+        mesh.draw().map_err(|e| format!("draw mesh: {e}"))?;
+    }
 
     // Only draw the right-side rail when axis 2 actually
     // lives there. With every `side` defaulting to `left`,
@@ -6252,6 +6377,7 @@ where
         let color = ov
             .and_then(|o| o.color.as_deref())
             .and_then(parse_hex_color_for_override)
+            .or(plot_color)
             .unwrap_or_else(|| {
                 crate::palette::series_color(series_palette, channel_color_idx.unwrap_or(idx))
             });
@@ -6296,7 +6422,20 @@ where
         } else {
             series_name.clone()
         };
-        let xy_pts: Vec<(f64, f64)> = points.iter().map(|p| (p.x, p.y)).collect();
+        // Where a point stands on x: its own position, or under
+        // `kind: bar` the middle of this series' bar at the category.
+        let at_x = |x: f64| -> f64 {
+            if bars {
+                let (left, right) = categories::bar_span(x, idx, bar_slots);
+                (left + right) / 2.0
+            } else {
+                x
+            }
+        };
+        let xy_pts: Vec<(f64, f64)> = points.iter().map(|p| (at_x(p.x), p.y)).collect();
+        marks.extend(points.iter().zip(&xy_pts).filter_map(|(p, at)| {
+            mark_of(&series_label_for_legend, p, chart.backend_coord(at), color)
+        }));
 
         // In channel mode (`color:`/`shape:`) the legend keys to the
         // channels (a compact entry per distinct value, drawn after
@@ -6304,6 +6443,30 @@ where
         // otherwise every one of the (potentially hundreds of) series
         // would get its own line in the box.
         let register_series_label = !channel_mode;
+
+        // `kind: bar`: one bar from zero at each category, in place
+        // of the line and its markers.
+        let (line_kind, marker_kind) = if bars {
+            let swatch = fz(12);
+            let anno = chart
+                .draw_series(points.iter().map(|p| {
+                    let (left, right) = categories::bar_span(p.x, idx, bar_slots);
+                    Rectangle::new([(left, 0.0), (right, p.y)], color.filled())
+                }))
+                .map_err(|e| format!("draw bars: {e}"))?;
+            if register_series_label {
+                anno.label(series_label_for_legend.clone())
+                    .legend(move |(x, y)| {
+                        Rectangle::new(
+                            [(x, y - swatch / 2), (x + swatch, y + swatch / 2)],
+                            color.filled(),
+                        )
+                    });
+            }
+            ("none", "none")
+        } else {
+            (line_kind, marker_kind)
+        };
 
         // Line component — solid (default), dashed, dotted (visual
         // approximation: short dashes), or none.
@@ -6492,7 +6655,7 @@ where
             chart
                 .draw_series(label_idxs.into_iter().map(|i| {
                     let p = &points[i];
-                    Text::new(format_datapoint(p.y), (p.x, p.y), style.clone())
+                    Text::new(format_datapoint(p.y), (at_x(p.x), p.y), style.clone())
                 }))
                 .map_err(|e| format!("draw datapoint labels: {e}"))?;
         }
@@ -6517,7 +6680,12 @@ where
                 .pos(Pos::new(HPos::Center, VPos::Bottom));
             let annotated: Vec<_> = points
                 .iter()
-                .map(|p| (p, format_point_label(p, spec, series_labels)))
+                .map(|p| {
+                    (
+                        p,
+                        format_point_label(p, spec, series_labels, shape.categories),
+                    )
+                })
                 .filter(|(_, txt)| !txt.is_empty())
                 .collect();
             if !annotated.is_empty() {
@@ -6525,7 +6693,7 @@ where
                     .draw_series(
                         annotated
                             .into_iter()
-                            .map(|(p, txt)| Text::new(txt, (p.x, p.y), style.clone())),
+                            .map(|(p, txt)| Text::new(txt, (at_x(p.x), p.y), style.clone())),
                     )
                     .map_err(|e| format!("draw point labels: {e}"))?;
             }
@@ -6607,9 +6775,21 @@ where
         // axes past the first means the bare `(R)` reads
         // implicitly as "first right rail", and the
         // numbered forms disambiguate the rest.
-        let suffix: String = match axis_idx {
-            0 => "(R)".to_string(),
-            n => format!("(R{})", n + 1),
+        // A further query on an axis reads as that axis does: one
+        // on axis 1 carries no suffix.
+        let suffix: String = match axis.joined {
+            further::Joined::Primary => String::new(),
+            further::Joined::Secondary(0) => "(R)".to_string(),
+            further::Joined::Secondary(n) => format!("(R{})", n + 1),
+            further::Joined::No if axis_idx == 0 => "(R)".to_string(),
+            further::Joined::No => format!("(R{})", axis_idx + 1),
+        };
+        let with_suffix = |text: &str| -> String {
+            if suffix.is_empty() {
+                text.to_string()
+            } else {
+                format!("{text} {suffix}")
+            }
         };
         // Pending axis: no series to draw, but emit a
         // single placeholder legend entry so the operator
@@ -6636,7 +6816,7 @@ where
                 let empty = std::collections::HashMap::new();
                 format!("{} (pending)", expand_legend_template(template, &empty))
             } else {
-                format!("{} {suffix} (pending)", axis.label)
+                format!("{} (pending)", with_suffix(&axis.label))
             };
             // A zero-length series with the right type so
             // `configure_series_labels` includes the entry.
@@ -6702,8 +6882,19 @@ where
         };
         // Whether projection is identity (axis 2 routed
         // right with its own range as the target).
-        let identity_projection = target_secondary && axis_idx == 0;
+        let identity_projection = match axis.joined {
+            further::Joined::Primary => true,
+            further::Joined::Secondary(owner) => target_secondary && owner == 0,
+            further::Joined::No => target_secondary && axis_idx == 0,
+        };
         let palette_offset = series_count_so_far(total_secondary_series);
+        // Whether the axis these series are read against is drawn
+        // with a title: axis 1 always is, and axis 2 is on the right.
+        let on_a_rail = match axis.joined {
+            further::Joined::Primary => true,
+            further::Joined::Secondary(owner) => owner == 0 && secondary[0].side == "right",
+            further::Joined::No => axis_idx == 0 && axis.side == "right",
+        };
         // Same natural-numeric ordering as the primary axis;
         // keeps secondary-axis legend rows aligned with
         // primary in workloads that share x-discriminants.
@@ -6720,6 +6911,7 @@ where
             let color = ov
                 .and_then(|o| o.color.as_deref())
                 .and_then(parse_hex_color_for_override)
+                .or(plot_color)
                 .unwrap_or_else(|| {
                     crate::palette::series_color(series_palette, palette_offset + i)
                 });
@@ -6727,7 +6919,10 @@ where
                 .and_then(|o| o.width)
                 .map(|w| w.max(0.0) as u32)
                 .unwrap_or(default_stroke);
-            let cascade_line = if default_line == "solid" {
+            // A further query on axis 1 is drawn as axis 1's own
+            // series are; another axis's default is dashed.
+            let cascade_line = if default_line == "solid" && axis.joined != further::Joined::Primary
+            {
                 "dashed"
             } else {
                 default_line
@@ -6749,21 +6944,56 @@ where
             let label = if let Some(template) = axis.legend_format {
                 let labels = parse_series_key_to_labels(series_name);
                 expand_legend_template(template, &labels)
-            } else if series_name.is_empty() {
-                format!("{} {suffix}", axis.label)
             } else {
-                format!("{series_name} {suffix}")
+                let text = if series_name.is_empty() {
+                    with_suffix(&axis.label)
+                } else if axis.joined == further::Joined::No {
+                    with_suffix(series_name)
+                } else {
+                    // Told from the axis's other queries by its family.
+                    with_suffix(&format!("{} {series_name}", axis.label))
+                };
+                // An axis on a rail states its unit in the rail's
+                // title, and the title of an axis nothing else names
+                // carries it already. A series drawn in another
+                // axis's range has neither, so its unit follows it
+                // here (SRD-116 §5).
+                match axis.unit {
+                    Some(unit) if !on_a_rail && !text.contains(&format!("({unit})")) => {
+                        format!("{text} ({unit})")
+                    }
+                    _ => text,
+                }
             };
             // Project values if needed. Identity case
             // (right-routed axis 2) skips the per-point
             // projection allocation. Plotters takes
             // `(f64, f64)` for series drawing, so the
             // PlotPoints are unpacked here.
-            let projected_pts: Vec<(f64, f64)> = if identity_projection {
-                points.iter().map(|p| (p.x, p.y)).collect()
-            } else {
-                points.iter().map(|p| (p.x, project(p.y))).collect()
+            let slot = palette_offset + i;
+            let at_x = |x: f64| -> f64 {
+                if bars {
+                    let (left, right) = categories::bar_span(x, slot, bar_slots);
+                    (left + right) / 2.0
+                } else {
+                    x
+                }
             };
+            let projected_pts: Vec<(f64, f64)> = if identity_projection {
+                points.iter().map(|p| (at_x(p.x), p.y)).collect()
+            } else {
+                points.iter().map(|p| (at_x(p.x), project(p.y))).collect()
+            };
+            // A mark tells the point's own value, wherever the range
+            // it is drawn in puts it.
+            marks.extend(points.iter().zip(&projected_pts).filter_map(|(p, at)| {
+                let pixel = if target_secondary {
+                    chart.borrow_secondary().backend_coord(at)
+                } else {
+                    chart.backend_coord(at)
+                };
+                mark_of(&label, p, pixel, color)
+            }));
 
             // The chart's `draw_series` and
             // `draw_secondary_series` are different methods
@@ -6782,6 +7012,35 @@ where
                     }
                 }};
             }
+            // `kind: bar`: this axis's bars stand on its own zero,
+            // wherever that falls in the range they are drawn in.
+            let (line_kind, marker_kind) = if bars {
+                let zero = if identity_projection {
+                    0.0
+                } else {
+                    project(0.0)
+                };
+                let swatch = fz(12);
+                let rects: Vec<Rectangle<(f64, f64)>> = points
+                    .iter()
+                    .zip(&projected_pts)
+                    .map(|(p, (_, y))| {
+                        let (left, right) = categories::bar_span(p.x, slot, bar_slots);
+                        Rectangle::new([(left, zero), (right, *y)], color.filled())
+                    })
+                    .collect();
+                draw_into!(rects, format!("draw {} bars", axis.name))
+                    .label(label.clone())
+                    .legend(move |(x, y)| {
+                        Rectangle::new(
+                            [(x, y - swatch / 2), (x + swatch, y + swatch / 2)],
+                            color.filled(),
+                        )
+                    });
+                ("none", "none")
+            } else {
+                (line_kind, marker_kind)
+            };
             match line_kind {
                 "none" => {}
                 "dashed" => {
@@ -6977,7 +7236,13 @@ where
                 let annotated: Vec<_> = points
                     .iter()
                     .enumerate()
-                    .map(|(i, p)| (i, p, format_point_label(p, spec, series_labels)))
+                    .map(|(i, p)| {
+                        (
+                            i,
+                            p,
+                            format_point_label(p, spec, series_labels, shape.categories),
+                        )
+                    })
                     .filter(|(_, _, txt)| !txt.is_empty())
                     .collect();
                 if !annotated.is_empty() {
@@ -7027,7 +7292,7 @@ where
             .map_err(|e| format!("draw legend: {e}"))?;
     }
 
-    Ok(())
+    Ok(marks)
 }
 
 /// Print the aggregation table to stderr — same data the
@@ -7039,6 +7304,7 @@ fn emit_verbose_table(
     x_label: &str,
     series_labels: &[String],
     agg_name: &str,
+    x_names: &[String],
 ) {
     // Header for the series tuple — joined like the values:
     // `k, optimize_for` for `["k", "optimize_for"]`. Empty when
@@ -7055,7 +7321,7 @@ fn emit_verbose_table(
             series_w = series_w.max(sname.len());
         }
         for p in pts {
-            x_w = x_w.max(format_x(p.x).len());
+            x_w = x_w.max(categories::x_text(p.x, x_names).len());
             n_w = n_w.max(format!("{}", p.count).len());
             v_w = v_w.max(format!("{:.6}", p.y).len());
         }
@@ -7078,7 +7344,11 @@ fn emit_verbose_table(
             if !series_header.is_empty() {
                 row.push_str(&format!("{:<w$}  ", sname, w = series_w));
             }
-            row.push_str(&format!("{:>w$}  ", format_x(p.x), w = x_w));
+            row.push_str(&format!(
+                "{:>w$}  ",
+                categories::x_text(p.x, x_names),
+                w = x_w
+            ));
             row.push_str(&format!("{:>w$}  ", p.count, w = n_w));
             row.push_str(&format!("{:>w$.6}", p.y, w = v_w));
             eprintln!("{row}");
@@ -7109,6 +7379,7 @@ fn write_csv(
     series_labels: &[String],
     metric: &str,
     agg_name: &str,
+    x_names: &[String],
 ) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -7122,7 +7393,12 @@ fn write_csv(
         out.push_str(&format!("{x_label},n_rows,{agg_name}({metric})\n"));
         for pts in aggregated.values() {
             for p in pts {
-                out.push_str(&format!("{},{},{:.6}\n", format_x(p.x), p.count, p.y));
+                out.push_str(&format!(
+                    "{},{},{:.6}\n",
+                    csv_escape(&categories::x_text(p.x, x_names)),
+                    p.count,
+                    p.y
+                ));
             }
         }
     } else {
@@ -7145,7 +7421,7 @@ fn write_csv(
                 out.push_str(&format!(
                     "{},{},{},{:.6}\n",
                     cells.join(","),
-                    format_x(p.x),
+                    csv_escape(&categories::x_text(p.x, x_names)),
                     p.count,
                     p.y,
                 ));
@@ -7153,6 +7429,7 @@ fn write_csv(
         }
     }
     std::fs::write(path, out).map_err(|e| format!("write csv: {e}"))?;
+    nmbrs_runtime::report_manifest::wrote_artifact(path);
     Ok(())
 }
 
@@ -7413,9 +7690,9 @@ mod tests {
         insert(2, "50", t2, 0.90);
         drop(conn);
 
-        let series =
-            series_via_metricsql(&db, "recall_mean", ExecutionSelection::LatestPerInstance)
-                .expect("series_via_metricsql");
+        let series = reading::Reading::session(&db, ExecutionSelection::LatestPerInstance)
+            .series("recall_mean")
+            .expect("the query evaluates");
         let limits: std::collections::BTreeSet<String> = series
             .iter()
             .flat_map(|s| {
@@ -7523,12 +7800,12 @@ mod tests {
         drop(conn);
 
         let pts = pair_xy_coordinates(
-            &db,
+            reading::Reading::session(&db, ExecutionSelection::LatestPerInstance),
             "avg(cycles_total_rate{phase=\"query\"}) by (limit)",
             "avg(recall_mean{phase=\"query\"}) by (limit)",
+            "y1",
             &["limit".to_string()],
             ReduceOp::Avg,
-            ExecutionSelection::LatestPerInstance,
         )
         .expect("pair_xy_coordinates");
         let n_points: usize = pts.values().map(|v| v.len()).sum();
@@ -7567,8 +7844,8 @@ mod tests {
 
     #[test]
     fn stored_plot_path_defaults_to_per_instance_latest() {
-        // The `nmbrs report all` path: run_stored_result builds
-        // [spec, --db, --output] and calls parse_args → render_one.
+        // The `nmbrs report all` path: the report hands `plot_item`
+        // [spec, --db, --output], which calls parse_args → render_one.
         // The resulting opts MUST default to per-instance-latest so a
         // refined session's report coalesces across executions.
         use nmbrs_metrics::queryapi::sqlite::ExecutionSelection;
@@ -7638,18 +7915,18 @@ mod tests {
 
         // The reported bug: pinning to the global-latest execution
         // (3) yields nothing — exec 3 has no recall_mean.
-        let pinned_to_latest =
-            series_via_metricsql(&db, "recall_mean{exec_id=\"3\"}", ExecutionSelection::All)
-                .expect("series_via_metricsql");
+        let pinned_to_latest = reading::Reading::session(&db, ExecutionSelection::All)
+            .series("recall_mean{exec_id=\"3\"}")
+            .expect("the query evaluates");
         assert!(
             pinned_to_latest.is_empty(),
             "global-latest exec (3) has no recall_mean → empty (the reported bug)"
         );
 
         // The fix: per-instance-latest coalesces from exec 2.
-        let coalesced =
-            series_via_metricsql(&db, "recall_mean", ExecutionSelection::LatestPerInstance)
-                .expect("series_via_metricsql");
+        let coalesced = reading::Reading::session(&db, ExecutionSelection::LatestPerInstance)
+            .series("recall_mean")
+            .expect("the query evaluates");
         assert_eq!(
             coalesced.len(),
             1,
@@ -7736,12 +8013,12 @@ mod tests {
         }
 
         let pts = pair_xy_coordinates(
-            &db,
+            reading::Reading::session(&db, ExecutionSelection::LatestPerInstance),
             "avg(cycles_total_rate{phase=\"pvs_query_sweep\"}) by (k)",
             "avg(recall_mean{phase=\"pvs_query_sweep\"}) by (k)",
+            "y1",
             &["k".to_string()],
             ReduceOp::Avg,
-            ExecutionSelection::LatestPerInstance,
         )
         .expect("pair_xy_coordinates");
         let n: usize = pts.values().map(|v| v.len()).sum();
@@ -7826,12 +8103,12 @@ mod tests {
         }
 
         let pts = pair_xy_coordinates(
-            &db,
+            reading::Reading::session(&db, ExecutionSelection::LatestPerInstance),
             "avg(cycles_total_rate{phase=\"pvs_query_sweep\"}) by (rerank_k_strategy,pruning_strategy,k,limit)",
             "avg(recall_mean{phase=\"pvs_query_sweep\"}) by (rerank_k_strategy,pruning_strategy,k,limit)",
+            "y1",
             &["rerank_k_strategy".to_string(), "pruning_strategy".to_string()],
             ReduceOp::Avg,
-            ExecutionSelection::LatestPerInstance,
         ).expect("pair_xy_coordinates");
         let n: usize = pts.values().map(|v| v.len()).sum();
         assert_eq!(
@@ -7938,10 +8215,12 @@ mod tests {
 
         // Each query yields one series per strategy combo (averaged
         // over sm), 4 total — and the non-query phase is excluded.
-        let x_series =
-            series_via_metricsql(&db, x_q, ExecutionSelection::LatestPerInstance).expect("x query");
-        let y_series =
-            series_via_metricsql(&db, y_q, ExecutionSelection::LatestPerInstance).expect("y query");
+        let x_series = reading::Reading::session(&db, ExecutionSelection::LatestPerInstance)
+            .series(x_q)
+            .expect("x query");
+        let y_series = reading::Reading::session(&db, ExecutionSelection::LatestPerInstance)
+            .series(y_q)
+            .expect("y query");
         assert_eq!(
             x_series.len(),
             4,
@@ -7968,16 +8247,16 @@ mod tests {
 
         // The paired plot must produce one point per strategy combo.
         let pts = pair_xy_coordinates(
-            &db,
+            reading::Reading::session(&db, ExecutionSelection::LatestPerInstance),
             x_q,
             y_q,
+            "y1",
             &[
                 "rerank_k_strategy".to_string(),
                 "pruning_strategy".to_string(),
                 "k".to_string(),
             ],
             ReduceOp::Avg,
-            ExecutionSelection::LatestPerInstance,
         )
         .expect("pair_xy_coordinates");
         assert_eq!(
@@ -8035,7 +8314,8 @@ mod tests {
         let y_q = "avg(recall_mean{phase=~\"pvs_query_sweep\"}) \
                    by (rerank_k_strategy,pruning_strategy,k,limit)";
         let dump = |label: &str, q: &str| -> usize {
-            let s = series_via_metricsql(&db, q, ExecutionSelection::LatestPerInstance)
+            let s = reading::Reading::session(&db, ExecutionSelection::LatestPerInstance)
+                .series(q)
                 .unwrap_or_default();
             eprintln!("{label}: `{q}` → {} series", s.len());
             for ser in s.iter().take(12) {
@@ -8048,8 +8328,9 @@ mod tests {
 
         // What dimensions does recall_mean ACTUALLY carry? (across all
         // executions, so an empty result truly means "no recall".)
-        let raw =
-            series_via_metricsql(&db, "recall_mean", ExecutionSelection::All).unwrap_or_default();
+        let raw = reading::Reading::session(&db, ExecutionSelection::All)
+            .series("recall_mean")
+            .unwrap_or_default();
         eprintln!(
             "raw recall_mean (all executions) → {} series; sample labels:",
             raw.len()
@@ -8141,6 +8422,8 @@ mod tests {
                 DatapointsMode::None,
                 None,
                 &[],
+                categories::XShape::numeric(),
+                None,
                 1.0,
             );
             assert!(res.is_ok(), "marker:auto render failed: {res:?}");
@@ -8333,6 +8616,8 @@ mod tests {
                 DatapointsMode::None,
                 None,
                 &["rerank".into(), "pruning".into()],
+                categories::XShape::numeric(),
+                None,
                 1.0,
             );
             assert!(res.is_ok(), "channel render failed: {res:?}");
@@ -8705,6 +8990,7 @@ mod tests {
             &p,
             &PointLabelSpec::Vary,
             &["phase".to_string(), "k".to_string()],
+            &[],
         );
         assert_eq!(s, "limit=100");
     }
@@ -8722,7 +9008,7 @@ mod tests {
             count: 1,
             labels,
         };
-        let s = format_point_label(&p, &PointLabelSpec::Vary, &["phase".to_string()]);
+        let s = format_point_label(&p, &PointLabelSpec::Vary, &["phase".to_string()], &[]);
         assert_eq!(s, "k=10, limit=100, model=v2");
     }
 
@@ -8740,6 +9026,7 @@ mod tests {
         let s = format_point_label(
             &p,
             &PointLabelSpec::Explicit(vec!["limit".to_string()]),
+            &[],
             &[],
         );
         // Single-label projection still includes the key
@@ -8764,6 +9051,7 @@ mod tests {
             &p,
             &PointLabelSpec::Explicit(vec!["k".to_string(), "limit".to_string()]),
             &[],
+            &[],
         );
         assert_eq!(s, "k=10, limit=200");
     }
@@ -8779,6 +9067,7 @@ mod tests {
         let s = format_point_label(
             &p,
             &PointLabelSpec::Explicit(vec!["limit".to_string()]),
+            &[],
             &[],
         );
         assert_eq!(s, "limit=(unset)");
@@ -8807,6 +9096,7 @@ mod tests {
                 "n".to_string(),
             ]),
             &[],
+            &[],
         );
         assert_eq!(s, "limit=200, x=816.500000, y=0.8718, n=24");
     }
@@ -8820,7 +9110,12 @@ mod tests {
             count: 1,
             labels: std::collections::HashMap::new(),
         };
-        let s = format_point_label(&p, &PointLabelSpec::Explicit(vec!["x".to_string()]), &[]);
+        let s = format_point_label(
+            &p,
+            &PointLabelSpec::Explicit(vec!["x".to_string()]),
+            &[],
+            &[],
+        );
         // 1234.0 has zero fractional part → integer form.
         assert_eq!(s, "x=1234");
     }

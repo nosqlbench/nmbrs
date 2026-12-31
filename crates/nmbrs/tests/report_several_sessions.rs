@@ -50,9 +50,9 @@ report:
     expected_total{dataset="small"} 90
     expected_total{dataset="large"} 120
   body: |
-    text about as "About":
+    text about label "About":
       [[ count(sum(max_over_time(cycles_total[30d])) by (dataset)) | precision=0 ]] dataset(s) are shown.
-    text named as "The dataset":
+    text named label "The dataset":
       This run used {ds}.
     table by_dataset:
       label "Cycles by dataset"
@@ -271,7 +271,7 @@ report:
       group_by: depth
       query: ran: sum(max_over_time(cycles_total[30d])) by (depth)
   rollup: |
-    file rollup.md as 'Every dataset'
+    file rollup.md label 'Every dataset'
     table rollup_cycles:
       label "Cycles, a row for each dataset"
       group_by: dataset
@@ -293,6 +293,20 @@ report:
             topk(1, max(max_over_time(cycles_total[30d])) by (dataset, depth)) by (dataset),
             "depth")) by (dataset)
         title: Depth of the longest step
+        precision: 0
+      column between:
+        query: >-
+          max(phase_started_ns{depth="9"}) by (dataset)
+          - max(phase_ended_ns{depth="3"}) by (dataset)
+        title: Between the two steps
+        unit: ms
+        precision: 0
+      column both:
+        query: >-
+          sum(phase_duration_ns) by (dataset)
+          - sum(phase_ended_ns - phase_started_ns) by (dataset)
+        title: A phase's length less its end minus its start
+        unit: ns
         precision: 0
 "#;
 
@@ -336,8 +350,22 @@ fn a_roll_up_file_is_rendered_over_sessions_whose_own_titles_differ() {
     let table = section(&rendered, "Cycles, a row for each dataset");
     // The reference holds a dataset no session ran; it draws no row.
     assert_eq!(table.len(), 4, "{rendered}");
-    assert_eq!(cells(table[2]), ["large", "120", "120", "9"], "{rendered}");
-    assert_eq!(cells(table[3]), ["small", "120", "120", "9"], "{rendered}");
+    // Each session's phase times came with it (SRD-116 §15): the
+    // second step began within a second of the first one's end, and a
+    // phase's length is its end less its start, to within what a
+    // moment counted in nanoseconds since 1970 keeps as a float.
+    for (row, dataset) in [(2, "large"), (3, "small")] {
+        let cells = cells(table[row]);
+        assert_eq!(cells[..4], [dataset, "120", "120", "9"], "{rendered}");
+        let between: f64 = cells[4].replace(',', "").parse().expect("milliseconds");
+        assert!((0.0..1000.0).contains(&between), "{rendered}");
+        let apart: f64 = cells[5].replace(',', "").parse().expect("nanoseconds");
+        assert!(apart.abs() < 1024.0, "{rendered}");
+    }
+    assert!(
+        table[0].contains("Between the two steps (ms)"),
+        "{rendered}"
+    );
 
     // The run's own page is titled with a param the sessions disagree
     // about, and a render that writes it says so.

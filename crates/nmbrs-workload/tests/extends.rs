@@ -181,7 +181,7 @@ fn report_per_section_merge() {
         r#"
 report:
   oracles_section: |
-    file oracles_report.md as 'Oracles'
+    file oracles_report.md label 'Oracles'
 phases:
   q:
     ops: { x: { raw: "Q" } }
@@ -194,7 +194,7 @@ phases:
 extends: ./parent.yaml
 report:
   sweep_section: |
-    file sweep_report.md as 'Sweep'
+    file sweep_report.md label 'Sweep'
 "#,
     );
     let wl = parse_workload_from_path(&child, &HashMap::new()).expect("parse merged");

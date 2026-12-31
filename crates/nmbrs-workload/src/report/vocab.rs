@@ -158,11 +158,12 @@ impl KindMask {
     pub const TEXT: KindMask = KindMask(1 << 2);
     pub const FILE: KindMask = KindMask(1 << 3);
     pub const DETAILS: KindMask = KindMask(1 << 4);
+    pub const STAT: KindMask = KindMask(1 << 5);
 
     /// `Plot ∪ Table` — the figure kinds.
     pub const FIGURES: KindMask = KindMask(0b00011);
     /// Every kind.
-    pub const ALL: KindMask = KindMask(0b11111);
+    pub const ALL: KindMask = KindMask(0b111111);
 
     pub const fn contains(self, kind: Kind) -> bool {
         (self.0 & kind_bit(kind)) != 0
@@ -180,6 +181,7 @@ const fn kind_bit(kind: Kind) -> u8 {
         Kind::Text => 1 << 2,
         Kind::File => 1 << 3,
         Kind::Details => 1 << 4,
+        Kind::Stat => 1 << 5,
     }
 }
 
@@ -204,6 +206,10 @@ pub const PALETTE_NAMES: &[&str] = &[
     "tol_light",
     "tol_muted",
     "viridis_5",
+    // Steps for a light page and for a dark one: the palette of the
+    // HTML document (SRD-116 §7). Named only, so it is listed last and
+    // moves no index.
+    "light_dark",
 ];
 
 /// Line-dash styles.
@@ -242,9 +248,11 @@ pub const AXIS_SCALES: &[&str] = &["linear", "log", "dec", "bin"];
 ///   only when the workload asks, because stdout is a
 ///   workload's op output and a report carries wall-clock
 ///   values that make it non-reproducible.
+/// - `html` — the item's part of the self-contained HTML document
+///   of its report file (`summary.html`, SRD-116 §7).
 /// - `none` — render nothing. Suppresses the item without
 ///   deleting its declaration.
-pub const DESTINATION_NAMES: &[&str] = &["sessiondir", "stdout", "stderr", "none"];
+pub const DESTINATION_NAMES: &[&str] = &["sessiondir", "stdout", "stderr", "html", "none"];
 
 // ---------------------------------------------------------------------------
 // The directive table — one entry per CLI flag / YAML

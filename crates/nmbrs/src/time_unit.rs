@@ -69,10 +69,26 @@ fn split_authored_conversion(lower: &str) -> (&str, f64) {
     }
 }
 
+/// The endings by which a metric's name states the unit of its times,
+/// and the nanoseconds in one of each.
+const SUFFIXES: &[(&str, f64)] = &[("_ns", 1.0), ("_us", 1e3), ("_ms", 1e6), ("_seconds", 1e9)];
+
+/// A metric's name without the unit it states: `phase_duration_ns` is
+/// `phase_duration`. A name that states none is returned whole.
+///
+/// For a heading that shows the values in another unit, where the
+/// stored one would contradict it (`phase duration ns (ms)`).
+pub(crate) fn name_without_unit(name: &str) -> &str {
+    SUFFIXES
+        .iter()
+        .find_map(|(suffix, _)| name.strip_suffix(suffix))
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(name)
+}
+
 /// Nanoseconds per unit of the metric the expression reads, before any
 /// authored conversion.
 fn stored_nanos_per_unit(lower: &str) -> Option<f64> {
-    const SUFFIXES: &[(&str, f64)] = &[("_ns", 1.0), ("_us", 1e3), ("_ms", 1e6), ("_seconds", 1e9)];
     let tokens = || lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
 
     // A unit stated in the metric's name outranks the name hints below:

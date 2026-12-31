@@ -45,7 +45,7 @@ report:
     expected_cycles{phase="a"} 30
     expected_cycles{phase="b"} 60
   intro: |
-    text intro as "What ran":
+    text intro label "What ran":
       Two phases ran for {shown_name}.
 
       - Phase a ran [[ max(max_over_time(cycles_total{phase="a"}[30d])) | precision=0 unit=cycles ]].

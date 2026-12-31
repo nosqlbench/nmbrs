@@ -61,7 +61,7 @@ phases:
 
 report:
   results_section: |
-    file phase_report.md as 'Phase Results'
+    file phase_report.md label 'Phase Results'
 
     table ops_by_phase:
       group_by: phase

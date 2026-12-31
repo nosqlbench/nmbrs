@@ -12,7 +12,8 @@ with no other tool.
 The worked example is
 `examples/workloads/reports/reader_report.yaml`; it runs as it is.
 The authoritative specs are **SRD-46** (the report model) and
-**SRD-116** (presentation). `nmbrs report table --help` and
+**SRD-116** (presentation). `nmbrs report table --help`,
+`nmbrs report plot --help`, `nmbrs report stat --help` and
 `nmbrs report text --help` list everything below.
 
 ---
@@ -46,7 +47,7 @@ paragraphs, lists, tables, and headings from `###` down.
 
 ```yaml
   page: |
-    text summary as "Summary":
+    text summary label "Summary":
       Each stage ran the probe at two depths.
 
       - The fastest step ran at
@@ -62,6 +63,46 @@ exits non-zero. Write `\[[` for a literal `[[`.
 
 `{name}` is a workload param, filled with the value the session ran
 with. A `name=value` on the `nmbrs report` command line wins.
+
+## The numbers a reader wants first
+
+A `stat` is one number with its name. The stats that stand together
+in a group are one row:
+
+```yaml
+  headline: |
+    stat deepest label "At a glance":
+      query: max(max_over_time(cycles_total{phase="probe"}[30d]))
+      title: Deepest probe
+      unit: cycles
+      scale: none
+      note: the most one probe ran
+    stat depths:
+      query: count(max_over_time(cycles_total{phase="probe"}[30d]))
+      title: Depths probed
+      unit: depths
+```
+
+In the markdown page the row is a table of one line, a column for
+each stat. In the HTML document (below) it is a row of tiles.
+
+| Line | Meaning |
+|---|---|
+| `query`, `title`, `unit`, `stored`, `precision`, `scale`, `note` | The fields of a table's `column` block (next section), said of one value. |
+| `label "…"` | The row's heading, on the stat that begins the row. Without it the row is headed by its group's name. |
+| `to …`, `split_by: …` | Where the row goes, and the row once for each value of a view. On the stat that begins the row. |
+
+A stat's query must come to one value. If it comes to several the row
+fails and names the stat and the series it found. If it comes to none
+the stat reads `n/a` and the render says which stat that was. Any
+other item between two stats ends the row; the next stat begins
+another.
+
+`nmbrs report stat <name>` renders the row a stat is in, and
+`nmbrs report list` shows each row with the stats in it. A row is in
+the page and has no file of its own. A stat is one number, so
+`group_by:` on a stat is refused: write a `table` for a row for each
+value, or `split_by:` for the stat row once for each.
 
 ## Columns
 
@@ -175,6 +216,15 @@ was recorded and pairs with a reference nowhere. `measured or
 reference` needs no rollup: `or` only adds the series the other side
 lacks.
 
+Two measures of the same phase need no rollup either. Everything one
+reporting window records is stamped with one instant, so
+`errors_total / cycles_total` within a phase pairs at every window.
+Two phases that ran one after the other share no window, and a ratio
+across them is written with rollups, as above. A session recorded
+with nmbrs 0.16.0 or earlier stamped each value as it was written, a
+few milliseconds apart, so over such a session use rollups on both
+sides.
+
 Two functions do the rest of the lining up:
 
 - `label_set(q, "label", "value")` gives a measured value a label its
@@ -184,6 +234,235 @@ Two functions do the rest of the lining up:
 - `label_value(q, "label")` reads a label as a number, which is how a
   table says where a peak was and not only how high:
   `max(label_value(topk(1, <throughput>) by (stage), "depth")) by (stage)`.
+
+## When each phase began and ended
+
+A session stores when each of its phases started and ended, and a
+report reads those times as three series, in nanoseconds:
+`phase_started_ns`, `phase_ended_ns` and `phase_duration_ns`. There is
+one of each for every phase that ran, labelled `phase` and with the
+labels of the scopes the phase ran in (the `for` variables). They are
+the session's own record, so they are exact where the time of a
+series' first or last sample is not: samples are written on a cadence,
+and a phase can be over before its first one.
+
+```yaml
+    table waits
+      label "Waits"
+      column wait:
+        query: >-
+          max(phase_started_ns{phase="measure"})
+          - max(phase_ended_ns{phase="load"})
+        title: From the end of the load to the first measured step
+        unit: s
+        precision: 0
+      column length:
+        query: max(phase_duration_ns) by (phase)
+        title: Length of the phase
+        unit: s
+```
+
+The names end in `_ns`, so a column with a time `unit:` needs no
+`stored:`. Like a reference, a phase time is read at the end of the
+run and pairs with another phase time, a reference or a rollup. A
+session that recorded a metric by one of the three names is refused
+for the expression that reads it.
+
+## Plots
+
+A plot's data and axes are the lines under its `plot` line.
+`docs/guide/plot_reference.yaml` is a workload that draws one plot for
+each of them; what follows is the part a reader's page most often
+needs.
+
+**What the x axis is.** `x: <label>` takes x positions from a label of
+the y series. When the label's values are numbers the axis is numeric.
+When they are names it is categorical: one place for each value, in
+natural order, or in the order `x-order:` lists. `kind: bar` then
+draws a bar for each series at each category, from zero. `x1: <query>`
+takes the x positions from a query instead, which is how one metric is
+drawn against another; every y query is paired with it by their
+labels, so both are grouped by the same ones.
+
+**Several queries.** `y2:` to `y4:` are further axes, each with a range
+of its own. A `yN:` line written again adds a query to that axis.
+`y-legends` names the queries: axis by axis, then in the order an
+axis's queries are written.
+
+```yaml
+    plot load_steps
+      label "Latency and throughput at each step"
+      x: conc
+      y1: avg(read_p50_ns{phase="steps"}) by (conc)
+      y1: avg(read_p99_ns{phase="steps"}) by (conc)
+      y2: avg(cycles_total_rate{phase="steps"}) by (conc)
+      y2-side: right
+      y-legends: ["p50", "p99", "throughput"]
+      y-labels: ["Read latency", "Throughput"]
+      y-units: [ms, QPS]
+```
+
+**Units.** An axis states its unit once, in its title. `y1-unit: ms`
+is a time unit, so it converts the axis from the unit its queries
+yield, read from their names as a column's is; `y1-stored:` says which
+where the names do not. Any other unit is a label. The x axis takes
+`x-unit:` and `x-stored:`, and `y-units: [..]` gives the y axes' units
+axis by axis. A title is never an expression: it is the text the plot
+gives, else the legend of the axis's one series, else the metric
+families the axis reads.
+
+**Arithmetic in the compact pair.** `y1: (x, y){filter} by (labels)`
+writes `x1:` and `y1:` in one line, and either element may be
+arithmetic: `(cycles_total_rate, read_p99_ns / 1000000){…} by (conc)`
+gives the filter and the grouping to each operand that reads a series,
+and leaves the number alone.
+
+What a plot writes for the other kind of axis is refused with the
+reason: `x-order` or `kind: bar` on a numeric axis, `x-ticks` or
+`x-range` on categories, bars on a logarithmic axis, a time unit on an
+axis whose stored unit nothing states.
+
+A plot reads the report's `reference` series and the phase times as a
+table does, so a published curve and a measured one can share an axis.
+
+A style written on a plot, in its group's `defaults` line or in
+`report.defaults` (`palette`, `line`, `marker`, `color`,
+`figure_width`, a `style` for one series) is stored with the session,
+so the render a run makes when it ends and a later `nmbrs report`
+with no workload file draw the same figure as a render from the
+workload.
+
+## Following the workload's sweeps
+
+A scenario `for` node that says `anchor: <view>` names a view, and
+the view has that node's labels:
+
+```yaml
+scenarios:
+  default:
+    - prime
+    - for: "depth in 10, 100"
+      anchor: sweep
+      phases:
+        - for: "lane in a, b"
+          anchor: lanes
+          phases:
+            - probe
+```
+
+A report refers to a view as `@<view>` in three lines, so its items
+follow the sweep without naming its labels in every query:
+
+| Line | On | What it does |
+|---|---|---|
+| `group_by: @sweep` | a table | a row for each value of the view; its own keys may follow (`@sweep, lane`) |
+| `series: @sweep` | a plot | a series for each value, ahead of the labels the plot names |
+| `split_by: @sweep` | a table or a plot | one rendering for each value, each with its own section and files; a plain label may be listed too |
+
+The view's labels are added to the `by (…)` list of every aggregation
+in the item's queries, so a query needs no `by` of its own for them:
+
+```yaml
+    table tally
+      group_by: @sweep
+      column cycles:
+        query: max(max_over_time(cycles_total[30d]))
+        title: "all phases: cycles run (count)"
+```
+
+Each line can also be written for many items at once, and the levels
+add up from the outside in:
+
+```yaml
+report:
+  defaults:
+    group_by: "@sweep"          # every table of the report
+  detail: |
+    defaults split_by=@sweep    # every table and plot of this group
+    table by_lane
+      group_by: lane
+      ...
+```
+
+In `defaults`, `group_by` and `series` take views only; a plain label
+belongs on the item whose queries carry it. A text block takes no
+view.
+
+A split item is rendered once for each tuple of its split labels that
+its own queries yield:
+
+- each rendering is headed with the item's label and its tuple,
+  `Lanes at one depth: depth=10`, and a `[[ … ]]` value in the label
+  is computed for that tuple;
+- its files carry the tuple after the name or the `as` stem:
+  `by_lane__depth_10_table.md`, `each__lane_a_plot.png`;
+- the renderings share the item's figure number;
+- a label the item is split by is one value in each rendering, so it
+  is not also a key there, even where a `defaults` keys every table
+  by it.
+
+A phase that ran outside the view has no value for its labels. In a
+keyed table it is a row with an empty key; in a split it is one more
+rendering, under the item's own label and file names. The render says
+which phase it was. To leave it out, select the phases you mean in
+the query (`{phase="probe"}`).
+
+The session stores what each view stands for, so `nmbrs report all`
+renders the same page later with no workload file. `nmbrs report
+list` shows what each item takes. `nmbrs report table --name` and
+`nmbrs report plot --name` render one stored item keyed by its view;
+an item that is split is rendered by `nmbrs report <name>`.
+
+A view the workload does not declare is an error when the workload is
+loaded, before a session is made.
+`examples/workloads/reports/views_report.yaml` is a worked example;
+it runs as it is.
+
+## An HTML document
+
+`html` is a destination, like `sessiondir`:
+
+```yaml
+report:
+  defaults:
+    to: sessiondir, html
+```
+
+The report is then also written as `summary.html` beside
+`summary.md`: one file, with its styles, its charts and its tables
+inside it. It opens from a mail attachment with no network, and it
+follows the reader's light or dark setting.
+
+```
+nmbrs report all --to html
+```
+
+writes it for any session, whether or not the workload routes there.
+
+What each item is in the document:
+
+| Item | In the document |
+|---|---|
+| `text` | Its markdown as HTML. Raw HTML in a body is shown as text. |
+| `table` | A table, numbers aligned to the right, the unit and the note in the heading. |
+| `stat` row | Tiles: the title, the value with its unit beside it, the note. |
+| `plot` | The chart as a drawing. Each point shows its series and values under the pointer, and "The points of this chart" under it lists them all. |
+
+A plot in the document is drawn in the palette `light_dark`, which
+has a colour for each series on a light page and another on a dark
+one. A plot that names a palette chosen for a white page
+(`palette=wong` and the rest) and goes to `html` is refused, with
+`light_dark` named; a colour you write yourself (`color=#RRGGBB`) is
+drawn as written. The image a plot writes for the markdown page is
+unchanged: on white, in the palette the plot names.
+
+The document is written whole, by a render of the whole report: a
+run's own render when it ends, and `nmbrs report all`. Rendering one
+item updates the markdown page and leaves the document as it was, and
+says so.
+
+`examples/workloads/reports/page_report.yaml` is a worked example of
+a row of stats and a document; it runs as it is.
 
 ## Rendering somewhere else
 
@@ -195,6 +474,31 @@ nmbrs report all --session-path runs/small --out rendered
 the images, the index. The session directory is not written into, and
 its db is not opened where it is; the render reads a copy. Use it for
 any session you are keeping as a record.
+
+## After the report changes
+
+A render writes what the report declares and removes nothing, so a
+table you have since deleted from the report is still in the page.
+Render with `--clean` to take away what the report no longer has:
+
+```
+nmbrs report all workload=mine.yaml --clean
+```
+
+It removes the files and the page sections of items that are gone,
+and lists each. It goes by `report_manifest.json`, the record each
+render keeps of what it wrote, so the database, the logs and any file
+of your own in that directory are never candidates.
+
+A plot is written as `<name>_plot.png` and a table as
+`<name>_table.md`. `as <stem>` under an item names its files yourself:
+
+```yaml
+    plot latency_vs_throughput
+      as fig2
+```
+
+writes `fig2.png`.
 
 ## One report over several sessions
 

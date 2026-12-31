@@ -9,15 +9,18 @@
 //! column is spread, its pivot value. [`layout`] turns the values
 //! into headings and rows of text, in the usual form or turned.
 //! [`emit`] writes that text as markdown, as plain text for the
-//! terminal, or as CSV. [`shown`] is how one column's values are
-//! printed, and is shared with every other place a report prints a
-//! computed value.
+//! terminal, or as CSV, and [`html`] as a table of an HTML document.
+//! [`shown`] is how one column's values are printed, and is shared
+//! with every other place a report prints a computed value. [`stats`]
+//! is a row of `stat` items, which is laid out as a table is.
 
 mod emit;
 mod grid;
+mod html;
 mod layout;
-mod order;
+pub(crate) mod order;
 pub(crate) mod shown;
+pub(crate) mod stats;
 #[cfg(test)]
 mod tests;
 mod units;
@@ -33,6 +36,8 @@ pub(crate) struct TableRendering {
     pub console: String,
     /// Valid GFM for the `.md` artifact: one header row.
     pub markdown: String,
+    /// The table of an HTML document (SRD-116 §7).
+    pub html: String,
 }
 
 impl TableRendering {
@@ -41,6 +46,7 @@ impl TableRendering {
         Self {
             console: String::new(),
             markdown: String::new(),
+            html: String::new(),
         }
     }
 
@@ -66,7 +72,7 @@ pub(crate) fn render(
 ) -> Result<TableRendering, String> {
     let grid = grid::Grid::build(source, spec, table_name)?;
     for warning in &grid.warnings {
-        eprintln!("nmbrs summary: {warning}");
+        eprintln!("nmbrs report table: {warning}");
     }
     if grid.rows.is_empty() {
         return Ok(TableRendering::empty());
@@ -77,11 +83,14 @@ pub(crate) fn render(
         return Ok(TableRendering {
             console: text.clone(),
             markdown: text,
+            // A document shows the table, whatever its file holds.
+            html: html::table(&layout::draw(&grid, true)),
         });
     }
     let drawn = layout::draw(&grid, true);
     Ok(TableRendering {
         console: emit::console(&drawn),
         markdown: emit::markdown(&drawn),
+        html: html::table(&drawn),
     })
 }

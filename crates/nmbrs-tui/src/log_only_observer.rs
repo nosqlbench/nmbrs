@@ -299,11 +299,11 @@ impl RunObserver for LogOnlyObserver {
     }
 
     fn session_dir_ready(&self, dir: &std::path::Path) {
-        // Opens <dir>/transcript.log in the actor and flushes everything
-        // buffered since actor start.
+        // The actor opens <dir>/transcript.log, flushes everything buffered
+        // since it started, and records the directory as this run's.
         self.state
-            .send(crate::run_state_actor::RunStateCmd::OpenTranscript(
-                dir.join("transcript.log"),
+            .send(crate::run_state_actor::RunStateCmd::SessionDirReady(
+                dir.to_path_buf(),
             ));
     }
 

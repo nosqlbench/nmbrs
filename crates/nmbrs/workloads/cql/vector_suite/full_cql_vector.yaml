@@ -165,9 +165,9 @@ report:
     palette: wong
 
   oracles_section: |
-    file oracles_report.md as 'ANN Recall Sweep'
+    file oracles_report.md label 'ANN Recall Sweep'
 
-    text heading as "Introduction":
+    text heading label "Introduction":
      This report covers the **test_oracles** scenario: per-
      profile partition tests that sweep `k` and `limit` against
      a SAI-indexed vector column. Recall is measured against the

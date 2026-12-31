@@ -93,7 +93,7 @@ phases:
 
 report:
   load_totals: |
-    text load_totals_about as "What the load took":
+    text load_totals_about label "What the load took":
      Each column is a counter read after the load, less the same
      counter read before it.
     table load_totals:

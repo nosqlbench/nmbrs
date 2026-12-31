@@ -77,9 +77,13 @@ Plus management subcommands:
 | `nmbrs report show <name>` | print the resolved spec for a named item without rendering |
 
 There are no top-level `nmbrs plot` / `nmbrs table` commands; the
-kind-filtered forms are `nmbrs report plot|table` (SRD-46). No aliases.
+kind-filtered forms are `nmbrs report plot|table|stat` (SRD-46). No
+aliases. `nmbrs report stat <glob>` matches the stats of a report by
+name and renders the row each is in, once (SRD-116 §4). A row is
+rendered by name and takes `--to`; it has no renderer flags, and a
+flag given in a name's place is refused with that said.
 
-### 2.0 Amendment 2026-12-02 (bound workload, Run Details, directive help and `--out` implemented; `--clean` by manifest, `--to html` and `stat` are not)
+### 2.0 Amendment 2026-12-02 (bound workload, Run Details, directive help, `--out`, `--clean` by manifest, `--to html` and `stat` implemented)
 
 **The workload a report reads is the bound workload.** When
 `workload=` names an implementation, `nmbrs report` resolves its
@@ -105,13 +109,32 @@ from the session's stored facts on a re-render as on the run.
 | Flag | Effect |
 | --- | --- |
 | `--out <dir>` | Write the rendering into `<dir>` and leave the session directory untouched. The directory is created; existing files in it that this render does not write are left alone. The session's db is read from a copy, never opened in place (SRD-116 §6, §13). Given with anything that is not a render (a listing, `scratch`, `rename`, `synth`, an ad-hoc flag-form render), it is a usage error. |
-| `--clean` | Before rendering, remove this session's report artifacts that the current report no longer declares, printing each path. Only files recorded in the session's report manifest are candidates: the metrics database, logs, checkpoints and anything nmbrs did not render are never touched. With `--out`, it applies to `<dir>` and that directory's own manifest. |
-| `--to html` | The HTML destination of SRD-116 §7, beside the existing `--to` vocabulary. |
+| `--clean` | When the render is done, remove this session's report artifacts that the current report no longer declares, printing each: the files of an item the report no longer has, a file an item used to write and no longer does, a report file no group targets any more, and, inside a report file that stays, the section of such an item. Only what the session's report manifest records is a candidate: the metrics database, logs, checkpoints and anything nmbrs did not render are never touched. With `--out`, it applies to `<dir>` and that directory's own manifest. Given with anything that is not a render, it is a usage error. |
+| `--to html` | The HTML destination of SRD-116 §7, beside the existing `--to` vocabulary (built 2026-12-30). `nmbrs report all --to html` writes the document for any session. The document is written by a render of the whole report; a render of some items leaves it as it was and names this command. The manifest records it, so `--clean` removes the document of a report that no longer routes to it. |
 
 The manifest is `report_manifest.json` in the directory rendered
-into: the path and item name of every file a render wrote. Each
-render rewrites it. A session rendered before the manifest existed
-has none, and `--clean` on it removes nothing and says why.
+into: the path and item name of every file a render wrote, and the
+anchor and item name of every section it wrote into a report file.
+Each writer records what it writes as it writes it, so nothing is in
+the manifest because of what it is called. Each render rewrites the
+manifest, adding what it wrote to what was recorded before; the run
+adds the table summaries it writes as it ends. A session rendered
+before the manifest existed has none, and `--clean` on it removes
+nothing and says why.
+
+**What `--clean` removes** (built 2026-12-30). The removal comes
+after the render, because one of its cases is known only then:
+
+| Recorded | Removed when |
+| --- | --- |
+| a file or a section of an item | the report no longer has the item; or the item was rendered without a failure by this command and did not write it (its `as` stem changed) |
+| a table summary the run wrote for an item | the report no longer has the item (a render of the item never rewrites it) |
+| a report file | no group of the report targets it |
+| a section no item owns (Run Details) | never |
+
+An item that failed to render keeps what it wrote before. A path in
+the manifest that is not a plain path under the manifest's own
+directory is left alone and reported.
 
 **Several sessions.** `--db` and the session flags may be given more
 than once (and `--db` takes a comma list). A render then reads the
@@ -245,7 +268,7 @@ inputs, in order:
 | `--by` | same — multi-valued, comma-separated |
 | `--where` | `key=` completes to a label key, then `=<TAB>` to its observed values |
 | `--agg` | closed set: `mean min max p50 p99 sum count` |
-| `--palette` | closed set: `wong cividis_5 ibm tol_bright tol_high_contrast tol_light tol_muted viridis_5` plus numeric indices |
+| `--palette` | closed set: `wong cividis_5 ibm tol_bright tol_high_contrast tol_light tol_muted viridis_5` plus numeric indices, and `light_dark` (by name only; the palette of the HTML document, SRD-116 §7) |
 | `--line` | closed set: `solid dashed dotted dashdot none` |
 | `--marker` | closed set: `auto none circle square triangle diamond plus cross` (`auto` = per-series shape cycle) |
 | `--xscale` / `--yscale` | closed set: `linear log` |

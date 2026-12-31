@@ -107,6 +107,179 @@ pub const KEY_FIELDS: &[Form] = &[
     ),
 ];
 
+/// The lines that put a table or a plot under a view (SRD-113): the
+/// labels of a scenario node that declares `anchor: <view>`. They are
+/// the report's to read, ahead of the item's body, and a test holds
+/// them to [`super::views::KEYS`].
+/// The fields of a `stat`: those of a `column` block, said of one
+/// value (SRD-116 §4). A test holds the two lists to the same fields.
+pub const STAT_FIELDS: &[Form] = &[
+    form("query: <metricsql>", "the one value the stat shows"),
+    form(
+        "query: >-",
+        "the same, written on the lines indented under it",
+    ),
+    form("title: <text>", "what the value is, above it"),
+    form(
+        "unit: <text>",
+        "shown beside the value; ns, us, ms or s also converts a time",
+    ),
+    form(
+        "stored: ns | us | ms | s",
+        "the unit the series is recorded in, when its name does not say",
+    ),
+    form("precision: <n>", "decimal places"),
+    form(
+        "scale: auto | none | K | M | G | Ki | Mi | Gi",
+        "a multiplier; none prints every digit",
+    ),
+    form("note: <text>", "a line under the value"),
+];
+
+/// The lines of a `stat` that are about its row and not its value
+/// (SRD-116 §4).
+pub const STAT_ROW: &[Form] = &[
+    form(
+        "label \"<words>\"",
+        "the heading of the row this stat begins; without it, the name of its group",
+    ),
+    form(
+        "to sessiondir | stdout | stderr | html | none",
+        "where the row goes, one or several; written on the stat that begins it",
+    ),
+    form(
+        "split_by: @<view>, <label>",
+        "the row once for each tuple of the labels; written on the stat that begins it",
+    ),
+];
+
+pub const UNDER_A_VIEW: &[Form] = &[
+    form(
+        "group_by: @<view>",
+        "a table: the view's labels are its first keys, in every query; its own may follow (`@<view>, conc`)",
+    ),
+    form(
+        "series: @<view>",
+        "a plot: the view's labels key its series, ahead of the ones it names",
+    ),
+    form(
+        "split_by: @<view>, <label>",
+        "one rendering for each tuple of the labels, each with its own section and files",
+    ),
+];
+
+/// The lines of a plot's body. A per-axis line is shown for axis 1;
+/// `y2-` to `y4-` take the same.
+///
+/// The plot's parser is the renderer's, in the `nmbrs` crate, and a
+/// test beside it parses a body for every form here.
+pub const PLOT_BODY: &[Form] = &[
+    form(
+        "y1: <metricsql>",
+        "a query on axis 1 (`y2:` to `y4:` are further axes); written again, one more query on that axis",
+    ),
+    form(
+        "x: <label>",
+        "x positions from a label of the y series; values that are names make a categorical axis",
+    ),
+    form(
+        "x1: <metricsql>",
+        "x positions from a query, paired with every y query by their labels",
+    ),
+    form(
+        "series: <label>, …",
+        "the labels that tell one series from another; `*` is every label that varies",
+    ),
+    form(
+        "reduce: avg | last | none",
+        "how the samples of a pair become points",
+    ),
+    form(
+        "kind: line | bar",
+        "lines, or a bar for each series at each category",
+    ),
+    form(
+        "x-order: [<value>, …]",
+        "these categories first, in this order; the rest follow in natural order",
+    ),
+    form(
+        "title: <text>",
+        "the caption, where the item has no `label`",
+    ),
+    form("legend: <position> | none", "where the legend goes"),
+    form("x-legend: <text>", "the x axis's title"),
+    form("x-unit: <unit>", "the x axis's unit, as `y1-unit:`"),
+    form(
+        "x-stored: ns | us | ms | s",
+        "the unit the x values are in, as `y1-stored:`",
+    ),
+    form(
+        "x-scale: auto | linear | log | dec | bin",
+        "the x axis's scale",
+    ),
+    form(
+        "x-range: [<low>, <high>]",
+        "the x axis's bounds; `x-min:` and `x-max:` give one",
+    ),
+    form("x-ticks: <n>, … | auto | <metricsql>", "the x axis's ticks"),
+    form("y1-label: <text>", "the axis's title"),
+    form(
+        "y1-legend: <template>",
+        "its series' names in the legend; `[label]` is a label's value",
+    ),
+    form(
+        "y1-unit: <unit>",
+        "a time unit (ns, us, ms, s) converts the axis; anything else is a label; shown once, in the title",
+    ),
+    form(
+        "y1-stored: ns | us | ms | s",
+        "the unit its queries yield, where their names do not say",
+    ),
+    form(
+        "y1-scale: auto | linear | log | dec | bin",
+        "the axis's scale",
+    ),
+    form(
+        "y1-range: [<low>, <high>]",
+        "the axis's bounds; `y1-min:` and `y1-max:` give one",
+    ),
+    form("y1-ticks: <n>, … | auto | <metricsql>", "the axis's ticks"),
+    form(
+        "y2-side: left | right",
+        "which side an axis after the first is read on",
+    ),
+    form(
+        "y-side: left | right",
+        "the side of every axis after the first",
+    ),
+    form("y-labels: [<text>, …]", "the axes' titles, axis by axis"),
+    form(
+        "y-legends: [<template>, …]",
+        "the queries' legend names: axis by axis, then in the order an axis's queries are written",
+    ),
+    form("y-units: [<unit>, …]", "the axes' units, axis by axis"),
+    form(
+        "y-ranges: [[<low>, <high>], …]",
+        "the axes' bounds; `[,]` leaves one to the data",
+    ),
+    form(
+        "color: <label> | none",
+        "one color for each value of a label",
+    ),
+    form(
+        "shape: <label> | none",
+        "one marker shape for each value of a label",
+    ),
+    form(
+        "y-datapoints: inline | extremes | callouts | none",
+        "each point's value written beside it",
+    ),
+    form(
+        "point-label1: * | <label>, … | x | y | n",
+        "text beside each point: labels, or its position or sample count",
+    ),
+];
+
 /// The keys of the report's `document:` mapping.
 pub const DOCUMENT_KEYS: &[Form] = &[
     form("title: <text>", "the document's title"),
@@ -186,6 +359,40 @@ mod tests {
                 "stored help lacks `{accepted}`"
             );
         }
+    }
+
+    #[test]
+    fn a_stats_help_names_the_values_its_lines_take() {
+        // Its fields are a column's, with a column's closed sets.
+        for (field, accepted) in [
+            ("scale", super::super::present::SCALE_WORDS),
+            ("stored", super::super::present::STORED_WORDS),
+        ] {
+            let help = STAT_FIELDS.iter().find(|f| word(f) == field).unwrap();
+            for value in accepted {
+                assert!(help.form.contains(value), "{field} help lacks `{value}`");
+            }
+        }
+        // Its row goes to any destination a report item does.
+        let to = STAT_ROW.iter().find(|f| word(f) == "to").unwrap();
+        for name in super::super::vocab::DESTINATION_NAMES {
+            assert!(to.form.contains(name), "`to` help lacks `{name}`");
+        }
+        // And a line of its row is one a stat reads.
+        for line in ["label \"At a glance\"", "to html", "split_by: @sweep"] {
+            let group = format!("stat s:\n  {line}\n  query: max(x)\n");
+            let parsed = super::super::parse_report(&serde_json::json!({ "g": group }));
+            assert!(
+                parsed.is_ok(),
+                "`{line}` is documented and not read: {parsed:?}"
+            );
+        }
+        assert_eq!(words(STAT_ROW), ["label", "to", "split_by"]);
+    }
+
+    #[test]
+    fn every_line_that_takes_a_view_has_its_help() {
+        assert_eq!(words(UNDER_A_VIEW), crate::report::views::KEYS);
     }
 
     #[test]

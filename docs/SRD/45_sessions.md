@@ -172,6 +172,21 @@ opt-in.
 path takes effect via `Session::resume` and the reuse policy
 doesn't apply.
 
+**A run that is refused before it starts makes no session**
+(amended 2026-12-30). A single `nmbrs run` loads its workload
+before it creates its session: the file is found and parsed, an
+implementation is bound to its blueprint, the params are checked
+against what the workload declares, and every placeholder that can
+be checked from the text is. A workload refused there leaves no
+directory, so the same `--session-path` is free for the next
+attempt, with no `reuse=restart` and no directory to delete. What
+the load logs is held and written first when `session.log` opens.
+
+A refusal that needs the session — a resume's stored workload, a
+scope that fails to compile, a service that cannot be reached —
+still comes after the directory exists, and its `session.log`
+says why.
+
 ---
 
 ## Session-lifecycle cleanup

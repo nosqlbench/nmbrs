@@ -227,7 +227,7 @@ phases:
         stmt: "x"
 report:
   first: |
-    file out.md as 'Title'
+    file out.md label 'Title'
     table a:
       query: ops: sum(cycles_total)
   second: |
@@ -257,11 +257,11 @@ phases:
         stmt: "x"
 report:
   first: |
-    file out.md as 'One'
+    file out.md label 'One'
     table a:
       query: ops: sum(cycles_total)
   second: |
-    file out.md as 'Two'
+    file out.md label 'Two'
     table b:
       query: ops: sum(cycles_total)
 "#,

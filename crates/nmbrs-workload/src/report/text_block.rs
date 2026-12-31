@@ -55,7 +55,7 @@ mod tests {
     fn a_file_opened_by_two_groups_is_stored_once_with_its_label() {
         let report = report(
             "first: |\n  file shared.md\n  text one:\n    From the first group.\n\
-             second: |\n  file shared.md as 'Shared'\n  text two:\n    From the second.\n",
+             second: |\n  file shared.md label 'Shared'\n  text two:\n    From the second.\n",
         )
         .unwrap();
         let stored = report.stored_items();
@@ -97,7 +97,7 @@ mod tests {
 
     const PROSE: &str = r#"
 notes: |
-  text method as "How it was measured":
+  text method label "How it was measured":
     Each table is measured alone.
 
     - Load: rows are written with 64 in flight.
@@ -154,17 +154,127 @@ notes: |
 
     #[test]
     fn a_line_at_the_blocks_own_indentation_must_start_an_item() {
-        let err =
-            report("notes: |\n  text intro as \"Intro\":\n    A paragraph.\n  and a stray line\n")
-                .unwrap_err();
+        let err = report(
+            "notes: |\n  text intro label \"Intro\":\n    A paragraph.\n  and a stray line\n",
+        )
+        .unwrap_err();
         assert!(err.contains("indented under its `text` line"), "{err}");
+    }
+
+    /// `as` is the file stem of a figure. On the first line of a text
+    /// or a file item it was the heading's word, and is refused with
+    /// the line to write.
+    #[test]
+    fn the_older_word_for_a_heading_is_refused_with_the_line_to_write() {
+        let err = report("notes: |\n  text intro as \"Intro\":\n    A paragraph.\n").unwrap_err();
+        assert!(err.contains("report.notes:1"), "{err}");
+        assert!(err.contains("`text intro label \"Intro\":`"), "{err}");
+        let err =
+            report("notes: |\n  file page.md as 'The page'\n  text intro:\n    A paragraph.\n")
+                .unwrap_err();
+        assert!(err.contains("`file page.md label 'The page'`"), "{err}");
+        // The stem of a figure is still `as`.
+        let ok = report("notes: |\n  table tally\n    as tally_by_phase\n    recall\n").unwrap();
+        let stem = ok.find("tally").and_then(|item| item.as_stem.clone());
+        assert_eq!(stem.as_deref(), Some("tally_by_phase"));
+    }
+
+    /// A stem is a file name. One that is a path, or that two items
+    /// share, is refused where it is written (SRD-46).
+    #[test]
+    fn a_stem_is_a_file_name_and_belongs_to_one_item() {
+        let err = report("notes: |\n  table tally\n    as ../elsewhere\n    recall\n").unwrap_err();
+        assert!(err.contains("is not a file stem"), "{err}");
+        let err = report("notes: |\n  table tally\n    as .hidden\n    recall\n").unwrap_err();
+        assert!(err.contains("is not a file stem"), "{err}");
+        let err = report(
+            "notes: |\n  table tally\n    as shared\n    recall\n  table other\n    as shared\n    recall\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("table 'tally' and table 'other'"), "{err}");
+        assert!(err.contains("`as shared`"), "{err}");
     }
 
     #[test]
     fn a_heading_above_the_sections_own_level_is_refused() {
-        let err = report("notes: |\n  text intro as \"Intro\":\n    Before.\n\n    ## Not here\n")
-            .unwrap_err();
+        let err =
+            report("notes: |\n  text intro label \"Intro\":\n    Before.\n\n    ## Not here\n")
+                .unwrap_err();
         assert!(err.contains("start at `###`"), "{err}");
+    }
+
+    /// A `text` line alone begins a block of its own: its body is not
+    /// a set of lines of the item before it (SRD-116 §14).
+    #[test]
+    fn a_bare_text_line_begins_a_block() {
+        let parsed = report(
+            "notes: |\n  file notes.md label 'Notes'\n\n  text\n    Opening paragraph.\n\n  \
+             plot first\n    x: k\n    y1: avg(m) by (k)\n\n  text\n    ### Under the plot\n    \
+             and a second line.\n",
+        )
+        .unwrap();
+        let items = &parsed.groups[0].items;
+        let kinds: Vec<crate::report::Kind> = items.iter().map(|i| i.kind).collect();
+        assert_eq!(kinds, {
+            use crate::report::Kind::{File, Plot, Text};
+            vec![File, Text, Plot, Text]
+        });
+        assert_eq!(items[1].body, "Opening paragraph.");
+        assert_eq!(items[2].body, "x: k\ny1: avg(m) by (k)");
+        assert_eq!(items[3].body, "### Under the plot\nand a second line.");
+    }
+
+    /// A session stores each item with the style the cascade gives it
+    /// (SRD-46 "Persistence"): it holds no `defaults` to read later.
+    #[test]
+    fn an_item_is_stored_with_the_style_the_cascade_gives_it() {
+        let parsed = report(
+            "defaults:\n  palette: viridis\n  to: sessiondir\n\
+             notes: |\n  defaults line=dashed marker=square\n\n  \
+             text intro label \"Intro\":\n    Prose.\n\n  \
+             plot curve\n    figure_width=1200\n    marker=none\n    x: k\n    y1: avg(m) by (k)\n\n  \
+             table tally\n    recall\n",
+        )
+        .unwrap();
+        let stored: std::collections::HashMap<String, String> =
+            parsed.stored_items().into_iter().collect();
+
+        // The plot: the workload's, the group's, then its own, which wins.
+        let plot = crate::report::parse_persisted_item(&stored["curve"]).unwrap();
+        assert_eq!(plot.style.palette.as_deref(), Some("viridis"));
+        assert_eq!(plot.style.line.as_deref(), Some("dashed"));
+        assert_eq!(plot.style.marker.as_deref(), Some("none"));
+        assert_eq!(plot.style.figure_width, Some(1200));
+        assert_eq!(plot.body, "x: k\ny1: avg(m) by (k)");
+
+        // A table takes no line or marker.
+        let table = crate::report::parse_persisted_item(&stored["tally"]).unwrap();
+        assert_eq!(table.style.palette.as_deref(), Some("viridis"));
+        assert_eq!(table.style.line, None);
+        assert_eq!(table.style.marker, None);
+
+        // A text block takes its routing alone, and its prose is its own.
+        let text = crate::report::parse_persisted_item(&stored["intro"]).unwrap();
+        assert_eq!(text.body, "Prose.");
+        assert_eq!(text.style.palette, None);
+        assert!(text.style.destinations.is_some());
+        assert!(plot.style.destinations.is_some());
+    }
+
+    /// The other kinds need a name, and say so.
+    #[test]
+    fn a_bare_plot_table_or_file_line_asks_for_its_name() {
+        for (kind, wants) in [
+            ("plot", "a name"),
+            ("table", "a name"),
+            ("file", "a filename"),
+        ] {
+            let err = report(&format!("notes: |\n  {kind}\n    x: k\n")).unwrap_err();
+            assert!(
+                err.contains(&format!("`{kind}` must be followed by {wants}")),
+                "{kind}: {err}"
+            );
+        }
     }
 
     #[test]

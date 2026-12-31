@@ -136,7 +136,7 @@ scenarios:
 - The spine table is always synthesized; anchored sub-trees appear on the
   spine as a one-line reference to their view.
 
-## Anchor views in explicit reports (amendment 2026-12-02, not yet implemented)
+## Anchor views in explicit reports (amendment 2026-12-02, built 2026-12-30)
 
 An anchor names a view, and a view has a coordinate label set.
 Until now only the synthesized report used it. An explicit
@@ -158,27 +158,29 @@ report:
 
 - `@cell` stands for the coordinate labels of the view `cell`
   (`ds, tier` above), in clause order. A view no scenario node
-  declares is a report error listing the views that exist.
-- In `group_by:`, the labels become row keys of a table, ahead of
+  declares is an error when the workload is loaded, listing the
+  views that exist; no session is made for it (SRD-45).
+- In a table's `group_by:`, the labels become row keys, ahead of
   the keys the item already names (`group_by: @cell, conc`).
-- In `series:`, they become series keys of a plot.
+- In a plot's `series:`, they become series keys, ahead of the
+  ones the plot names.
 - In `split_by:` (new, tables and plots), the item is rendered
   once per distinct label tuple, each rendering titled with its
   tuple and restricted to it. Every rendering stays in the item's
-  own file, as a section of its own; a plot's image files carry
-  the tuple in their names (SRD-116).
+  own file, as a section of its own; the files of each figure
+  carry the tuple in their names (below). `split_by` takes plain
+  labels as well as views.
 - Wherever a view's labels are added to an item, they are also
   added to the `by (…)` list of every aggregation in that item's
   queries, and nothing else in the query changes. A table written
   for one run (`max(phase_duration{phase="load_train"})`) is
   thereby correct per cell without being rewritten. An aggregation
   written `without (…)` is left alone and must not list a view
-  label; one that does is a report error.
+  label; one that does is a report error. A binary operator's
+  `on (…)` list is among what does not change: a query that joins
+  `on` a list names the view's labels there itself.
 - Nothing is grouped that did not ask. A report with no `@view`
-  reference reads the whole execution, as before. `group_by`,
-  `series` and `split_by` cascade through `defaults` like any
-  other directive, so one line at the report's root applies a
-  view to every table, and one line in a group to that group.
+  reference reads the whole execution, as before.
 - The view's labels are present on a metric only for phases that
   ran beneath the anchor. An item that takes a view and reads a
   phase outside it (a `teardown` after the loop) has no value for
@@ -188,6 +190,96 @@ report:
 This is the explicit-report counterpart of an anchored synthesized
 table: the same label set, the same join, chosen by the author
 item by item.
+
+### Where it is written, and the cascade
+
+| level | form |
+|---|---|
+| `report.defaults` (a mapping) | `group_by: "@cell"`, `series: "@cell"`, `split_by: "@cell"` |
+| a group's `defaults` line | `defaults group_by=@cell series=@cell split_by=@cell` |
+| a table | `group_by: @cell, conc` and `split_by: @cell` among its lines |
+| a plot | `series: @cell, k` and `split_by: @cell` among its lines |
+
+(`@` begins no plain YAML scalar, so a view in a mapping is quoted.)
+
+These three do not cascade as a style does, where the innermost
+value replaces the outer ones. They add up: the labels of the
+workload's `defaults` come first, then the group's, then the
+item's own, and a label named twice is kept where it first
+appears. That is what lets one line at the report's root apply a
+view to every table, each of which goes on naming its own keys.
+
+- A default `group_by` reaches tables, a default `series` reaches
+  plots, and a default `split_by` reaches both. None reaches a
+  text block or a file scope.
+- `group_by` and `series` in a `defaults` take views only. A plain
+  label there is an error: an item's queries are written to group
+  by the labels the item names, and a label added from outside
+  would name one they do not carry.
+- A view anywhere else that names labels (a table's `pivot:`) is
+  an error naming the three places that take one.
+
+### A split
+
+- The tuples are the distinct values of the split labels over the
+  series the item's own queries yield, with those labels added to
+  every aggregation as above. They are rendered in natural order.
+- A rendering is restricted to its tuple by a matcher for each
+  label on every selector of every query of the item
+  (`{ds="small", tier="1m"}`), beside the matchers the selector
+  already has. Reference series (SRD-116 §12) are matched like
+  any other: one declared with the view's labels appears in its
+  cell, and one declared without them appears in none.
+- Its heading is the item's label, then the tuple, each value
+  with its label (`Sweep detail: ds=small, tier=1m`): a value
+  alone, a number above all, does not say what it is a value of.
+  A plot's title is the same text. A value computed in the label
+  (SRD-116 §3) is computed for the tuple. In an item that takes a
+  view in `group_by` or `series` and is not split, a value in the
+  label is computed over the whole execution: the label heads
+  every row.
+- A label the item is split by is one value throughout a
+  rendering and keys nothing, so it is left out of the labels the
+  item's views key it by. A workload-wide `group_by: @cell` under a
+  group's `split_by: @cell` therefore gives tables split by the
+  cell, with no column that repeats its value.
+- The renderings of one item share its figure number, which stays
+  a property of the report and not of what a run recorded.
+- Its files are named as the item's are (SRD-46 §"The files of a
+  figure") with `__<label>_<value>` after the name or stem for
+  each label of the tuple: `sweep__ds_small__tier_1m_plot.png`,
+  and `sweep__ds_small__tier_1m.svg` for `as sweep.svg`. A
+  character of a value that a file name does not take is written
+  `_`.
+- Series with no value for any split label (a phase outside the
+  view) are one more rendering, under the item's label alone and
+  in the item's own files, and the report says so as above. An
+  item that reads nothing inside the view therefore renders as it
+  would with no split. A series that has some of the split labels
+  and lacks others is a tuple like any other, and its rendering
+  shows `(none)` for the label it lacks.
+- An item with no data renders once, unsplit, and reports no data
+  as it does otherwise. A rendering with no data, beside others
+  that have some, is named in a warning with its tuple, and the
+  item stands: a tuple is found in any of the item's queries, and
+  a paired plot may have nothing to pair in one of them.
+- A split needs queries to find its tuples in: a table written in
+  the older `metric=` form is refused under `split_by`, and under
+  a view in `group_by`.
+
+### With the session
+
+The session stores the views its workload declared, under
+`report_views`, and each item with the views the cascade gave it,
+written as the lines above. A later `nmbrs report` with no
+workload file resolves `@cell` from the session and renders the
+same report.
+
+`nmbrs report table --name` and `nmbrs report plot --name` render one
+stored item directly. They apply an item's `group_by` or `series`
+view. An item that is split is refused there with the command that
+renders it (`nmbrs report <name>`): one item, several renderings is
+the report's to lay out.
 
 ## The spine contract
 

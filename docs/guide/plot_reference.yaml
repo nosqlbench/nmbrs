@@ -7,7 +7,9 @@
 # plot DSL. Each `plot` block exercises one or two features with
 # inline comments above. The workload also runs as a real session
 # — its phases emit synthetic metrics over a (k, limit, profile)
-# label space so every plot has data to draw from.
+# label space so every plot has data to draw from, and
+# `crates/nmbrs/tests/plot_reference_renders.rs` runs it and fails
+# when a plot here does not draw.
 #
 # Regenerate one plot from a session db:
 #   nmbrs report plot --name <plot-name> --db logs/latest/metrics.db
@@ -32,13 +34,27 @@
 #   y / y1            primary y axis
 #   y2                secondary axis (right rail with `y-side: right`)
 #   y3, y4            additional axes (project into primary y by default)
+#   A `yN:` line written again adds a query to that axis.
 #
-# Every per-axis directive (label, legend, scale, ticks, min, max,
-# range, side) is settable as `yN-<sub>` for axis N ∈ {1..4}.
+# Every per-axis directive (label, legend, unit, stored, scale, ticks,
+# min, max, range, side) is settable as `yN-<sub>` for axis N ∈ {1..4}.
+#
+# A label whose values are not numbers is a categorical x axis:
+#   x: <label>          the label's values are the categories
+#   x-order: [a, b]     these first, in this order; the rest follow
+#   kind: bar           a bar per series at each category (default: line)
+#
+# Units (the unit is printed once, in the axis title):
+#   y1-unit: ms         a time unit converts from the unit the query yields
+#   y1-unit: QPS        anything else is a label
+#   y1-stored: ns       the unit the query yields, when its name does not say
+#   x-unit: / x-stored: the same for the x axis
+#   y-units: [ms, QPS]  axis by axis
 #
 # Plural directives that fan out to every declared axis positionally:
 #   y-labels: ["recall", "QPS"]
-#   y-legends: ["k=[k]", "qps"]
+#   y-legends: ["k=[k]", "qps"]   (one per QUERY: axis by axis, then
+#                                  in the order an axis's queries are written)
 #   y-ranges: [[0,1], [,]]   ([,] = "auto" in that slot)
 #
 # Styling (plot level via `<key>=<value>` lines OR `defaults:` block):
@@ -61,25 +77,59 @@
 #   point-label1: *|labels|x|y|n             label-projection annotations
 #
 
-params:
-  adapter: stdout
-
 scenarios:
   default:
-    - synth
+    - for: "profile in label_00, label_01"
+      phases:
+        - for: "k in 10, 100"
+          phases:
+            - for: "limit in 10, 20, 50, 100"
+              phases:
+                - ann_query
+                - pvs_query
 
 phases:
-  # Synthetic emitter — produces metrics with rich labels so every
-  # plot in the report has data. Stdout adapter = no external
-  # dependencies. The bindings shape the synthetic latency and
-  # recall as a function of `limit` so the resulting plots look
-  # like a real ANN-style sweep.
-  synth:
-    concurrency: 4
-    cycles: 200
+  # Two synthetic query phases, run once for every (profile, k, limit).
+  # The stdout adapter needs nothing outside this file. Each op
+  # records two gauges of its own (`metrics:`, SRD-40b), shaped as a
+  # function of `limit` and `k` so the plots look like a search sweep:
+  # recall rises with `limit`, and so does latency. The number of
+  # cycles follows `limit`, so the built-in `cycles_total` and
+  # `cycles_total_rate` differ from one run of a phase to the next.
+  ann_query:
+    cycles: "{limit}"
+    rate: 2000
     ops:
-      noop:
-        stmt: "synthetic-cycle"
+      search:
+        adapter: stdout
+        params:
+          stdout: eventlog
+        stmt: "ann profile={profile} k={k} limit={limit}"
+        metrics:
+          recall_mean:
+            value: limit * 1.0 / (limit + k)
+            kind: gauge
+          latency_p99:
+            value: limit * 0.25 + k * 0.05
+            kind: gauge
+            unit: ms
+  pvs_query:
+    cycles: "{limit}"
+    rate: 2000
+    ops:
+      search:
+        adapter: stdout
+        params:
+          stdout: eventlog
+        stmt: "pvs profile={profile} k={k} limit={limit}"
+        metrics:
+          recall_mean:
+            value: limit * 1.0 / (limit + k * 0.5)
+            kind: gauge
+          latency_p99:
+            value: limit * 0.4 + k * 0.05
+            kind: gauge
+            unit: ms
 
 report:
   defaults:
@@ -88,12 +138,12 @@ report:
     # cb_blue_orange, viridis, plasma.
     palette: wong
 
-  reference: |
-    file plot_reference.md as 'Plot DSL Reference'
+  plots: |
+    file plot_reference.md label 'Plot DSL Reference'
 
-    text
-      Each plot below documents one or two features of the plot DSL.
-      Comments above each plot explain the directives in use.
+    text intro label "How to read this"
+      Each plot below shows one or two features of the plot DSL. The
+      comments above each plot in the workload file say which.
 
     # ═══════════════════════════════════════════════════════════════
     # SECTION 1 — Basics
@@ -103,36 +153,41 @@ report:
     # The simplest possible plot: just a `y1:` query. Every other
     # directive uses sensible defaults.
     plot p01_minimal
-      y1: avg(latency_p99) by (limit)
+      x: limit
+      y1: avg(latency_p99_ms) by (limit)
 
     # ─── 1.2 Caption (label) ───────────────────────────────────────
     # `label "..."` sets the figure caption AND the markdown heading
     # used when this plot is embedded in the report file.
     plot p02_caption
+      x: limit
       label "Latency at p99 vs limit"
-      y1: avg(latency_p99) by (limit)
+      y1: avg(latency_p99_ms) by (limit)
 
     # ─── 1.3 Title (alternative to label) ──────────────────────────
     # `title:` is a synonym of `label "..."` for the on-figure
     # caption. Use `label` when you want the text to also drive
     # the markdown heading.
     plot p03_title
+      x: limit
       title: "Latency p99 (alternative form)"
-      y1: avg(latency_p99) by (limit)
+      y1: avg(latency_p99_ms) by (limit)
 
     # ─── 1.4 Series grouping ───────────────────────────────────────
     # `series:` lists the labels that distinguish one series (curve)
     # from another. One curve per distinct tuple. Use `*` to
     # auto-detect every non-x-axis label that varies.
     plot p04_series_explicit
+      x: limit
       label "One curve per (k, profile)"
       series: k, profile
-      y1: avg(latency_p99) by (k, profile, limit)
+      y1: avg(latency_p99_ms) by (k, profile, limit)
 
     plot p05_series_auto
+      x: limit
       label "Auto-detect series discriminants"
       series: "*"
-      y1: avg(latency_p99) by (k, profile, limit)
+      y1: avg(latency_p99_ms) by (k, profile, limit)
 
     # ─── 1.5 Channel encoding (color: / shape:) ────────────────────
     # When the series tuple is wide (one curve per sweep cell), color
@@ -147,52 +202,58 @@ report:
     #   color: none      revert to color-by-series-index (default)
     # `color:` and `shape:` are orthogonal — `color: A` + `shape: B`
     # gives a recoverable color×shape grid. Example: one line per
-    # index-build cell, colored by query strategy, shaped by pruning.
+    # (phase, k, profile), colored by phase, shaped by k.
     plot p05b_channels
-      label "Color by strategy, shape by pruning"
-      series: sm, mnc, bw, rerank_k_strategy, pruning_strategy
-      color: rerank_k_strategy
-      shape: pruning_strategy
-      y1: avg(recall_mean) by (sm, mnc, bw, rerank_k_strategy, pruning_strategy, limit)
+      x: limit
+      label "Color by phase, shape by k"
+      series: phase, k, profile
+      color: phase
+      shape: k
+      y1: avg(recall_mean) by (phase, k, profile, limit)
 
     # ═══════════════════════════════════════════════════════════════
     # SECTION 2 — X axis
     # ═══════════════════════════════════════════════════════════════
 
-    text
-      ## X-axis configuration
+    text x_axis label "The x axis"
+      A plot with `x:` takes its x positions from a label of its y
+      series. One with `x1:` takes them from a second query.
 
     # ─── 2.1 X-axis label name (classic mode) ──────────────────────
     # `x:` names which label drives the x positions in CLASSIC mode.
     plot p06_x_label
       x: limit
-      y1: avg(latency_p99) by (limit)
+      y1: avg(latency_p99_ms) by (limit)
 
     # ─── 2.2 X-axis title ──────────────────────────────────────────
     # `x-legend:` / `x-label:` are synonyms — both set the axis
     # title below the plot.
     plot p07_x_legend
+      x: limit
       x-legend: "Result-set Limit"
-      y1: avg(latency_p99) by (limit)
+      y1: avg(latency_p99_ms) by (limit)
 
     # ─── 2.3 Log-scale x axis ──────────────────────────────────────
-    # `xscale=log` forces a log axis. Values: linear, log, dec, bin,
+    # `x-scale: log` forces a log axis. Values: linear, log, dec, bin,
     # auto (auto detects from tick distribution).
     plot p08_xscale_log
-      xscale=log
+      x: limit
+      x-scale: log
       x-legend: "Limit (log)"
-      y1: avg(latency_p99) by (limit)
+      y1: avg(latency_p99_ms) by (limit)
 
     # ─── 2.4 X-axis bounds ─────────────────────────────────────────
     # `x-min:` / `x-max:` OR `x-range:`. Mutually exclusive.
     plot p09_x_bounds
+      x: limit
       x-min: 1
       x-max: 1000
-      y1: avg(latency_p99) by (limit)
+      y1: avg(latency_p99_ms) by (limit)
 
     plot p10_x_range
+      x: limit
       x-range: [1, 1000]
-      y1: avg(latency_p99) by (limit)
+      y1: avg(latency_p99_ms) by (limit)
 
     # ─── 2.5 X-axis ticks ──────────────────────────────────────────
     # `x-ticks:` supports three forms:
@@ -200,29 +261,33 @@ report:
     #   * auto:     x-ticks: auto             (distinct values from query)
     #   * query:    x-ticks: <metricsql>      (evaluate; extract x label)
     plot p11_x_ticks_literal
+      x: limit
       x-ticks: 1, 2, 4, 8, 16, 32, 64
-      y1: avg(latency_p99) by (limit)
+      y1: avg(latency_p99_ms) by (limit)
 
     plot p12_x_ticks_auto
+      x: limit
       x-ticks: auto
-      y1: avg(latency_p99) by (limit)
+      y1: avg(latency_p99_ms) by (limit)
 
     # ═══════════════════════════════════════════════════════════════
     # SECTION 3 — Y axis (primary)
     # ═══════════════════════════════════════════════════════════════
 
-    text
-      ## Primary y-axis configuration. The same surface applies to
-      y2/y3/y4 via the `yN-<sub>` form.
+    text y_axis label "The first y axis"
+      Every directive of the first y axis is written `y1-<sub>`, and
+      the same directive of another axis is `y2-<sub>` to `y4-<sub>`.
 
     # ─── 3.1 Per-axis title ────────────────────────────────────────
     # `y1-label:` sets the primary axis title. `yl-label:` is a
     # shorthand alias (left-rail) for the same target.
     plot p13_y1_label
+      x: limit
       y1-label: "Recall@k"
       y1: avg(recall_mean) by (limit)
 
     plot p14_yl_label_shorthand
+      x: limit
       yl-label: "Recall (left)"
       y1: avg(recall_mean) by (limit)
 
@@ -230,16 +295,19 @@ report:
     # Same shape as x-axis bounds. Pinning the upper bound to 1.0
     # is common for recall plots.
     plot p15_y1_range
+      x: limit
       y1-range: [0, 1.0]
       y1: avg(recall_mean) by (limit)
 
     # ─── 3.3 Y-axis scale ──────────────────────────────────────────
     plot p16_y1_scale
+      x: limit
       y1-scale: log
-      y1: avg(latency_p99) by (limit)
+      y1: avg(latency_p99_ms) by (limit)
 
     # ─── 3.4 Y-axis explicit ticks ─────────────────────────────────
     plot p17_y1_ticks
+      x: limit
       y1-ticks: 0.0, 0.5, 0.9, 0.99, 0.999, 1.0
       y1-range: [0, 1.0]
       y1: avg(recall_mean) by (limit)
@@ -248,6 +316,7 @@ report:
     # `y1-legend:` is a per-SERIES legend label template. `[name]`
     # placeholders pull from the series's discriminator labels.
     plot p18_y1_legend
+      x: limit
       series: k
       y1-legend: "k=[k]"
       y1: avg(recall_mean) by (k, limit)
@@ -256,37 +325,41 @@ report:
     # SECTION 4 — Multi-axis (y2, y3, y4)
     # ═══════════════════════════════════════════════════════════════
 
-    text
-      ## Two- to four-axis plots
+    text more_axes label "Two to four axes"
+      Each of `y2:` to `y4:` draws a query against a range of its own.
 
     # ─── 4.1 Dual axis ─────────────────────────────────────────────
     # `y2:` introduces a secondary axis. By default y2 renders on
     # the right rail; y3 and y4 project into the primary y-coord
     # unless explicitly given `yN-side: right`.
     plot p19_dual_axis
+      x: limit
       y1: avg(recall_mean) by (limit)
       y1-label: "Recall"
-      y2: avg(latency_p99) by (limit)
+      y2: avg(latency_p99_ms) by (limit)
       y2-label: "Latency p99 (ms)"
 
     # ─── 4.2 y-side default for every secondary axis ───────────────
     # `y-side: left` (or `right`) sets the workload-wide default.
     # Per-axis `yN-side:` overrides win.
     plot p20_y_side_left
+      x: limit
       y-side: left
       y1: avg(recall_mean) by (limit)
-      y2: avg(latency_p99) by (limit)
+      y2: avg(latency_p99_ms) by (limit)
 
     plot p21_y_side_right
+      x: limit
       y-side: right
       y1: avg(recall_mean) by (limit)
-      y2: avg(latency_p99) by (limit)
+      y2: avg(latency_p99_ms) by (limit)
 
     # ─── 4.3 Three axes ────────────────────────────────────────────
     plot p22_three_axes
+      x: limit
       y1: avg(recall_mean) by (limit)
       y1-label: "Recall"
-      y2: avg(latency_p99) by (limit)
+      y2: avg(latency_p99_ms) by (limit)
       y2-label: "Latency p99"
       y3: avg(cycles_total_rate) by (limit)
       y3-label: "QPS"
@@ -295,17 +368,19 @@ report:
     # `y-ranges`, `y-legends`, `y-labels` fan out positionally to
     # every declared axis. Use `[,]` for "auto" in a range slot.
     plot p23_plural_directives
+      x: limit
       y1: avg(recall_mean) by (limit)
-      y2: avg(latency_p99) by (limit)
+      y2: avg(latency_p99_ms) by (limit)
       y-labels: ["Recall", "Latency"]
       y-ranges: [[0, 1.0], [, ]]
       y-legends: ["recall", "latency p99"]
 
     # ─── 4.5 Per-axis scale and ticks ──────────────────────────────
     plot p24_per_axis_scale
+      x: limit
       y1: avg(recall_mean) by (limit)
       y1-scale: linear
-      y2: avg(latency_p99) by (limit)
+      y2: avg(latency_p99_ms) by (limit)
       y2-scale: log
       y2-ticks: 1, 10, 100, 1000
 
@@ -313,12 +388,11 @@ report:
     # SECTION 5 — Paired-coordinate mode (Pareto scatter)
     # ═══════════════════════════════════════════════════════════════
 
-    text
-      ## Paired x1/y1 mode
-
-      Classic mode reads x position from a LABEL value. Paired mode
-      reads x from a separate metricsql query — useful for
-      "metric X vs metric Y" plots like recall-vs-QPS.
+    text paired label "One metric against another"
+      A plot with `x:` reads its x positions from a label's values. A
+      paired plot reads them from a query of its own, `x1:`, which is
+      how one metric is drawn against another: recall against
+      throughput.
 
     # ─── 5.1 Paired x1/y1 ──────────────────────────────────────────
     # Each label tuple becomes one rendered point. The `by (...)`
@@ -353,11 +427,9 @@ report:
     # SECTION 6 — Compact pair shorthand
     # ═══════════════════════════════════════════════════════════════
 
-    text
-      ## Compact pair shorthand for paired x1/y1 queries
-
-      Three forms expand into separate `x1:` and `y1:` queries
-      sharing label filters and `by (...)` clauses.
+    text compact label "The compact pair"
+      Three forms expand into an `x1:` and a `y1:` query that share
+      their label filters and their `by (...)` clause.
 
     # ─── 6.1 Form B — implicit avg ─────────────────────────────────
     # `(METRIC_X, METRIC_Y){labels} by (groups)` expands to
@@ -370,7 +442,7 @@ report:
     # `FN(METRIC_X, METRIC_Y){labels} by (groups)` uses FN as the
     # aggregator for both metrics.
     plot p30_compact_form_c
-      y1: sum(cycles_total, errors_total){phase=~".*query"} by (k)
+      y1: sum(cycles_total, stanzas_total){phase=~".*query"} by (k)
 
     # ─── 6.3 Form A — explicit per-element aggregation ─────────────
     # `(FN1(METRIC_X), FN2(METRIC_Y), {labels}) by (groups)` lets
@@ -383,15 +455,16 @@ report:
     # SECTION 7 — Per-point annotations (point-label1)
     # ═══════════════════════════════════════════════════════════════
 
-    text
-      ## point-label1 — per-point text annotations.
-      Without `point-label1:` no per-point text is rendered.
+    text point_labels label "Text at each point"
+      `point-label1:` writes text beside each point. Without it no
+      point carries text.
 
     # ─── 7.1 Auto-vary (`*`) ───────────────────────────────────────
     # `point-label1: *` surfaces every label in the source data
     # that ISN'T in `series:` and isn't the x-axis label — the
     # labels that VARY along each curve.
     plot p32_point_label_vary
+      x: limit
       series: k
       point-label1: "*"
       y1: avg(recall_mean) by (k, limit)
@@ -399,6 +472,7 @@ report:
     # ─── 7.2 Explicit label projection ─────────────────────────────
     # `point-label1: <name>[, <name>...]` projects the named labels.
     plot p33_point_label_explicit
+      x: limit
       series: k
       point-label1: limit
       y1: avg(recall_mean) by (k, limit)
@@ -425,20 +499,22 @@ report:
     # SECTION 8 — Y-axis datapoints (numeric value labels)
     # ═══════════════════════════════════════════════════════════════
 
-    text
-      ## y-datapoints — inline numeric value labels.
-      Default is `none`. Explicit opt-in via `inline`, `extremes`,
-      or `callouts`.
+    text datapoints label "The value at each point"
+      `y-datapoints:` writes each point's value beside it: `inline`,
+      `extremes` or `callouts`. The default is `none`.
 
     plot p36_datapoints_inline
+      x: limit
       y-datapoints: inline
       y1: avg(recall_mean) by (limit)
 
     plot p37_datapoints_extremes
+      x: limit
       y-datapoints: extremes
       y1: avg(recall_mean) by (limit)
 
     plot p38_datapoints_none
+      x: limit
       y-datapoints: none
       y1: avg(recall_mean) by (limit)
 
@@ -446,18 +522,19 @@ report:
     # SECTION 9 — Legend positioning
     # ═══════════════════════════════════════════════════════════════
 
-    text
-      ## Legend position via `legend:` directive.
-      Positions (one name each): top-left, top, top-right, left,
-      center, right, bottom-left, bottom, bottom-right.
-      Suppress entirely: `legend: none`.
+    text legend label "Where the legend goes"
+      `legend:` takes one position: top-left, top, top-right, left,
+      center, right, bottom-left, bottom or bottom-right.
+      `legend: none` draws no legend.
 
     plot p39_legend_top_left
+      x: limit
       legend: top-left
       series: k
       y1: avg(recall_mean) by (k, limit)
 
     plot p40_legend_none
+      x: limit
       legend: none
       series: k
       y1: avg(recall_mean) by (k, limit)
@@ -466,14 +543,15 @@ report:
     # SECTION 10 — Styling
     # ═══════════════════════════════════════════════════════════════
 
-    text
-      ## Plot-level styling overrides
+    text styling label "Style"
+      A style written in a plot applies to every series of that plot.
 
     # ─── 10.1 Palette ──────────────────────────────────────────────
     # `palette=NAME` selects the color palette. Built-ins (all
     # colorblind-safe): wong (default), cb_blue_orange, viridis,
     # plasma.
     plot p41_palette
+      x: limit
       palette=viridis
       series: k
       y1: avg(recall_mean) by (k, limit)
@@ -481,10 +559,12 @@ report:
     # ─── 10.2 Line style ───────────────────────────────────────────
     # `line=solid|dashed|dotted|none`. Default solid.
     plot p42_line_style
+      x: limit
       line=dashed
       y1: avg(recall_mean) by (limit)
 
     plot p43_line_none
+      x: limit
       line=none
       marker=circle
       size=4
@@ -494,24 +574,28 @@ report:
     # `marker=auto|circle|square|triangle|diamond|plus|cross|none`,
     # `size=N` for the marker radius in pixels.
     plot p44_markers
+      x: limit
       marker=triangle
       size=5
       y1: avg(recall_mean) by (limit)
 
     # ─── 10.4 Line width ───────────────────────────────────────────
     plot p45_line_width
+      x: limit
       width=4
       y1: avg(recall_mean) by (limit)
 
     # ─── 10.5 Explicit color ───────────────────────────────────────
     # `color=#RRGGBB` overrides the palette ordinal entirely.
     plot p46_color
+      x: limit
       color=#ff6600
       y1: avg(recall_mean) by (limit)
 
     # ─── 10.6 Figure dimensions ────────────────────────────────────
     # Default: 1024×640.
     plot p47_dimensions
+      x: limit
       figure_width=1200
       figure_height=400
       y1: avg(recall_mean) by (limit)
@@ -520,17 +604,18 @@ report:
     # `style key=value:k1=v1 k2=v2` overrides style for series whose
     # discriminator labels match `key=value`.
     plot p48_style_override
+      x: limit
       series: phase
       y1: avg(recall_mean) by (phase, limit)
-      style phase=oracle:line=solid width=3
+      style phase=ann_query:line=solid width=3
       style phase=pvs_query:line=dotted width=2 color=#cc0000
 
     # ═══════════════════════════════════════════════════════════════
     # SECTION 11 — Combined showcase
     # ═══════════════════════════════════════════════════════════════
 
-    text
-      ## Combined example — paired Pareto with most directives
+    text combined label "Most of it at once"
+      A paired plot with most of the directives above.
 
     # Paired x1/y1 with auto-vary point labels, log x scale,
     # custom legend template, per-series style overrides, pinned
@@ -540,13 +625,111 @@ report:
       legend: bottom-right
       y1: (cycles_total_rate, recall_mean, *){phase=~".*query"} by (phase, k, limit)
       x-legend: "QPS"
-      xscale=log
+      x-scale: log
       y-side: left
       y-labels: ["recall"]
       y-legends: ["k=[k] [phase]"]
       y-ranges: [[, 1.0]]
       series: phase, k
       style phase=pvs_query:line=dotted
+
+    # ═════════════════════════════════════════════════════════════
+    # SECTION 12 — Several queries on an axis, categories, bars, units
+    # ═════════════════════════════════════════════════════════════
+
+    text more_forms label "Queries, categories, bars and units"
+      An axis takes more than one query, a label whose values are
+      names is an axis of categories, a plot of categories can be
+      bars, and an axis states its unit once.
+
+    # ─── 12.1 Several queries on one axis ───────────────────────────
+    # A `y1:` line written again adds a query to axis 1: it shares the
+    # axis's range, side, scale and unit. `y-legends` names the queries
+    # axis by axis, then in the order written.
+    plot p50_two_on_one_axis
+      label "Recall of both phases on one axis"
+      x: limit
+      y1: avg(recall_mean{phase="ann_query"}) by (limit)
+      y1: avg(recall_mean{phase="pvs_query"}) by (limit)
+      y-legends: ["ann", "pvs"]
+      y1-label: "Recall"
+
+    # ─── 12.2 Every y query pairs with x1 ───────────────────────────
+    # In a paired plot each y query, on any axis, is paired with `x1:`.
+    # Both sides are grouped by the same labels; a y query grouped by
+    # others is refused with both label sets named.
+    plot p51_paired_two_axes
+      label "Recall and latency against throughput"
+      x1: avg(cycles_total_rate{phase="ann_query"}) by (k, limit)
+      y1: avg(recall_mean{phase="ann_query"}) by (k, limit)
+      y2: avg(latency_p99_ms{phase="ann_query"}) by (k, limit)
+      y2-side: right
+      x-unit: QPS
+      y-units: ["fraction", "ms"]
+      series: k
+
+    # ─── 12.3 Arithmetic in the compact pair ────────────────────────
+    # An element of the compact pair may be arithmetic. The filter and
+    # the grouping go to each operand that reads a series, never to a
+    # number: this y is `avg(latency_p99_ms{…}) by (…) / 1000`.
+    plot p52_compact_arithmetic
+      label "Latency in seconds against throughput"
+      y1: (cycles_total_rate, latency_p99_ms / 1000){phase="ann_query"} by (k, limit)
+      y1-label: "Latency p99"
+      y1-unit: "s"
+      y1-stored: s
+      series: k
+
+    # ─── 12.4 A label as a categorical x axis ───────────────────────
+    # `phase` has names for values, so the axis is categorical: one
+    # place per value, in natural order.
+    plot p53_categories
+      label "Recall by phase"
+      x: phase
+      y1: avg(recall_mean) by (phase, k)
+      y1-legend: "k=[k]"
+
+    # ─── 12.5 x-order ───────────────────────────────────────────────
+    # The values listed come first, in the order listed; any value not
+    # listed follows them in natural order.
+    plot p54_category_order
+      label "Recall by phase, pvs first"
+      x: phase
+      x-order: [pvs_query]
+      y1: avg(recall_mean) by (phase, k)
+      y1-legend: "k=[k]"
+
+    # ─── 12.6 Bars ──────────────────────────────────────────────────
+    # `kind: bar` draws one bar per series at each category, each from
+    # zero. It needs a categorical x axis and linear y axes.
+    plot p55_bars
+      label "Latency by phase"
+      kind: bar
+      x: phase
+      y1: avg(latency_p99_ms) by (phase, k)
+      y1-legend: "k=[k]"
+
+    # ─── 12.7 An axis in a time unit ────────────────────────────────
+    # `latency_p99_ms` says in its name that it is in milliseconds, so
+    # `y1-unit: us` converts. The title names the family without the
+    # unit its name states, and gives the unit shown.
+    plot p56_time_unit
+      label "Latency, in microseconds"
+      x: limit
+      y1: avg(latency_p99_ms) by (limit, k)
+      y1-unit: us
+      series: k
+
+    # ─── 12.8 A stored unit the query does not state ────────────────
+    # Nothing in `recall_mean` says a unit of time. Were it one,
+    # `y1-stored:` says which, and `y1-unit:` converts from it. Without
+    # `y1-stored:` a time unit here is refused.
+    plot p57_stored_unit
+      label "A value read as seconds, shown in milliseconds"
+      x: limit
+      y1: avg(recall_mean) by (limit)
+      y1-stored: s
+      y1-unit: ms
 
 # =====================================================================
 # Closing notes
@@ -556,7 +739,15 @@ report:
 #   y2-min: <n>          y2-max: <n>          y2-range: [a, b]
 #   y2-scale: <name>     y2-ticks: <spec>     y2-side: left|right
 #   y2-label: "..."      y2-legend: "[name]"
+#   y2-unit: <unit>      y2-stored: ns|us|ms|s
 #   (and likewise for y3, y4)
+#
+# Refused, with the reason (crates/nmbrs/tests/report_plot_forms.rs
+# holds one of each):
+#   x-order, or kind: bar, on a numeric x axis
+#   x-ticks, x-range, or an x-scale other than linear, on categories
+#   kind: bar with a logarithmic y axis
+#   a time unit on an axis whose stored unit is neither read nor stated
 #
 # Retired directives (parser errors with migration hints):
 #   y-label / y-legend / y-scale / y-min / y-max / y-range / y-ticks

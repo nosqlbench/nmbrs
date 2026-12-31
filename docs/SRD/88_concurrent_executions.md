@@ -473,6 +473,24 @@ the execution graph at the session (first-class `ScopeKind::Session` +
 concurrency, `Bounded(1)`=serial), per SRD-02 One Concurrency Path, and retires
 `concurrent.rs`.
 
+**Amended 2026-12-30: the workload is loaded before the session's host.**
+`run_execution` is two steps, split where the run first touches the
+session. `load_execution(args) -> LoadedExecution` reads the arguments,
+resolves a driver manifest, parses the workload (or synthesizes it from
+`op=`), binds an implementation to its blueprint, lays the command line's
+params over the workload's, and checks params and placeholders. It reads
+nothing of the session. `run_execution(host, loaded, observer)` is the
+rest. `run_impl` is `load_execution` → `SessionHost::setup` →
+`run_execution` → `shutdown`, so a single run whose workload is refused
+makes no session (SRD-45). Several executions in one session keep the
+order they had: the session is theirs in common and is up first, each
+execution loads its own workload inside its context, and a workload that
+is refused fails that execution alone.
+
+A line logged before `session.log` is open is held (a bounded queue in
+`log_sink`) and written first when it opens, so the session's log still
+holds what the load said.
+
 ## 10. References
 
 - SRD-77 §"Entity model — Session vs Execution" — the model this extends.

@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! What a report's expressions read: a session's recorded series,
-//! and the reference series the report declares (SRD-116 §12).
+//! the reference series the report declares (SRD-116 §12), and the
+//! times the session stored for each phase (SRD-116 §15).
 //!
 //! A table column, a `stat` and a value quoted in text are each one
 //! MetricsQL expression, and each is evaluated here, the same way:
@@ -11,10 +12,10 @@
 //! a figure in a sentence cannot disagree with the same figure in a
 //! table.
 //!
-//! Reference series are answered in front of the session's: an
-//! expression reads `published_qps{...}` by name as it reads a
-//! recorded metric, and gets the declared value at every moment of
-//! the span.
+//! Reference series and phase times are answered in front of the
+//! session's: an expression reads `published_qps{...}` or
+//! `phase_ended_ns{...}` by name as it reads a recorded metric,
+//! and gets the one value at every moment of the span.
 
 use std::path::{Path, PathBuf};
 
@@ -43,43 +44,61 @@ impl SeriesValue {
     }
 }
 
-/// The session's series with the report's reference series in front.
+/// The session's series with the report's reference series and the
+/// session's phase times in front.
 struct WithReference {
     session: SqliteDataSource,
-    reference: Vec<Series>,
+    /// The series that hold one value for the whole span: the
+    /// reference the report declares, then the phase times.
+    fixed: Vec<Series>,
+    /// Phase-time names the session also recorded a metric under. A
+    /// selector that reads one is refused: neither stands in for the
+    /// other.
+    recorded_phase_times: Vec<&'static str>,
 }
 
 impl WithReference {
-    /// The reference series a selector names, or `None` when it names
-    /// a recorded metric.
-    fn referenced(&self, matchers: &[Matcher], at_ms: i64) -> Option<Vector> {
-        let name = matchers
+    /// The fixed series a selector names, or `None` when it names a
+    /// recorded metric.
+    fn fixed(&self, matchers: &[Matcher], at_ms: i64) -> Result<Option<Vector>, QueryError> {
+        let Some(name) = matchers
             .iter()
-            .find(|m| m.label == "__name__" && m.op == MatchOp::Eq)?;
+            .find(|m| m.label == "__name__" && m.op == MatchOp::Eq)
+        else {
+            return Ok(None);
+        };
+        if self.recorded_phase_times.contains(&name.value.as_str()) {
+            return Err(QueryError::new(format!(
+                "`{0}` is a phase time (the stored start, end or length of a phase) and also \
+                 a metric this session recorded. Neither stands in for the other: give the \
+                 metric another name",
+                name.value
+            )));
+        }
         let named = |s: &&Series| {
             s.labels
                 .iter()
                 .any(|(k, v)| k == "__name__" && *v == name.value)
         };
-        if !self.reference.iter().any(|s| named(&s)) {
-            return None;
+        if !self.fixed.iter().any(|s| named(&s)) {
+            return Ok(None);
         }
         let series = self
-            .reference
+            .fixed
             .iter()
             .filter(named)
             .filter(|s| matchers.iter().all(|m| m.matches(&s.labels)))
             .map(|s| Series {
                 labels: s.labels.clone(),
-                // A reference holds its value at every moment: it is
-                // sampled wherever it is asked for.
+                // A fixed series holds its value at every moment: it
+                // is sampled wherever it is asked for.
                 samples: vec![Sample {
                     timestamp_ms: at_ms,
                     value: s.samples[0].value,
                 }],
             })
             .collect();
-        Some(Vector::new(series))
+        Ok(Some(Vector::new(series)))
     }
 }
 
@@ -90,7 +109,7 @@ impl MetricAccess for WithReference {
         start_ms: i64,
         end_ms: i64,
     ) -> Result<Vector, QueryError> {
-        match self.referenced(matchers, end_ms) {
+        match self.fixed(matchers, end_ms)? {
             Some(found) => Ok(found),
             None => self.session.select_range(matchers, start_ms, end_ms),
         }
@@ -102,7 +121,7 @@ impl MetricAccess for WithReference {
         at_ms: i64,
         lookback_ms: Option<i64>,
     ) -> Result<Vector, QueryError> {
-        match self.referenced(matchers, at_ms) {
+        match self.fixed(matchers, at_ms)? {
             Some(found) => Ok(found),
             None => self.session.select_instant(matchers, at_ms, lookback_ms),
         }
@@ -115,16 +134,21 @@ pub(crate) struct ReportSource {
     start_ms: i64,
     end_ms: i64,
     db_path: PathBuf,
+    /// What the place of the item being rendered adds to every
+    /// expression (SRD-113): nothing, for an item that takes no view.
+    scope: crate::report_views::ViewScope,
 }
 
 impl ReportSource {
     /// Open a session's metrics db with the report's reference series
-    /// in front of it.
+    /// and the session's phase times in front of it.
     ///
     /// `Ok(None)` is a session with no samples yet: there is nothing
     /// to evaluate against, and a table over it is empty. A reference
     /// whose name the session also recorded is an error that names
-    /// it: a declared value never stands in for a recorded one.
+    /// it: a declared value never stands in for a recorded one. A
+    /// phase-time name the session also recorded is an error for the
+    /// expression that reads it.
     pub(crate) fn open(
         db_path: &Path,
         selection: ExecutionSelection,
@@ -149,6 +173,12 @@ impl ReportSource {
         names.sort_unstable();
         names.dedup();
         for name in names {
+            if crate::report_phase_times::NAMES.contains(&name) {
+                return Err(format!(
+                    "reference `{name}` is the name of a phase time, which every session \
+                     has: give the reference another name"
+                ));
+            }
             let recorded = session
                 .select_range(&[Matcher::eq("__name__", name)], start_ms, end_ms)
                 .map(|v| !v.is_empty())
@@ -160,7 +190,18 @@ impl ReportSource {
                 ));
             }
         }
-        let reference = reference
+        let recorded = |name: &str| {
+            session
+                .select_range(&[Matcher::eq("__name__", name)], start_ms, end_ms)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
+        };
+        let recorded_phase_times: Vec<&'static str> = crate::report_phase_times::NAMES
+            .into_iter()
+            .filter(|name| recorded(name))
+            .collect();
+        let phase_times = crate::report_phase_times::series(&conn, selection, end_ms)?;
+        let mut fixed: Vec<Series> = reference
             .iter()
             .map(|r| {
                 let mut labels = vec![("__name__".to_string(), r.name.clone())];
@@ -174,12 +215,26 @@ impl ReportSource {
                 }
             })
             .collect();
+        fixed.extend(phase_times);
         Ok(Some(Self {
-            access: WithReference { session, reference },
+            access: WithReference {
+                session,
+                fixed,
+                recorded_phase_times,
+            },
             start_ms,
             end_ms,
             db_path: db_path.to_path_buf(),
+            scope: Default::default(),
         }))
+    }
+
+    /// This source as an item under a view reads it (SRD-113): every
+    /// expression evaluated through it is keyed by the view's labels
+    /// and restricted to the tuple `scope` names.
+    pub(crate) fn within(mut self, scope: crate::report_views::ViewScope) -> Self {
+        self.scope = scope;
+        self
     }
 
     /// Evaluate one expression and reduce each series it yields to
@@ -200,21 +255,13 @@ impl ReportSource {
     /// only where their samples are at one time, so operands that are
     /// to meet are written as rollups: `max_over_time(a[30d]) /
     /// max_over_time(b[30d])`, and likewise beside a reference. Two
-    /// bare series pair only at ticks they were both sampled on,
-    /// which two phases of a run never share.
+    /// bare series pair at every window that recorded them both, a
+    /// window's samples being at one instant (SRD-40a §2.4): two
+    /// measures of one phase meet, and two phases that ran one after
+    /// the other share no window.
     pub(crate) fn values(&self, expr: &str) -> Result<Vec<SeriesValue>, String> {
-        let parsed = nmbrs_metricsql::parse(expr).map_err(|e| format!("parse '{expr}': {e}"))?;
-        let ctx = EvalContext {
-            data: &self.access,
-            start_ms: self.start_ms,
-            end_ms: self.end_ms,
-            step_ms: 60_000,
-            lookback_ms: Some(300_000),
-            query_start_ms: Some(self.start_ms),
-            query_end_ms: Some(self.end_ms),
-        };
-        let series = evaluate(&ctx, &parsed).map_err(|e| format!("evaluate '{expr}': {e}"))?;
-        Ok(series
+        Ok(self
+            .series(expr)?
             .into_iter()
             .map(|s| SeriesValue {
                 value: s
@@ -226,6 +273,27 @@ impl ReportSource {
                 labels: s.labels,
             })
             .collect())
+    }
+
+    /// Evaluate one expression, once, over the session's whole span:
+    /// every series it yields, with every sample. A table shows the
+    /// last of them ([`Self::values`]); a plot draws them.
+    pub(crate) fn series(&self, expr: &str) -> Result<Vec<Series>, String> {
+        let mut parsed =
+            nmbrs_metricsql::parse(expr).map_err(|e| format!("parse '{expr}': {e}"))?;
+        self.scope
+            .apply(&mut parsed)
+            .map_err(|e| format!("'{expr}': {e}"))?;
+        let ctx = EvalContext {
+            data: &self.access,
+            start_ms: self.start_ms,
+            end_ms: self.end_ms,
+            step_ms: 60_000,
+            lookback_ms: Some(300_000),
+            query_start_ms: Some(self.start_ms),
+            query_end_ms: Some(self.end_ms),
+        };
+        evaluate(&ctx, &parsed).map_err(|e| format!("evaluate '{expr}': {e}"))
     }
 
     /// The label keys the session's metric instances carry, for a

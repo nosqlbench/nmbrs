@@ -26,13 +26,17 @@ use std::collections::{HashMap, HashSet};
 
 pub mod document;
 pub mod grammar_help;
+pub mod heading;
 pub mod present;
 pub mod reference;
+pub mod stat;
 pub mod table_spec;
 mod text_block;
+pub mod views;
 pub mod vocab;
 pub use document::{Document, Frame, Headings};
 pub use reference::ReferenceSeries;
+pub use views::{ViewSet, Views};
 pub use vocab::{
     AGG_FNS, ALL_DIRECTIVES, AXIS_SCALES, Directive, DirectiveTarget, KindMask, LINE_STYLES,
     MARKER_SHAPES, PALETTE_NAMES, ValueProvider, YamlForm, cli_flags_for, directive_by_cli_flag,
@@ -143,6 +147,8 @@ impl Report {
     /// two groups is allowed; two labels for one file are not.
     fn check_names_and_stamp_order(&mut self) -> Result<(), String> {
         let mut seen: HashSet<String> = HashSet::new();
+        // Stem to the item written `as` it: two would write one file.
+        let mut stems: HashMap<String, String> = HashMap::new();
         let mut file_labels: HashMap<String, Option<String>> = HashMap::new();
         let mut ordinal: usize = 0;
         for group in &mut self.groups {
@@ -168,6 +174,16 @@ impl Report {
                         item.name
                     ));
                 }
+                if let Some(stem) = &item.as_stem {
+                    let here = format!("{} '{}'", item.kind.as_str(), item.name);
+                    if let Some(earlier) = stems.insert(stem.clone(), here.clone()) {
+                        return Err(format!(
+                            "report.{}: {earlier} and {here} are both written `as {stem}`; \
+                             two items cannot write one file",
+                            group.name
+                        ));
+                    }
+                }
                 item.order = Some(ordinal);
                 ordinal += 1;
             }
@@ -182,10 +198,24 @@ impl Report {
     /// and is one file however many open it. It is stored once, with
     /// the label one of them gave it, so the file is titled the same
     /// from the session as from the workload.
+    ///
+    /// Each item is stored with the style the cascade gives it
+    /// (SRD-46 "Persistence"): the session holds no `defaults`, and a
+    /// render from the session has nothing else to read a style from.
     pub fn stored_items(&self) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
         let mut labelled: Vec<String> = Vec::new();
-        for item in self.items() {
+        let cascaded: Vec<ReportItem> = self
+            .groups
+            .iter()
+            .flat_map(|group| {
+                group.items.iter().map(move |item| ReportItem {
+                    style: self.stored_style(group, item),
+                    ..item.clone()
+                })
+            })
+            .collect();
+        for item in &cascaded {
             if item.kind != Kind::File {
                 out.push((item.name.clone(), item.to_yaml_directive_string()));
                 continue;
@@ -207,6 +237,39 @@ impl Report {
         out
     }
 
+    /// The style an item is stored with: what the cascade gives it,
+    /// less what its kind does not take.
+    ///
+    /// A plot takes all of it. A table takes no line, width, marker or
+    /// size. A stat takes its routing and the views that split its
+    /// row. A text block and a file scope take their routing alone:
+    /// a text's stored lines are its prose from the first line that
+    /// is not an identity line, so a style line there would be read
+    /// as prose.
+    fn stored_style(&self, group: &ReportGroup, item: &ReportItem) -> Style {
+        let cascade = self.effective_style(group, item);
+        match item.kind {
+            Kind::Plot => cascade,
+            Kind::Table => Style {
+                line: None,
+                width: None,
+                marker: None,
+                size: None,
+                ..cascade
+            },
+            // A stat takes its routing and what splits its row.
+            Kind::Stat => Style {
+                destinations: cascade.destinations,
+                views: cascade.views,
+                ..Style::default()
+            },
+            Kind::Text | Kind::File | Kind::Details => Style {
+                destinations: cascade.destinations,
+                ..Style::default()
+            },
+        }
+    }
+
     /// Every text of the report that takes workload params
     /// (`{name}`): the document's title and subtitle, and each item's
     /// label, body and target file. They are filled when the report
@@ -226,11 +289,87 @@ impl Report {
 
     /// Resolve the effective style for one item, walking the
     /// cascade: report defaults → group defaults → item directives.
+    ///
+    /// Of the views the cascade names (SRD-113) the item takes those
+    /// of its kind: a table's `group_by`, a plot's `series`, and
+    /// `split_by` for either.
     pub fn effective_style(&self, group: &ReportGroup, item: &ReportItem) -> Style {
         let mut s = self.defaults.clone();
         s.merge_from(&group.defaults);
         s.merge_from(&item.style);
+        s.views = s.views.for_kind(item.kind);
         s
+    }
+
+    /// True when the report names a view anywhere (SRD-113).
+    pub fn names_views(&self) -> bool {
+        let names = |v: &Views| !v.referenced().is_empty();
+        names(&self.defaults.views)
+            || self
+                .groups
+                .iter()
+                .any(|g| names(&g.defaults.views) || g.items.iter().any(|i| names(&i.style.views)))
+    }
+
+    /// Every table's name and body, the body with the labels of the
+    /// views the table takes written into its `group_by:`
+    /// ([`table_spec::under_view`]): the table as a renderer reads it.
+    pub fn tables_under_views(&self, views: &ViewSet) -> Result<Vec<(String, String)>, String> {
+        let mut out = Vec::new();
+        for group in &self.groups {
+            for item in group.items.iter().filter(|i| i.kind == Kind::Table) {
+                let keys = self.effective_style(group, item).views.group_by;
+                let labels = views::labels_of(&keys, views)
+                    .map_err(|e| format!("report.{}: table '{}': {e}", group.name, item.name))?;
+                out.push((
+                    item.name.clone(),
+                    table_spec::under_view(&item.body, &labels),
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Check every `@<view>` the report names against the views the
+    /// workload's scenarios declare (SRD-113). The error names the
+    /// place and lists the views there are.
+    pub fn check_views(&self, views: &ViewSet) -> Result<(), String> {
+        let check = |place: String, named: &Views| -> Result<(), String> {
+            match named
+                .referenced()
+                .into_iter()
+                .find(|n| !views.contains_key(*n))
+            {
+                Some(name) => Err(format!("{place}: {}", views::unknown_view(name, views))),
+                None => Ok(()),
+            }
+        };
+        check("report.defaults".to_string(), &self.defaults.views)?;
+        for group in &self.groups {
+            check(
+                format!("report.{}: `defaults`", group.name),
+                &group.defaults.views,
+            )?;
+            for item in &group.items {
+                let place = format!(
+                    "report.{}: {} '{}'",
+                    group.name,
+                    item.kind.as_str(),
+                    item.name
+                );
+                check(place.clone(), &item.style.views)?;
+                // A table keyed by a view is read whole now that its
+                // row labels are known.
+                let keys = self.effective_style(group, item).views.group_by;
+                if item.kind == Kind::Table && !keys.is_empty() {
+                    let labels =
+                        views::labels_of(&keys, views).map_err(|e| format!("{place}: {e}"))?;
+                    table_spec::TableSpec::parse(&table_spec::under_view(&item.body, &labels))
+                        .map_err(|e| format!("{place}: {e}"))?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -325,12 +464,21 @@ pub struct ReportItem {
     /// a single un-faceted table when set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub with_tables: Vec<String>,
+    /// Stat-only: the row of stats the item is in, as the name of the
+    /// row's first stat (SRD-116 §4). Set when the report is parsed,
+    /// from the stats that stand together in a group, and stored as a
+    /// `row <name>` line, so that a row read back from a session one
+    /// stat at a time is the row the workload declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<String>,
 }
 
 /// Kind discriminator. Identifies which renderer owns the item.
 ///
 /// `Plot` and `Table` are figures — they carry data and get a
-/// figure number. `Text` is markdown prose; `File` is a scope
+/// figure number. `Stat` is one number, shown in a row with the
+/// stats beside it (SRD-116 §4); it carries data and is not a
+/// figure. `Text` is markdown prose; `File` is a scope
 /// directive that switches subsequent items' output file.
 /// `Details` is an auto-injected session-context block (the
 /// runner emits one to every target markdown file at end-of-
@@ -347,6 +495,7 @@ pub enum Kind {
     Text,
     File,
     Details,
+    Stat,
 }
 
 impl Kind {
@@ -354,6 +503,7 @@ impl Kind {
         match self {
             Kind::Plot => "plot",
             Kind::Table => "table",
+            Kind::Stat => "stat",
             Kind::Text => "text",
             Kind::File => "file",
             Kind::Details => "details",
@@ -385,6 +535,9 @@ pub enum Destination {
     Stdout,
     /// The console form on stderr.
     Stderr,
+    /// The item's part of the HTML document of its report file
+    /// (SRD-116 §7).
+    Html,
     /// Render nothing.
     None,
 }
@@ -397,6 +550,7 @@ impl Destination {
             "sessiondir" => Self::SessionDir,
             "stdout" => Self::Stdout,
             "stderr" => Self::Stderr,
+            "html" => Self::Html,
             "none" => Self::None,
             _ => return None,
         })
@@ -417,6 +571,7 @@ impl Destination {
             Self::SessionDir => "sessiondir",
             Self::Stdout => "stdout",
             Self::Stderr => "stderr",
+            Self::Html => "html",
             Self::None => "none",
         }
     }
@@ -498,6 +653,11 @@ pub struct Style {
     /// default when nothing declared it anywhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destinations: Option<Vec<Destination>>,
+    /// The views this level names in `group_by`, `series` and
+    /// `split_by` (SRD-113). Unlike every other field these add up
+    /// through the cascade: an inner level's come after an outer's.
+    #[serde(default, skip_serializing_if = "Views::is_empty")]
+    pub views: Views,
 }
 
 /// One `series <key>=<value> {...}` directive.
@@ -561,9 +721,13 @@ impl ReportItem {
             out.push_str(stem);
             out.push('\n');
         }
+        // A label is what lies between the first quote and the last
+        // (`parse_quoted_or_bare`), so it is written as it is: a quote
+        // or a backslash within it is part of it, and an escape would
+        // be read back as two characters.
         if let Some(label) = &self.label {
             out.push_str("  label \"");
-            out.push_str(&label.replace('\\', "\\\\").replace('"', "\\\""));
+            out.push_str(label);
             out.push_str("\"\n");
         }
         if let Some(target) = &self.target_file {
@@ -590,6 +754,11 @@ impl ReportItem {
             out.push_str(&order.to_string());
             out.push('\n');
         }
+        if let Some(row) = &self.row {
+            out.push_str("  row ");
+            out.push_str(row);
+            out.push('\n');
+        }
         if self.with_table {
             out.push_str("  with-table true\n");
         }
@@ -604,6 +773,14 @@ impl ReportItem {
         // matches the existing parser's `apply_one_style_kv`
         // contract.
         for line in self.style.scalar_directive_lines() {
+            out.push_str("  ");
+            out.push_str(&line);
+            out.push('\n');
+        }
+        // The views the item takes (SRD-113), as an item writes them.
+        // A table's own `group_by:` and a plot's own `series:` are in
+        // the body, below, with the labels they name.
+        for line in self.style.views.item_lines() {
             out.push_str("  ");
             out.push_str(&line);
             out.push('\n');
@@ -728,6 +905,8 @@ impl Style {
         if other.destinations.is_some() {
             self.destinations = other.destinations.clone();
         }
+        // Views add up: the outer level's labels come first.
+        self.views.add(&other.views);
     }
 
     /// The declared destination set, or `default_to` when no
@@ -767,7 +946,7 @@ const STYLE_DIRECTIVE_KEYWORDS: &[&str] = &[
     "to",
 ];
 
-const ITEM_KIND_KEYWORDS: &[&str] = &["plot", "table", "text", "file"];
+const ITEM_KIND_KEYWORDS: &[&str] = &["plot", "table", "stat", "text", "file"];
 
 const ALL_RESERVED_DIRECTIVES: &[&str] = &[
     "defaults",
@@ -807,11 +986,16 @@ pub fn parse_report(value: &serde_json::Value) -> Result<ParsedReport, String> {
     // across the whole document, not just within one group.
     let mut text_counter: usize = 0;
 
+    // `defaults` first, wherever it is written: whether a view keys
+    // every table decides how a table's `key` blocks are checked.
+    if let Some(v) = map.get("defaults") {
+        report.defaults = parse_style_mapping(v).map_err(|e| format!("report.defaults: {e}"))?;
+    }
+    let keyed_above = !report.defaults.views.group_by.is_empty();
+
     for (key, v) in map {
         let key: &str = key.as_str();
         if key == "defaults" {
-            report.defaults =
-                parse_style_mapping(v).map_err(|e| format!("report.defaults: {e}"))?;
             continue;
         }
         // `document` and `reference` are reserved beside `defaults`
@@ -863,7 +1047,7 @@ pub fn parse_report(value: &serde_json::Value) -> Result<ParsedReport, String> {
             continue;
         }
 
-        let group = parse_group(key, &body, &mut warnings, &mut text_counter)?;
+        let group = parse_group(key, &body, keyed_above, &mut warnings, &mut text_counter)?;
         if group.items.is_empty() {
             warnings.push(format!(
                 "report.{key}: empty group (no `plot` or `table` items)"
@@ -898,7 +1082,13 @@ pub struct ParsedReport {
 pub fn parse_persisted_item(body: &str) -> Result<ReportItem, String> {
     let mut warnings: Vec<String> = Vec::new();
     let mut text_counter: usize = 0;
-    let group = parse_group("__persisted__", body, &mut warnings, &mut text_counter)?;
+    let group = parse_group(
+        "__persisted__",
+        body,
+        false,
+        &mut warnings,
+        &mut text_counter,
+    )?;
     group
         .items
         .into_iter()
@@ -906,9 +1096,14 @@ pub fn parse_persisted_item(body: &str) -> Result<ReportItem, String> {
         .ok_or_else(|| "persisted report item body did not yield any item".to_string())
 }
 
+/// Parse one group's body.
+///
+/// `keyed_above` says the workload's `defaults` name a view in
+/// `group_by` (SRD-113), which every table of the group then takes.
 fn parse_group(
     name: &str,
     body: &str,
+    keyed_above: bool,
     warnings: &mut Vec<String>,
     text_counter: &mut usize,
 ) -> Result<ReportGroup, String> {
@@ -930,9 +1125,16 @@ fn parse_group(
                 group: &mut ReportGroup,
                 warnings: &mut Vec<String>|
      -> Result<(), String> {
-        let mut item = partial.finalize(warnings)?;
+        let keyed = keyed_above || !group.defaults.views.group_by.is_empty();
+        let mut item = partial.finalize(keyed, warnings)?;
         if item.target_file.is_none() {
             item.target_file = target_file.clone();
+        }
+        // A stat joins the row of the stat it follows, or begins one.
+        // One read back from a session says which row it is in.
+        if item.kind == Kind::Stat && item.row.is_none() {
+            stat::join_row(&mut item, group.items.last(), &group.name)
+                .map_err(|e| format!("report.{}: stat '{}': {e}", group.name, item.name))?;
         }
         group.items.push(item);
         Ok(())
@@ -988,7 +1190,8 @@ fn parse_group(
                      item in the group"
                 ));
             }
-            apply_directives_to_style(rest, &mut group.defaults, name, line_no)?;
+            apply_defaults_line(rest, &mut group.defaults)
+                .map_err(|e| format!("report.{name}:{line_no}: {e}"))?;
             continue;
         }
 
@@ -998,7 +1201,7 @@ fn parse_group(
                 emit(prev, &current_file, &mut group, warnings)?;
             }
             match kind {
-                Kind::Plot | Kind::Table => {
+                Kind::Plot | Kind::Table | Kind::Stat => {
                     let mut tokens = rest.splitn(2, char::is_whitespace);
                     let raw_item_name =
                         tokens.next().filter(|s| !s.is_empty()).ok_or_else(|| {
@@ -1026,9 +1229,13 @@ fn parse_group(
                              collides with a reserved directive keyword"
                         ));
                     }
-                    let trailing = tokens.next().unwrap_or("");
+                    // What follows the name on the header line is a
+                    // line of the item (`stat hits label "Depth":`).
+                    // The colon that ends a header is the header's.
+                    let trailing = tokens.next().unwrap_or("").trim();
+                    let trailing = trailing.strip_suffix(':').unwrap_or(trailing).trim_end();
                     let mut p = PartialItem::new(kind, item_name, name.to_string(), line_no);
-                    if !trailing.trim().is_empty() {
+                    if !trailing.is_empty() {
                         p.directives.push(trailing.to_string());
                     }
                     current = Some(p);
@@ -1037,7 +1244,7 @@ fn parse_group(
                     // Three surface forms for a `text` block:
                     //   text <body>                              — anonymous, body on this line
                     //   text <name>[:]                           — named, body on continuation lines
-                    //   text <name> as "<label>"[:]              — named + alias for the markdown heading
+                    //   text <name> label "<label>"[:]           — named, with the words of its heading
                     //
                     // The trailing `:` (per the new uniform
                     // `name: value` style) is decorative and
@@ -1059,17 +1266,30 @@ fn parse_group(
                     // block is named only when the author opted in
                     // with a positive signal:
                     //   - a trailing `:` on the header line, or
-                    //   - an `as "<label>"` clause.
+                    //   - a `label "<label>"` clause.
                     // A bare `text <word>` line stays anonymous —
                     // it's the legacy "single-line text body"
                     // shape (preserves `text First` / `text Second`
                     // auto-numbering tests + workloads in the wild).
-                    let has_as_alias = strip_directive_keyword(after, "as").is_some();
+                    // `as` was the heading's word here until 2026-12-30;
+                    // it is the file stem of a figure and nothing else.
+                    if is_bare_text_name(first)
+                        && let Some(old) = strip_directive_keyword(after, "as")
+                    {
+                        return Err(format!(
+                            "report.{name}:{line_no}: `as` names the file a plot or a table is \
+                             written to; the words of a heading are `label`. Write \
+                             `text {first} label {}:`",
+                            old.trim()
+                        ));
+                    }
+                    let has_label = strip_directive_keyword(after, "label").is_some();
                     let looks_named = !first.is_empty()
                         && is_bare_text_name(first)
-                        && (header_has_colon || has_as_alias);
+                        && (header_has_colon || has_label);
                     let (item_name, alias) = if looks_named {
-                        let alias = strip_directive_keyword(after, "as").map(parse_quoted_or_bare);
+                        let alias =
+                            strip_directive_keyword(after, "label").map(parse_quoted_or_bare);
                         (first.to_string(), alias)
                     } else {
                         // Anonymous — auto-name globally so the
@@ -1091,7 +1311,7 @@ fn parse_group(
                     current = Some(p);
                 }
                 Kind::File => {
-                    // `file <filename> [as <label>]` — switches
+                    // `file <filename> [label <label>]` — switches
                     // the active output file. The directive is
                     // also persisted as a Kind::File item so the
                     // listing surface can show it; no body
@@ -1108,19 +1328,22 @@ fn parse_group(
                         .to_string();
                     let trailing = tokens.next().unwrap_or("");
                     let mut p = PartialItem::new(Kind::File, &filename, name.to_string(), line_no);
-                    // Honor optional `as '<label>'` on the same
-                    // line (passed through to finalize via the
-                    // directive list — the `label` extractor
-                    // already understands quoted strings).
+                    // An optional `label '<label>'` on the same line
+                    // goes to finalize through the directive list,
+                    // whose `label` extractor reads quoted strings.
+                    // `as` was the label's word here until 2026-12-30;
+                    // it is the file stem of a figure and nothing else.
                     if !trailing.trim().is_empty() {
-                        // Translate `as 'X'` → `label X` so the
-                        // existing label extractor handles it.
                         let trailing = trailing.trim();
-                        if let Some(rest) = strip_directive_keyword(trailing, "as") {
-                            p.directives.push(format!("label {rest}"));
-                        } else {
-                            p.directives.push(trailing.to_string());
+                        if let Some(old) = strip_directive_keyword(trailing, "as") {
+                            return Err(format!(
+                                "report.{name}:{line_no}: `as` names the file a plot or a table \
+                                 is written to; the words that title a file are `label`. Write \
+                                 `file {filename} label {}`",
+                                old.trim()
+                            ));
                         }
+                        p.directives.push(trailing.to_string());
                     }
                     current_file = Some(filename);
                     current = Some(p);
@@ -1149,12 +1372,12 @@ fn parse_group(
                 return Err(format!(
                     "report.{name}:{line_no}: `{line}` follows text '{}' at the text's own \
                      indentation. A text body is indented under its `text` line, and a line \
-                     that is not starts an item (plot / table / text / file)",
+                     that is not starts an item (plot / table / stat / text / file)",
                     p.name
                 ));
             }
             Some(p) => match table_spec::folded_query_head(line) {
-                Some(head) if p.kind == Kind::Table => {
+                Some(head) if matches!(p.kind, Kind::Table | Kind::Stat) => {
                     p.directives.push(head.to_string());
                     folded = Some(text_block::indent_of(raw_line));
                 }
@@ -1163,7 +1386,7 @@ fn parse_group(
             None => {
                 return Err(format!(
                     "report.{name}:{line_no}: directive `{line}` precedes any \
-                 kind keyword (plot / table / text / file)"
+                 kind keyword (plot / table / stat / text / file)"
                 ));
             }
         }
@@ -1204,7 +1427,13 @@ impl PartialItem {
     /// Pull `label` / `as` / style directives out of the directive
     /// body. Anything else is left in `body` for the kind-specific
     /// renderer to consume.
-    fn finalize(self, warnings: &mut Vec<String>) -> Result<ReportItem, String> {
+    ///
+    /// `keyed_above` says a `defaults` above the item names a view in
+    /// `group_by`. A table under one, or one that names a view itself,
+    /// has row labels its body does not hold yet, so the rule that a
+    /// `key` block names a row label is checked when the views are
+    /// known ([`Report::check_views`]) and not here.
+    fn finalize(self, keyed_above: bool, warnings: &mut Vec<String>) -> Result<ReportItem, String> {
         let mut item = ReportItem {
             kind: self.kind,
             name: self.name.clone(),
@@ -1216,11 +1445,24 @@ impl PartialItem {
             order: None,
             with_table: false,
             with_tables: Vec::new(),
+            row: None,
         };
+
+        // A stat holds a column's fields and the few lines about the
+        // item itself (SRD-116 §4); nothing else is taken from it.
+        if matches!(self.kind, Kind::Stat) {
+            stat::finalize(&mut item, &self.directives).map_err(|e| {
+                format!(
+                    "report.{}:{}: stat '{}': {e}",
+                    self.group, self.line_no, self.name
+                )
+            })?;
+            return Ok(item);
+        }
 
         // Text items: the body is markdown, taken as written
         // (SRD-116 §14). The lines of the item's own header come
-        // first: the alias of `text <name> as "<label>"`, or the
+        // first: the label of `text <name> label "<label>"`, or the
         // prose of the single-line form. Then the block's indented
         // lines, whose head may carry the identity directives the
         // stored form writes there: `label`, `to`, `target <file>`
@@ -1303,7 +1545,22 @@ impl PartialItem {
                 continue;
             }
             if let Some(rest) = strip_directive_keyword(line, "as") {
-                item.as_stem = Some(rest.trim().to_string());
+                let stem = rest.trim();
+                // A stem is a file name, never a path (SRD-46).
+                let plain = !stem.is_empty()
+                    && !stem.starts_with('.')
+                    && stem
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+                if !plain {
+                    return Err(format!(
+                        "{} '{}': `as {stem}` is not a file stem: letters, digits, `_`, `-` \
+                         and `.`, not beginning with `.`",
+                        self.kind.as_str(),
+                        self.name
+                    ));
+                }
+                item.as_stem = Some(stem.to_string());
                 continue;
             }
             // `target <filename>` — per-item override that pins
@@ -1396,6 +1653,31 @@ impl PartialItem {
                 continue;
             }
 
+            // What the line says about views (SRD-113): the views of
+            // a `group_by:` or `series:` line and the whole of a
+            // `split_by:` line are the item's; the labels stay in the
+            // body, for the table or the plot to read.
+            match item
+                .style
+                .views
+                .take_item_line(self.kind, line)
+                .map_err(|e| {
+                    format!(
+                        "report.{}:{}: {} '{}': {e}",
+                        self.group,
+                        self.line_no,
+                        self.kind.as_str(),
+                        self.name
+                    )
+                })? {
+                Some(Some(kept)) => {
+                    residual.push(kept);
+                    continue;
+                }
+                Some(None) => continue,
+                None => {}
+            }
+
             if let Some(applied) = try_apply_style_directives(line, &mut item.style)? {
                 if !applied {
                     residual.push(line.to_string());
@@ -1424,13 +1706,19 @@ impl PartialItem {
         // when the workload loads, so that a column block missing its
         // query or a removed directive is reported with the report
         // group it is in, and not at the end of the run it was for.
-        if matches!(self.kind, Kind::Table)
-            && let Err(e) = table_spec::TableSpec::parse(&item.body)
-        {
-            return Err(format!(
-                "report.{}:{}: table '{}': {e}",
-                self.group, self.line_no, item.name
-            ));
+        if matches!(self.kind, Kind::Table) {
+            let keyed = keyed_above || !item.style.views.group_by.is_empty();
+            let checked = if keyed {
+                table_spec::TableSpec::parse_deferring_keys(&item.body)
+            } else {
+                table_spec::TableSpec::parse(&item.body)
+            };
+            if let Err(e) = checked {
+                return Err(format!(
+                    "report.{}:{}: table '{}': {e}",
+                    self.group, self.line_no, item.name
+                ));
+            }
         }
         Ok(item)
     }
@@ -1454,13 +1742,18 @@ fn strip_directive_keyword<'a>(line: &'a str, kw: &str) -> Option<&'a str> {
 
 fn strip_kind_keyword(line: &str) -> Option<(Kind, &str)> {
     for kw in ITEM_KIND_KEYWORDS {
+        // The keyword is the whole first word: followed by a space,
+        // or alone on its line. A bare `text` begins a block whose body
+        // is the lines under it; a bare `plot`, `table` or `file` is
+        // told to give a name. Either way the line starts an item, and
+        // is never read as a line of the item before it (SRD-116 §14).
         if let Some(rest) = line.strip_prefix(kw)
-            && let Some(next) = rest.chars().next()
-            && next.is_whitespace()
+            && rest.chars().next().is_none_or(char::is_whitespace)
         {
             let kind = match *kw {
                 "plot" => Kind::Plot,
                 "table" => Kind::Table,
+                "stat" => Kind::Stat,
                 "text" => Kind::Text,
                 "file" => Kind::File,
                 _ => unreachable!(),
@@ -1701,16 +1994,44 @@ fn apply_json_to_style(v: &serde_json::Value, style: &mut Style) -> Result<(), S
     Ok(())
 }
 
-fn apply_directives_to_style(
-    line: &str,
-    style: &mut Style,
-    group: &str,
-    line_no: usize,
-) -> Result<(), String> {
-    match try_apply_style_directives(line, style) {
-        Ok(_) => Ok(()),
-        Err(e) => Err(format!("report.{group}:{line_no}: {e}")),
+/// Apply a group's `defaults` line: `key=value` directives, each a
+/// style directive, the routing (`to=`), or a view directive
+/// (`group_by=`, `series=`, `split_by=`; SRD-113).
+///
+/// A value that is a list (`to=stdout, sessiondir`,
+/// `split_by=@cell, profile`) goes on after its commas. Everything on
+/// the line is a directive the line takes: a word that is not is an
+/// error, since a default that is dropped changes every item of the
+/// group without a sign.
+fn apply_defaults_line(line: &str, style: &mut Style) -> Result<(), String> {
+    // Each directive with the values that follow it.
+    let mut given: Vec<(String, Vec<String>)> = Vec::new();
+    for token in tokenize_directive_line(line) {
+        match token.split_once('=') {
+            Some((key, value)) => given.push((key.to_string(), vec![value.to_string()])),
+            None => match given.last_mut() {
+                Some((key, values)) if key == "to" || views::KEYS.contains(&key.as_str()) => {
+                    values.push(token)
+                }
+                _ => {
+                    return Err(format!(
+                        "`{token}` in a `defaults` line is not a directive: each is written                          `key=value`"
+                    ));
+                }
+            },
+        }
     }
+    for (key, values) in given {
+        if views::KEYS.contains(&key.as_str()) {
+            style.views.take_default(&key, &values.join(", "))?;
+        } else if key == "to" {
+            apply_one_style_kv("to", &values.join(", "), style)?;
+        } else {
+            apply_one_style_kv(&key, &values[0], style)
+                .map_err(|e| format!("{e} (in a `defaults` line)"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Strip a `#` line comment from one source line. A `#` starts
@@ -1766,7 +2087,11 @@ fn parse_style_mapping(v: &serde_json::Value) -> Result<Style, String> {
                 ));
             }
         };
-        apply_one_style_kv(key, &value, &mut style)?;
+        if views::KEYS.contains(&key) {
+            style.views.take_default(key, &value)?;
+        } else {
+            apply_one_style_kv(key, &value, &mut style)?;
+        }
     }
     Ok(style)
 }
@@ -2068,7 +2393,7 @@ routed: |
 section_a: |
   table alpha:
     query: v: avg(x)
-  text zeta as "Z":
+  text zeta label "Z":
    prose
 section_b: |
   table beta:
@@ -2240,7 +2565,7 @@ intro: |
         let p = parse(
             r#"
 sections: |
-  file my_report.md as 'Markdown Report'
+  file my_report.md label 'Markdown Report'
     text Intro paragraph
     plot recall_at_k10 over limit
     table summary metric=recall@.* group_by=p
@@ -2268,7 +2593,7 @@ sections: |
         let p = parse(
             r#"
 two_files: |
-  file alpha.md as 'Alpha'
+  file alpha.md label 'Alpha'
     plot p1 over x
   file beta.md
     plot p2 over y
@@ -2533,24 +2858,31 @@ g: |
         );
     }
 
+    /// A label is what lies between its outer quotes, so one that
+    /// holds a quote or a backslash is stored as it is and reads back
+    /// as it was written (SRD-46 "Persistence").
     #[test]
-    fn round_trip_label_with_internal_quotes_is_escaped() {
-        let item = ReportItem {
-            kind: Kind::Plot,
-            name: "tricky".to_string(),
-            label: Some(r#"He said "hi""#.to_string()),
-            body: "over cycle".to_string(),
-            ..Default::default()
-        };
-        // The emitter must escape the inner quotes so the
-        // parser sees a single label string. (The parser today
-        // strips outer quotes only; if it doesn't honour the
-        // escape, the test catches that as a real bug to fix.)
-        let group_body = item.to_yaml_directive_string();
-        assert!(
-            group_body.contains(r#"label "He said \"hi\"""#),
-            "emitter should escape inner quotes; got:\n{group_body}"
-        );
+    fn a_label_that_holds_quotes_reads_back_as_written() {
+        for label in [
+            r#"He said "hi""#,
+            r#"Peak ([[ max(depth{phase="probe"}) ]] deep)"#,
+            r#"a regex: {lane=~"a\d+"}"#,
+            r#""quoted from end to end""#,
+        ] {
+            for kind in [Kind::Plot, Kind::Table] {
+                let item = ReportItem {
+                    kind,
+                    name: "tricky".to_string(),
+                    label: Some(label.to_string()),
+                    body: "y1: max(depth)".to_string(),
+                    ..Default::default()
+                };
+                let stored = item.to_yaml_directive_string();
+                let back =
+                    parse_persisted_item(&stored).unwrap_or_else(|e| panic!("{e}\n{stored}"));
+                assert_eq!(back.label.as_deref(), Some(label), "{stored}");
+            }
+        }
     }
 
     #[test]

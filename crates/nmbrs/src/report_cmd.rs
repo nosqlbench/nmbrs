@@ -42,6 +42,7 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
         match rest.first().map(String::as_str) {
             Some("plot") => (KindFilter::Plot, rest[1..].to_vec()),
             Some("table") => (KindFilter::Table, rest[1..].to_vec()),
+            Some("stat") => (KindFilter::Stat, rest[1..].to_vec()),
             _ => (kind_filter, rest),
         }
     } else {
@@ -132,6 +133,14 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
         .map(|db| db.display().to_string())
         .collect::<Vec<_>>()
         .join(", ");
+    // `--clean` removes what an earlier render wrote and this report no
+    // longer declares, so it belongs to a render and to nothing else.
+    let clean = is_clean_mode(args);
+    if clean && !renders_report {
+        usage_exit(
+            "--clean applies to rendering a session's report: all, an item's name, a glob, or a figure number",
+        );
+    }
     let snapshot: Option<crate::report_sessions::Snapshot> = match (&out_dir, renders_report) {
         (Some(_), false) => usage_exit(
             "--out applies to rendering a session's report: all, an item's name, a glob, or a figure number",
@@ -258,8 +267,18 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
     // `--to`, which reaches the renderer through `passthrough`.
     // Without this, a workload declaring `to: sessiondir` would
     // make an explicit report command print nothing at all.
+    //
+    // One part of a declaration is kept. An item whose `to` names
+    // `html` is in the document beside the page, and a render that
+    // rewrote the page and left the document would make the two
+    // disagree: such an item goes to the document as well.
     for it in &mut items {
-        it.destinations = None;
+        use nmbrs_workload::report::Destination as D;
+        it.destinations = it
+            .destinations
+            .take()
+            .filter(|declared| declared.contains(&D::Html))
+            .map(|_| vec![D::SessionDir, D::Stdout, D::Html]);
     }
     let items = items;
 
@@ -278,7 +297,9 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
         output_root
     };
 
-    let artifacts_before = artifact_snapshot(&output_root);
+    // What this render writes is recorded as it is written (SRD-116 §6).
+    let recording =
+        renders_report.then(|| nmbrs_runtime::report_manifest::Recording::begin(&output_root));
 
     // Operator-visible summary of what's about to happen.
     // The prior silent zero-items behaviour was the
@@ -351,21 +372,6 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
         rebuild_wipe_targets(&items, &output_root);
     }
 
-    // `--clean` (only honored with the `all` target) wipes
-    // every `.png` and `.md` file in the session output
-    // directory before rendering. Use when the workload's
-    // `report:` block has changed (items renamed, removed,
-    // or relettered) and you want the resulting directory
-    // to exactly reflect the current declaration set —
-    // including no leftover artifact files from prior runs.
-    // Stronger than `--rebuild`: that one only deletes the
-    // markdown report files (`target_file` paths); this one
-    // also sweeps the individual plot PNGs and companion-
-    // table MDs.
-    if is_clean_mode(args) && rest.first().map(String::as_str) == Some("all") {
-        clean_wipe_artifacts(&output_root);
-    }
-
     // SRD-15 strict mode: when `--strict` is on the arg list
     // (or `NMBRS_STRICT=true`), figure-render no-data errors
     // remain hard failures. Without strict mode, "no-data"
@@ -390,6 +396,7 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
             workload_arg.as_deref(),
             &output_root,
             session_db.as_deref(),
+            &reference,
             strict,
         ),
         Some("figure") => {
@@ -403,6 +410,7 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
                 workload_arg.as_deref(),
                 &output_root,
                 session_db.as_deref(),
+                &reference,
                 strict,
             )
         }
@@ -422,6 +430,7 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
                 workload_arg.as_deref(),
                 &output_root,
                 session_db.as_deref(),
+                &reference,
                 strict,
             ),
             None => {
@@ -512,6 +521,7 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
                     workload_arg.as_deref(),
                     &output_root,
                     session_db.as_deref(),
+                    &reference,
                     strict,
                 )
             } else {
@@ -523,6 +533,7 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
                     workload_arg.as_deref(),
                     &output_root,
                     session_db.as_deref(),
+                    &reference,
                     strict,
                 )
             }
@@ -561,20 +572,6 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
         eprintln!("ERROR: {failure}");
     }
 
-    // Closing file inventory: everything new or modified under the
-    // output root since dispatch (index.md excluded — it is rewritten
-    // below on every invocation and would always appear).
-    let written = artifacts_written_since(&output_root, &artifacts_before);
-    if !written.is_empty() {
-        let listing = written.join(", ");
-        let prefix = format!(
-            "nmbrs report: wrote {} file(s) under {}: ",
-            written.len(),
-            output_root.display()
-        );
-        eprintln!("{prefix}{}", wrap_hint(&listing, prefix.chars().count()));
-    }
-
     // Refresh the session directory's `index.md` after every
     // `nmbrs report` invocation — even on partial-failure runs.
     // The index is a flat catalog of every artifact in the
@@ -588,6 +585,12 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
             "nmbrs report: failed to update {}: {e}",
             output_root.join("index.md").display()
         );
+    }
+
+    // Close the render's record: store the manifest, and with `--clean`
+    // remove what it holds that the report no longer declares.
+    if let Some(recording) = recording {
+        close_recording(recording, clean, &items, &output_root);
     }
 
     // SRD: figure-render failures are not skip-overable. The
@@ -692,7 +695,8 @@ fn refresh_session_index(output_root: &Path) -> std::io::Result<()> {
             .map(|(_, e)| e.to_ascii_lowercase())
             .unwrap_or_default();
         let category = match ext.as_str() {
-            "md" | "txt" => "reports",
+            // A report is a page or the document beside it (SRD-116 §7).
+            "md" | "txt" | "html" => "reports",
             "csv" | "tsv" | "json" | "jsonl" | "parquet" => "data",
             "png" | "svg" | "jpg" | "jpeg" | "gif" | "webp" | "pdf" => "figures",
             "log" => "logs",
@@ -794,6 +798,7 @@ fn refresh_session_index(output_root: &Path) -> std::io::Result<()> {
         f.write_all(body.as_bytes())?;
     }
     std::fs::rename(&tmp_path, &index_path)?;
+    nmbrs_runtime::report_manifest::wrote_target(&index_path);
     Ok(())
 }
 
@@ -1157,6 +1162,14 @@ fn forward_renderer_flags(
                 std::process::exit(1);
             }
         }
+        KindFilter::Stat => {
+            // A stat has no renderer of its own to hand flags to.
+            eprintln!(
+                "nmbrs report stat: a row of stats is rendered by the name of a stat in it \
+                 (`nmbrs report stat <name>`), and takes `--to` after the name"
+            );
+            std::process::exit(2);
+        }
         KindFilter::Any => {
             // Normally pre-empted by the dispatch-time check in
             // `report_command`; kept for callers that reach the
@@ -1204,6 +1217,7 @@ pub enum KindFilter {
     Any,
     Plot,
     Table,
+    Stat,
 }
 
 impl KindFilter {
@@ -1214,6 +1228,7 @@ impl KindFilter {
             (KindFilter::Any, _)
                 | (KindFilter::Plot, Kind::Plot)
                 | (KindFilter::Table, Kind::Table)
+                | (KindFilter::Stat, Kind::Stat)
         )
     }
 }
@@ -1238,10 +1253,20 @@ pub(crate) struct ResolvedItem {
     pub marker: Option<String>,
     /// Marker size (radius in pixels).
     pub marker_size: Option<f32>,
+    /// One color for every series of a plot (`color=#RRGGBB`).
+    pub color: Option<String>,
+    /// The image's width and height in pixels (`figure_width=`,
+    /// `figure_height=`). `None` is the renderer's own.
+    pub figure_width: Option<u32>,
+    pub figure_height: Option<u32>,
     /// SRD-46 target output file. `None` ⇒ default
     /// `summary.md`. Set by a preceding `file <filename>`
     /// directive in the same group.
     pub target_file: Option<String>,
+    /// `as <stem>`: the stem of the figure's own files, in place of
+    /// its name (SRD-46 §"The files of a figure"). `None` for the
+    /// default names.
+    pub stem: Option<String>,
     /// Per-series style overrides — one entry per `series
     /// <key>=<value>:<directives>` body line. Each entry binds a
     /// (key, value) discriminator to a `Style` with the same
@@ -1271,11 +1296,105 @@ pub(crate) struct ResolvedItem {
     /// How the item's section heading is written: the document's
     /// `headings` (SRD-116 §1).
     pub headings: nmbrs_workload::report::Headings,
+    /// The labels of the views the item is keyed by (SRD-113): a
+    /// table's rows, where its body's `group_by:` already names them
+    /// first, and a plot's series. Each is added to the `by (…)` list
+    /// of every aggregation of the item's queries.
+    pub view_keys: Vec<String>,
+    /// The labels the item is rendered once per tuple of
+    /// (`split_by:`). Empty for an item that is not split, and for
+    /// one rendering of a split.
+    pub split_by: Vec<String>,
+    /// The tuple this rendering of a split is restricted to. Empty
+    /// for an item that is not split.
+    pub split: Vec<(String, String)>,
+    /// A stat's row: the name of the row's first stat (SRD-116 §4).
+    /// The stats of a row are one item by the time a report renders
+    /// ([`crate::report_stat::rows`]), named for the row.
+    pub row: Option<String>,
     /// Why the item cannot be rendered, when resolving it found a
     /// reason: a computed value in its label or body that did not
     /// evaluate to one value. Rendering the item reports this and
     /// renders nothing, and the other items render.
     pub error: Option<String>,
+}
+
+impl ResolvedItem {
+    /// What this rendering reads of each query: keyed by the item's
+    /// views, restricted to its tuple (SRD-113).
+    pub(crate) fn scope(&self) -> crate::report_views::ViewScope {
+        crate::report_views::ViewScope {
+            by: self.view_keys.clone(),
+            only: self.split.clone(),
+        }
+    }
+
+    /// What a split adds to the item's name in its files and sections
+    /// (SRD-113): for one rendering, its tuple
+    /// (`__ds_small__tier_1m`); for the item before it is split, the
+    /// pattern its renderings follow (`__ds_*__tier_*`), which is what
+    /// a listing can say of files only a render finds. Nothing for an
+    /// item that is not split.
+    fn split_suffix(&self) -> String {
+        if self.split_by.is_empty() {
+            crate::report_views::tuple_suffix(&self.split)
+        } else {
+            crate::report_views::pattern_suffix(&self.split_by)
+        }
+    }
+
+    /// The item's name as its files and sections carry it: the name,
+    /// and what its split adds after it (`sweep__ds_small__tier_1m`).
+    pub(crate) fn name_in_files(&self) -> String {
+        format!("{}{}", self.name, self.split_suffix())
+    }
+
+    /// What the figure's companion files are named from: its `as`
+    /// stem, or its name, with a split rendering's tuple after it.
+    fn stem_or_name(&self) -> String {
+        match &self.stem {
+            Some(stem) => {
+                let (base, _) = Self::stem_and_extension(stem);
+                format!("{base}{}", self.split_suffix())
+            }
+            None => self.name_in_files(),
+        }
+    }
+
+    /// A stem, and the image extension it ends with when it names the
+    /// plot's format (`curve.svg`).
+    fn stem_and_extension(stem: &str) -> (&str, Option<&str>) {
+        for ext in [".svg", ".png"] {
+            if let Some(base) = stem.strip_suffix(ext) {
+                return (base, Some(ext));
+            }
+        }
+        (stem, None)
+    }
+
+    /// The file a table is written to: `<stem>.md`, or
+    /// `<name>_table.md` (SRD-46 §"The files of a figure"), a split
+    /// rendering's tuple after the stem or the name.
+    fn table_file(&self) -> String {
+        match &self.stem {
+            Some(_) => format!("{}.md", self.stem_or_name()),
+            None => format!("{}_table.md", self.name_in_files()),
+        }
+    }
+
+    /// The file a plot's image is written to: `<stem>.png`, the stem
+    /// itself when it ends `.svg` or `.png`, or `<name>_plot.png`. A
+    /// split rendering's tuple comes after the stem or the name, ahead
+    /// of the extension.
+    fn image_file(&self) -> String {
+        match &self.stem {
+            Some(stem) => {
+                let (_, ext) = Self::stem_and_extension(stem);
+                format!("{}{}", self.stem_or_name(), ext.unwrap_or(".png"))
+            }
+            None => crate::plot_metrics::stored_output_name(&self.name_in_files()),
+        }
+    }
 }
 
 /// Say what is wrong with the command line and exit as a usage error.
@@ -1420,39 +1539,84 @@ fn extract_workload(args: &[String]) -> (Option<PathBuf>, Vec<String>) {
 /// both the workload-source path and the session-db fallback —
 /// any new field on `ReportItem` needs to be threaded through
 /// here exactly once.
+/// Resolve one item for rendering.
+///
+/// `style` is what the cascade gives the item, its views among it, and
+/// `views` what each `@<view>` stands for (SRD-113). A table that is
+/// keyed by a view has the view's labels written into its body's
+/// `group_by:`, so everything that reads the body reads an ordinary
+/// table.
 fn resolve_item(
     item: &nmbrs_workload::report::ReportItem,
     style: &nmbrs_workload::report::Style,
     params: &std::collections::HashMap<String, String>,
     overlay: &ParamOverlay,
+    views: &nmbrs_workload::report::ViewSet,
 ) -> ResolvedItem {
+    use nmbrs_workload::report::Kind;
     let expand = |s: &str| nmbrs_runtime::runner::expand_workload_params(s, params);
     let texts = [
         item.label.as_deref(),
         Some(item.body.as_str()),
         item.target_file.as_deref(),
     ];
+    let named = |why: String| format!("{} '{}': {why}", item.kind.as_str(), item.name);
+    let (labels, view_error) = match style.views.for_kind(item.kind).labels(item.kind, views) {
+        Ok(labels) => (labels, None),
+        Err(e) => (Default::default(), Some(named(e))),
+    };
     let error = overlay
         .differing_in(texts.into_iter().flatten())
-        .map(|why| format!("{} '{}': {why}", item.kind.as_str(), item.name));
+        .map(named)
+        .or(view_error);
+    let body = match item.kind {
+        Kind::Table => {
+            nmbrs_workload::report::table_spec::under_view(&expand(&item.body), &labels.keys)
+        }
+        _ => expand(&item.body),
+    };
     ResolvedItem {
         name: item.name.clone(),
         kind: item.kind,
         label: item.label.as_deref().map(expand),
-        body: expand(&item.body),
+        body,
         palette: style.palette.clone(),
         line: style.line.clone(),
         width: style.width,
         marker: style.marker.clone(),
         marker_size: style.size,
+        color: style.color.clone(),
+        figure_width: style.figure_width,
+        figure_height: style.figure_height,
         target_file: item.target_file.as_deref().map(expand),
+        stem: item.as_stem.clone(),
         series_overrides: style.series.clone(),
         with_table: item.with_table,
         with_tables: item.with_tables.clone(),
         destinations: style.destinations.clone(),
         headings: Default::default(),
+        view_keys: labels.keys,
+        split_by: labels.split_by,
+        split: Vec::new(),
+        row: item.row.clone(),
         error,
     }
+}
+
+/// An item resolved with no params, no overlay and no views: what a
+/// test of what happens to resolved items starts from.
+#[cfg(test)]
+pub(crate) fn resolve_item_for_test(
+    item: &nmbrs_workload::report::ReportItem,
+    style: &nmbrs_workload::report::Style,
+) -> ResolvedItem {
+    resolve_item(
+        item,
+        style,
+        &Default::default(),
+        &ParamOverlay::default(),
+        &Default::default(),
+    )
 }
 
 /// What a render adds to the params its session recorded.
@@ -1502,9 +1666,22 @@ impl ParamOverlay {
     }
 }
 
-/// Filter the resolved items to `Kind::Plot` and project to
-/// `(name, body)` pairs — the shape `plot_metrics` consumes
-/// when looking up a named plot by `--name` or by `all`.
+/// A report's plot as `nmbrs report plot` renders it by name.
+pub(crate) struct NamedPlot {
+    /// The item's name.
+    pub name: String,
+    /// Its body, the per-series styles written back into it.
+    pub body: String,
+    /// The labels of the views its series are keyed by (SRD-113).
+    pub view_keys: Vec<String>,
+    /// The labels it is rendered once per tuple of. A plot that has
+    /// any is the report's to render (`nmbrs report <name>`).
+    pub split_by: Vec<String>,
+}
+
+/// Filter the resolved items to `Kind::Plot` and project to what
+/// `plot_metrics` consumes when looking up a named plot by `--name`
+/// or by `all`.
 /// Single source of truth: both the report-rendering pipeline
 /// and the plot-rendering pipeline route through
 /// [`resolve_items`], so `with-table` / `target` / style
@@ -1512,7 +1689,7 @@ impl ParamOverlay {
 pub(crate) fn plot_body_specs(
     workload_path: Option<&Path>,
     session_db: Option<&Path>,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<Vec<NamedPlot>, String> {
     use nmbrs_workload::report::Kind;
     let report = resolve_items(workload_path, session_db, false, &ParamOverlay::default())?;
     Ok(report
@@ -1550,7 +1727,12 @@ pub(crate) fn plot_body_specs(
                 }
                 body.push('\n');
             }
-            (i.name, body)
+            NamedPlot {
+                name: i.name,
+                body,
+                view_keys: i.view_keys,
+                split_by: i.split_by,
+            }
         })
         .collect())
 }
@@ -1587,9 +1769,12 @@ impl ResolvedReport {
     }
 
     /// Give every item what it takes from the report around it: the
-    /// document's heading style, and the values its words quote from
+    /// stats of a row are put together, and each item is given the
+    /// document's heading style and the values its words quote from
     /// the session at `db_path` (SRD-116 §3).
     fn finish(mut self, db_path: &Path) -> Self {
+        // The stats of a row are one item from here on (SRD-116 §4).
+        self.items = crate::report_stat::rows(std::mem::take(&mut self.items));
         for item in &mut self.items {
             item.headings = self.document.headings;
         }
@@ -1680,11 +1865,21 @@ fn report_from_workload(
         } else {
             &workload.report
         };
+    // What each `@<view>` of the report stands for (SRD-113): the
+    // anchors of the workload's scenarios. A report that names none
+    // asks nothing of them.
+    let views = if report.names_views() {
+        let views = nmbrs_workload::report_synth::anchor_views(workload)?;
+        report.check_views(&views)?;
+        views
+    } else {
+        Default::default()
+    };
     let mut items: Vec<ResolvedItem> = Vec::new();
     for group in &report.groups {
         for item in &group.items {
             let style = report.effective_style(group, item);
-            items.push(resolve_item(item, &style, &params, overlay));
+            items.push(resolve_item(item, &style, &params, overlay, &views));
         }
     }
     // The document and the reference series are the workload's own
@@ -1762,8 +1957,9 @@ pub(crate) fn resolve_items(
     let mut params = report_inputs::session_params(&conn);
     params.extend(cli.iter().map(|(k, v)| (k.clone(), v.clone())));
     let rows = nmbrs_metrics::reporters::sqlite::latest_execution_metadata_like(&conn, "report.%");
+    // What each `@<view>` of a stored item stands for (SRD-113).
+    let views = report_inputs::stored_views(&db_path)?;
     let mut out: Vec<(Option<usize>, ResolvedItem)> = Vec::new();
-    let default_style = nmbrs_workload::report::Style::default();
     for row in rows {
         // The db value is one item's persisted form (header line +
         // indented directives, per
@@ -1776,9 +1972,11 @@ pub(crate) fn resolve_items(
             continue;
         }
         match nmbrs_workload::report::parse_persisted_item(&row.1) {
+            // A stored item carries the style the cascade gave it
+            // (SRD-46 "Persistence"); the session holds no `defaults`.
             Ok(item) => out.push((
                 item.order,
-                resolve_item(&item, &default_style, &params, overlay),
+                resolve_item(&item, &item.style, &params, overlay, &views),
             )),
             Err(e) => eprintln!(
                 "nmbrs report: stored item `{}` does not parse and is left out: {e}",
@@ -1923,43 +2121,6 @@ fn content_hint(item: &ResolvedItem) -> String {
     }
 }
 
-/// Flat (name → mtime) snapshot of the files directly under the
-/// report output root. Input to [`artifacts_written_since`].
-fn artifact_snapshot(
-    root: &Path,
-) -> std::collections::HashMap<std::path::PathBuf, std::time::SystemTime> {
-    let mut out = std::collections::HashMap::new();
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_file()
-                && let Ok(md) = e.metadata()
-                && let Ok(mtime) = md.modified()
-            {
-                out.insert(p, mtime);
-            }
-        }
-    }
-    out
-}
-
-/// File names (relative to the root) created or modified since the
-/// snapshot, sorted. `index.md` is excluded — the per-invocation
-/// index rewrite would name it every time.
-fn artifacts_written_since(
-    root: &Path,
-    before: &std::collections::HashMap<std::path::PathBuf, std::time::SystemTime>,
-) -> Vec<String> {
-    let mut out: Vec<String> = artifact_snapshot(root)
-        .into_iter()
-        .filter(|(p, mtime)| before.get(p) != Some(mtime))
-        .filter_map(|(p, _)| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .filter(|n| n != "index.md")
-        .collect();
-    out.sort();
-    out
-}
-
 /// Wrap a listing hint at its comma boundaries so long column lists
 /// never wrap mid-name in the terminal; continuation lines align
 /// under the hint column. Width comes from the tty (single line when
@@ -2002,6 +2163,7 @@ fn print_listing(items: &[ResolvedItem], filter: KindFilter) {
         KindFilter::Any => "items",
         KindFilter::Plot => "plots",
         KindFilter::Table => "tables",
+        KindFilter::Stat => "rows of stats",
     };
     let total = items.iter().filter(|i| filter.matches(i.kind)).count();
     if total == 0 {
@@ -2038,10 +2200,17 @@ fn print_listing(items: &[ResolvedItem], filter: KindFilter) {
             Kind::Plot | Kind::Table => {
                 fig_num += 1;
                 let hint = content_hint(item);
-                let display = match item.label.as_deref() {
+                let mut display = match item.label.as_deref() {
                     Some(l) if !l.is_empty() => format!("\"{l}\" — {hint}"),
                     _ => hint,
                 };
+                // What the item takes from the workload's views.
+                if !item.view_keys.is_empty() {
+                    display.push_str(&format!(" — keyed by {}", item.view_keys.join(", ")));
+                }
+                if !item.split_by.is_empty() {
+                    display.push_str(&format!(" — one for each {}", item.split_by.join(", ")));
+                }
                 let prefix = format!(
                     "  {fig_num:3} — {name:24} {kind:6} ",
                     name = item.name,
@@ -2068,6 +2237,25 @@ fn print_listing(items: &[ResolvedItem], filter: KindFilter) {
                     name = item.name,
                     kind = item.kind.as_str()
                 );
+            }
+            Kind::Stat => {
+                // A row of stats, named for its first: its heading,
+                // then the stats in it.
+                let label = item.label.as_deref().unwrap_or("");
+                let mut display = format!(
+                    "\"{label}\" — {}",
+                    crate::report_stat::members(item).join(", ")
+                );
+                if !item.split_by.is_empty() {
+                    display.push_str(&format!(" — one for each {}", item.split_by.join(", ")));
+                }
+                let prefix = format!(
+                    "    S — {name:24} {kind:6} ",
+                    name = item.name,
+                    kind = item.kind.as_str()
+                );
+                let indent = prefix.chars().count();
+                println!("{prefix}{}", wrap_hint(&display, indent));
             }
             Kind::File => {
                 let label = item.label.as_deref().unwrap_or("");
@@ -2127,6 +2315,13 @@ fn print_listing(items: &[ResolvedItem], filter: KindFilter) {
     if plots > 0 {
         parts.push(format!("{plots} plot(s)"));
     }
+    let stat_rows = shown
+        .iter()
+        .filter(|i| matches!(i.kind, Kind::Stat))
+        .count();
+    if stat_rows > 0 {
+        parts.push(format!("{stat_rows} row(s) of stats"));
+    }
     if texts > 0 {
         parts.push(format!("{texts} text section(s)"));
     }
@@ -2151,7 +2346,11 @@ fn print_listing(items: &[ResolvedItem], filter: KindFilter) {
             outputs.push(target);
         }
         if matches!(i.kind, Kind::Table) {
-            let t = format!("{}_table.md", i.name);
+            // A table that is split writes a file for each tuple the
+            // session holds, which only a render finds: the listing
+            // names them by their pattern.
+            // (`by_lane__depth_*_table.md`).
+            let t = i.table_file();
             if !outputs.contains(&t) {
                 outputs.push(t);
             }
@@ -2172,6 +2371,9 @@ fn print_listing(items: &[ResolvedItem], filter: KindFilter) {
     }
 }
 
+// Selector + render context threaded explicitly; the sibling
+// `render_by_*` helpers share this shape.
+#[allow(clippy::too_many_arguments)]
 fn render_all(
     items: &[ResolvedItem],
     filter: KindFilter,
@@ -2179,6 +2381,7 @@ fn render_all(
     workload_arg: Option<&str>,
     output_root: &Path,
     session_db: Option<&Path>,
+    reference: &[nmbrs_workload::report::ReferenceSeries],
     strict: bool,
 ) -> Vec<String> {
     // SRD-46: figure numbers count only plot+table items, in
@@ -2201,6 +2404,11 @@ fn render_all(
         return failures;
     }
     eprintln!("nmbrs report: rendering {} item(s)…", to_render);
+    // A render of every item is a render of the whole report, which is
+    // what an HTML document is written from (SRD-116 §7).
+    if matches!(filter, KindFilter::Any) {
+        crate::report_html::begin();
+    }
     let mut idx = 0;
     for item in items.iter() {
         if item.kind.is_figure() {
@@ -2229,14 +2437,17 @@ fn render_all(
             item.kind.as_str(),
             item.name
         );
-        if let Err(e) = render_one(
-            fig_num,
-            item,
-            passthrough,
-            workload_arg,
-            output_root,
-            session_db,
-        ) {
+        if let Err(e) = nmbrs_runtime::report_manifest::Recording::item(&item.name, || {
+            render_one(
+                fig_num,
+                item,
+                passthrough,
+                workload_arg,
+                output_root,
+                session_db,
+                reference,
+            )
+        }) {
             classify_render_error(e, strict, &mut failures);
         }
     }
@@ -2278,65 +2489,75 @@ fn is_rebuild_mode(args: &[String]) -> bool {
     args.iter().any(|a| a == "--rebuild") || env_flag_or_exit("NMBRS_REPORT_REBUILD")
 }
 
-/// True when `--clean` is on the arg list. Activates the
-/// blanket-wipe code path that removes every `.png` and
-/// `.md` file from the session output directory before
-/// rendering. Use case: the operator has reshaped the
-/// workload's `report:` block (renamed / removed items)
-/// and wants the post-render directory to be exactly the
-/// current declaration set — no orphan artifacts from
-/// prior runs.
+/// True when `--clean` is on the arg list (or `NMBRS_REPORT_CLEAN`
+/// is set): the render ends by removing the report artifacts an
+/// earlier render recorded in the directory's manifest and the
+/// current report no longer declares (SRD-64 §2.0, SRD-116 §6).
 fn is_clean_mode(args: &[String]) -> bool {
     args.iter().any(|a| a == "--clean") || env_flag_or_exit("NMBRS_REPORT_CLEAN")
 }
 
-/// Remove every top-level `.png` and `.md` file under
-/// `output_root`. Called before `report all` when
-/// `--clean` is set. Non-recursive on purpose — we only
-/// touch artifacts in the session's own directory, not
-/// any nested `metrics/` / `traces/` / `vectordata/`
-/// directories that other systems own.
-///
-/// Best-effort: missing-files and read-dir failures are
-/// reported but don't abort. The render itself will fail
-/// with a clearer message if it can't write.
-fn clean_wipe_artifacts(output_root: &Path) {
-    let entries = match std::fs::read_dir(output_root) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!(
-                "nmbrs report: --clean: could not read directory '{}': {e}",
-                output_root.display(),
-            );
-            return;
-        }
+/// Close a render's record into `output_root`'s manifest, and say what
+/// the render wrote and what `--clean` removed.
+fn close_recording(
+    recording: nmbrs_runtime::report_manifest::Recording,
+    clean: bool,
+    items: &[ResolvedItem],
+    output_root: &Path,
+) {
+    let mut targets: std::collections::BTreeSet<String> = crate::report_frame::target_files(items)
+        .into_keys()
+        .collect();
+    // The default report file and the index are the render's own.
+    targets.insert(crate::report_frame::DEFAULT_FILE.to_string());
+    targets.insert("index.md".to_string());
+    let remove_section =
+        |file: &Path, anchor: &str| crate::report::remove_named_section(file, anchor).map(|_| ());
+    let declared = nmbrs_runtime::report_manifest::Declared {
+        items: items.iter().map(|i| i.name.clone()).collect(),
+        targets,
+        remove_section: &remove_section,
     };
-    let mut removed: usize = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-            continue;
-        };
-        if ext != "png" && ext != "md" {
-            continue;
-        }
-        match std::fs::remove_file(&path) {
-            Ok(()) => {
-                removed += 1;
-            }
-            Err(e) => eprintln!(
-                "nmbrs report: --clean: could not remove '{}': {e}",
-                path.display(),
-            ),
-        }
+    let finished = recording.finish(clean.then_some(&declared));
+    // The closing inventory. The index is rewritten by every render,
+    // so naming it each time says nothing.
+    let written: Vec<&str> = finished
+        .written
+        .iter()
+        .map(String::as_str)
+        .filter(|name| *name != "index.md")
+        .collect();
+    if !written.is_empty() {
+        let listing = written.join(", ");
+        let prefix = format!(
+            "nmbrs report: wrote {} file(s) under {}: ",
+            written.len(),
+            output_root.display()
+        );
+        eprintln!("{prefix}{}", wrap_hint(&listing, prefix.chars().count()));
     }
-    eprintln!(
-        "nmbrs report: --clean removed {removed} artifact file(s) from '{}'",
-        output_root.display(),
-    );
+    for note in &finished.notes {
+        eprintln!("nmbrs report: {note}");
+    }
+    if clean {
+        for path in &finished.removed {
+            eprintln!(
+                "nmbrs report: --clean removed {}",
+                output_root.join(path).display()
+            );
+        }
+        for (path, anchor) in &finished.removed_sections {
+            eprintln!(
+                "nmbrs report: --clean removed section '{anchor}' of {}",
+                output_root.join(path).display()
+            );
+        }
+        eprintln!(
+            "nmbrs report: --clean removed {} file(s) and {} section(s) the report no longer declares",
+            finished.removed.len(),
+            finished.removed_sections.len()
+        );
+    }
 }
 
 /// Delete every report markdown file that the resolved
@@ -2392,6 +2613,7 @@ fn rebuild_wipe_targets(items: &[ResolvedItem], output_root: &Path) {
 pub fn render_session_reports(db_path: &Path) -> Result<usize, Vec<String>> {
     let resolved =
         resolve_items(None, Some(db_path), false, &ParamOverlay::default()).map_err(|e| vec![e])?;
+    let resolved_reference = resolved.reference;
     let mut items = resolved.items;
     if items.is_empty() {
         return Ok(0);
@@ -2424,6 +2646,7 @@ pub fn render_session_reports(db_path: &Path) -> Result<usize, Vec<String>> {
         None,
         &output_root,
         Some(db_path),
+        &resolved_reference,
         strict,
     );
     if failures.is_empty() {
@@ -2455,6 +2678,7 @@ fn render_by_index(
     workload_arg: Option<&str>,
     output_root: &Path,
     session_db: Option<&Path>,
+    reference: &[nmbrs_workload::report::ReferenceSeries],
     strict: bool,
 ) -> Vec<String> {
     let indices = match parse_figure_selector(n_arg) {
@@ -2475,6 +2699,7 @@ fn render_by_index(
         workload_arg,
         output_root,
         session_db,
+        reference,
         strict,
     )
 }
@@ -2490,6 +2715,7 @@ fn render_by_indices(
     workload_arg: Option<&str>,
     output_root: &Path,
     session_db: Option<&Path>,
+    reference: &[nmbrs_workload::report::ReferenceSeries],
     strict: bool,
 ) -> Vec<String> {
     let mut failures: Vec<String> = Vec::new();
@@ -2508,7 +2734,17 @@ fn render_by_indices(
             );
             std::process::exit(2);
         }
-        if let Err(e) = render_one(n, item, passthrough, workload_arg, output_root, session_db) {
+        if let Err(e) = nmbrs_runtime::report_manifest::Recording::item(&item.name, || {
+            render_one(
+                n,
+                item,
+                passthrough,
+                workload_arg,
+                output_root,
+                session_db,
+                reference,
+            )
+        }) {
             classify_render_error(e, strict, &mut failures);
         }
     }
@@ -2590,6 +2826,7 @@ fn render_by_glob(
     workload_arg: Option<&str>,
     output_root: &Path,
     session_db: Option<&Path>,
+    reference: &[nmbrs_workload::report::ReferenceSeries],
     strict: bool,
 ) -> Vec<String> {
     // Build (figure_num, item) pairs for figures that pass the
@@ -2604,7 +2841,13 @@ fn render_by_glob(
         if !filter.matches(item.kind) {
             continue;
         }
-        if !glob_matches(glob, &item.name) {
+        // A row of stats is selected by the name of any stat in it.
+        let named = glob_matches(glob, &item.name)
+            || (item.kind == nmbrs_workload::report::Kind::Stat
+                && crate::report_stat::members(item)
+                    .iter()
+                    .any(|stat| glob_matches(glob, stat)));
+        if !named {
             continue;
         }
         matches.push((fig_num, item));
@@ -2615,7 +2858,17 @@ fn render_by_glob(
     }
     let mut failures: Vec<String> = Vec::new();
     for (n, item) in matches {
-        if let Err(e) = render_one(n, item, passthrough, workload_arg, output_root, session_db) {
+        if let Err(e) = nmbrs_runtime::report_manifest::Recording::item(&item.name, || {
+            render_one(
+                n,
+                item,
+                passthrough,
+                workload_arg,
+                output_root,
+                session_db,
+                reference,
+            )
+        }) {
             classify_render_error(e, strict, &mut failures);
         }
     }
@@ -2632,6 +2885,7 @@ fn render_by_glob(
 /// which currently exits the process on its own errors —
 /// when that gets refactored to return Result, table
 /// failures should funnel through the same path as plots.
+#[allow(clippy::too_many_arguments)]
 fn render_one(
     n: usize,
     item: &ResolvedItem,
@@ -2639,6 +2893,7 @@ fn render_one(
     workload_arg: Option<&str>,
     output_root: &Path,
     session_db: Option<&Path>,
+    reference: &[nmbrs_workload::report::ReferenceSeries],
 ) -> Result<(), String> {
     use nmbrs_workload::report::Kind;
     // File items are scope directives — they don't render
@@ -2651,8 +2906,80 @@ fn render_one(
         return Err(error.clone());
     }
     if matches!(item.kind, Kind::Text) {
-        render_text(item, output_root);
+        render_text(item, routed(item, passthrough)?.as_deref(), output_root);
         return Ok(());
+    }
+    // An item that is split is rendered once for each tuple of its
+    // split labels (SRD-113). Each rendering is the item restricted to
+    // its tuple, and renders as an item does: its own section, its own
+    // files, the item's figure number.
+    if !item.split_by.is_empty() {
+        let db = session_db
+            .map(Path::to_path_buf)
+            .unwrap_or_else(nmbrs_runtime::session::latest_metrics_db);
+        let renderings = crate::report_views::renderings(item, &db, reference)
+            .map_err(|e| format!("{} '{}': {e}", item.kind.as_str(), item.name))?;
+        let mut rendered = 0usize;
+        let mut empty: Vec<(String, String)> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+        for one in &renderings {
+            let result = render_one(
+                n,
+                one,
+                passthrough,
+                workload_arg,
+                output_root,
+                session_db,
+                reference,
+            );
+            match result {
+                Ok(()) => rendered += 1,
+                Err(e) if crate::plot_metrics::is_no_data_error(&e) => {
+                    empty.push((crate::report_views::tuple_text(&one.split), e))
+                }
+                Err(e) => failed.push(format!(
+                    "{}: {e}",
+                    crate::report_views::tuple_text(&one.split)
+                )),
+            }
+        }
+        // A rendering that failed is the item's failure. Renderings
+        // with no data are no data for the item when none rendered;
+        // beside ones that did, each is said and the item stands.
+        if !failed.is_empty() {
+            return Err(failed.join("; "));
+        }
+        if rendered == 0 {
+            return match empty.into_iter().next() {
+                Some((_, first)) => Err(first),
+                None => Ok(()),
+            };
+        }
+        for (tuple, why) in &empty {
+            eprintln!(
+                "WARNING: {} '{}' has no data for {tuple}: {}",
+                item.kind.as_str(),
+                item.name,
+                crate::plot_metrics::strip_no_data_prefix(why)
+            );
+        }
+        return Ok(());
+    }
+    let scope = item.scope();
+    let db = session_db
+        .map(Path::to_path_buf)
+        .unwrap_or_else(nmbrs_runtime::session::latest_metrics_db);
+    crate::report_views::note_outside(item, &db, reference);
+    // A row of stats is drawn here: it has no file and no figure
+    // number, and nothing of a table's command line applies to it.
+    if matches!(item.kind, Kind::Stat) {
+        let to = routed(item, passthrough)?.unwrap_or_else(|| {
+            vec![
+                nmbrs_workload::report::Destination::SessionDir,
+                nmbrs_workload::report::Destination::Stdout,
+            ]
+        });
+        return crate::report_stat::render(item, &to, output_root, &db, reference);
     }
     let mut base: Vec<String> = Vec::new();
     if let Some(w) = workload_arg {
@@ -2680,7 +3007,7 @@ fn render_one(
     // the plot renderer to look the plot up again, and the item in
     // hand is already the one to draw.
     if matches!(item.kind, Kind::Table) {
-        base.push(format!("--name={}", item.name));
+        base.push(format!("--name={}", item.name_in_files()));
     }
     base.push("--figure-num".into());
     base.push(n.to_string());
@@ -2749,6 +3076,18 @@ fn render_one(
             base.push("--marker-size".into());
             base.push(s.to_string());
         }
+        if let Some(c) = item.color.as_deref() {
+            base.push("--color".into());
+            base.push(c.to_string());
+        }
+        if let Some(w) = item.figure_width {
+            base.push("--width".into());
+            base.push(w.to_string());
+        }
+        if let Some(h) = item.figure_height {
+            base.push("--height".into());
+            base.push(h.to_string());
+        }
         // Per-series style overrides. One `--style` flag per
         // override, repeated. Value form is the brace-free
         // directive list `key=value:k=v k=v` so the renderer
@@ -2798,13 +3137,13 @@ fn render_one(
                 argv.push("--output".into());
                 argv.push(
                     output_root
-                        .join(crate::plot_metrics::stored_output_name(&item.name))
+                        .join(item.image_file())
                         .to_string_lossy()
                         .into_owned(),
                 );
             }
             let plot_result =
-                crate::plot_metrics::plot_metrics_command_result(&argv).map_err(|e| {
+                crate::plot_metrics::plot_item(&argv, reference, &scope).map_err(|e| {
                     if crate::plot_metrics::is_no_data_error(&e) {
                         format!(
                             "{}plot '{}' has no data: {}",
@@ -2829,8 +3168,12 @@ fn render_one(
             // logged but doesn't replace the plot's
             // success/failure return.
             if plot_result.is_ok() {
+                // A companion table goes where its plot goes.
+                let to = routed(item, passthrough)?;
+                let to = to.as_deref();
                 if item.with_table
-                    && let Err(e) = render_companion_table(n, item, output_root, session_db, &[])
+                    && let Err(e) =
+                        render_companion_table(n, item, output_root, session_db, &[], to)
                 {
                     eprintln!(
                         "WARNING: companion table for plot '{}' failed: {e}",
@@ -2854,9 +3197,14 @@ fn render_one(
                                     .cloned()
                                     .zip(tuple.iter().cloned())
                                     .collect();
-                                if let Err(e) =
-                                    render_companion_table(n, item, output_root, session_db, &pairs)
-                                {
+                                if let Err(e) = render_companion_table(
+                                    n,
+                                    item,
+                                    output_root,
+                                    session_db,
+                                    &pairs,
+                                    to,
+                                ) {
                                     eprintln!(
                                         "WARNING: faceted companion table for \
                                          plot '{}' ({pairs:?}) failed: {e}",
@@ -2890,7 +3238,7 @@ fn render_one(
             // which scattered sidecars outside the declared
             // output dir whenever the two differed.)
             let mut argv = base;
-            let out = output_root.join(format!("{}_table.md", item.name));
+            let out = output_root.join(item.table_file());
             argv.push("--output".into());
             argv.push(out.to_string_lossy().into_owned());
             // Pass the item's own spec body, the way `plot_body_specs` does for
@@ -2907,13 +3255,40 @@ fn render_one(
             // a table whose phases didn't run has no rows, and
             // that must not abort the remaining items.
             argv.push("--empty-ok".into());
-            match crate::summary::summary_command(&argv).as_slice() {
+            match crate::summary::summary_tables(&argv, Some(&scope)).as_slice() {
                 [] => Ok(()),
                 failures => Err(failures.join("; ")),
             }
         }
-        Kind::Text | Kind::File | Kind::Details => unreachable!(),
+        Kind::Stat | Kind::Text | Kind::File | Kind::Details => unreachable!(),
     }
+}
+
+/// Where an item is delivered, as its renderer is told: what `--to`
+/// on the command line says, and otherwise what the entry point
+/// resolved for the item. `None` is neither, and the renderer's own
+/// default applies.
+fn routed(
+    item: &ResolvedItem,
+    passthrough: &[String],
+) -> Result<Option<Vec<nmbrs_workload::report::Destination>>, String> {
+    let mut words = passthrough.iter();
+    while let Some(word) = words.next() {
+        let given = match word.strip_prefix("--to=") {
+            Some(list) => Some(list),
+            None if word == "--to" => Some(
+                words
+                    .next()
+                    .map(String::as_str)
+                    .ok_or("`--to` is followed by a destination")?,
+            ),
+            None => None,
+        };
+        if let Some(list) = given {
+            return nmbrs_workload::report::Destination::parse_list(list).map(Some);
+        }
+    }
+    Ok(item.destinations.clone())
 }
 
 /// Render a companion table for a plot whose body declared
@@ -2930,12 +3305,18 @@ fn render_one(
 /// plot's `y*` queries, call `summary_command`, and let it
 /// do the markdown emission via the same path tables use
 /// today.
+///
+/// `to` is where the plot is routed, and the table goes there with
+/// it: the page, the HTML document, a console. `None` is a plot that
+/// was routed nowhere in particular, and the table renderer's own
+/// default applies.
 fn render_companion_table(
     plot_figure_num: usize,
     item: &ResolvedItem,
     output_root: &Path,
     session_db: Option<&Path>,
     facet: &[(String, String)],
+    to: Option<&[nmbrs_workload::report::Destination]>,
 ) -> Result<(), String> {
     let columns = extract_y_queries(&item.body);
     if columns.is_empty() {
@@ -2999,6 +3380,13 @@ fn render_companion_table(
             facet.iter().map(|(k, _)| k.as_str()).collect();
         group_by.retain(|k| !facet_keys.contains(k.as_str()));
     }
+    // The plot's views key its companion as they key its series
+    // (SRD-113): their labels are the first rows' keys. The labels of
+    // the tuple a split rendering is restricted to are one value
+    // throughout, and key nothing.
+    let scope = item.scope();
+    let mut group_by = crate::report_views::ahead_of(&scope.by, &group_by);
+    group_by.retain(|k| !scope.only.iter().any(|(label, _)| label == k));
 
     // Encode columns + group_by into a summary spec string
     // (`query <col>: <expr>` / `group_by: <keys>`). The summary
@@ -3016,7 +3404,7 @@ fn render_companion_table(
     let plot_label = item
         .label
         .clone()
-        .unwrap_or_else(|| crate::report::prettify_name(&item.name));
+        .unwrap_or_else(|| nmbrs_workload::report::heading::prettify_name(&item.name));
     // Facet suffix folded into both the markdown section
     // name (so each table gets its own anchor / file slot)
     // and the heading label (so the operator can see which
@@ -3027,10 +3415,10 @@ fn render_companion_table(
     // (matches the user-facing rule in
     //  docs/SRD/46_reports.md / per workload guidance.)
     let (basename, name_arg) = if facet.is_empty() {
-        let stem = format!("{}_table", item.name);
+        let stem = format!("{}_table", item.stem_or_name());
         (stem.clone(), stem)
     } else {
-        let mut s = item.name.clone();
+        let mut s = item.stem_or_name();
         for (k, v) in facet {
             s.push_str("__");
             s.push_str(&sanitize_for_anchor(k));
@@ -3069,7 +3457,13 @@ fn render_companion_table(
     argv.push(out.to_string_lossy().into_owned());
     argv.push(spec);
     argv.push("--empty-ok".into());
-    match crate::summary::summary_command(&argv).as_slice() {
+    // Routed as the plot is. With nothing said the table renderer's
+    // own default applies, as it does for a table of the report.
+    if let Some(to) = to {
+        argv.push("--to".into());
+        argv.push(to.iter().map(|d| d.as_str()).collect::<Vec<_>>().join(","));
+    }
+    match crate::summary::summary_tables(&argv, Some(&scope)).as_slice() {
         [] => Ok(()),
         failures => Err(failures.join("; ")),
     }
@@ -3216,107 +3610,25 @@ fn discover_faceted_tuples(
     Ok(seen.into_iter().collect())
 }
 
-/// Pull every `y[N]: <query>` line out of a plot body,
-/// returning `(column_name, query)` pairs. The column name
-/// is sourced from the plot's legend declarations so the
-/// companion table's headers mirror the plot legend:
-///   1. Per-axis `yN-legend:` template (singular) wins.
-///   2. Positional `y-legends: [t1, t2, t3]` (axis index).
-///   3. Bare axis tag (`y1` / `y2` / …) when no legend
-///      template is declared.
+/// Every y query of a plot's body, as `(column_name, query)` pairs
+/// for the plot's companion table. The plot's own parser reads the
+/// body, so the table has the queries the plot draws, in the order
+/// `y-legends` names them, each headed by its legend, or by its axis
+/// (`y1`, `y2`, …) when it has none.
 ///
 /// `[placeholder]` tokens (e.g. `[optimize_for]`) are
 /// stripped — the table already breaks down by those labels
 /// in their own columns, so leaving the placeholder text
 /// would make headers noisier than they need to be.
+///
+/// A body the plot's parser refuses has no queries here: the plot
+/// itself has already failed with the parser's message.
 fn extract_y_queries(body: &str) -> Vec<(String, String)> {
-    let axis_tag = |prefix: &str| -> &'static str {
-        match prefix {
-            "y:" | "y1:" => "y1",
-            "y2:" => "y2",
-            "y3:" => "y3",
-            "y4:" => "y4",
-            _ => unreachable!(),
-        }
-    };
-    // Pre-scan for legend declarations.
-    let mut per_axis_legend: std::collections::HashMap<&'static str, String> =
-        std::collections::HashMap::new();
-    let mut positional: Vec<String> = Vec::new();
-    for line in body.lines() {
-        let line = line.trim();
-        for pfx in [
-            "y-legend:",
-            "y1-legend:",
-            "y2-legend:",
-            "y3-legend:",
-            "y4-legend:",
-        ] {
-            if let Some(rest) = line.strip_prefix(pfx) {
-                let key = match pfx {
-                    "y-legend:" | "y1-legend:" => "y1",
-                    "y2-legend:" => "y2",
-                    "y3-legend:" => "y3",
-                    "y4-legend:" => "y4",
-                    _ => unreachable!(),
-                };
-                per_axis_legend.insert(key, strip_outer_quotes(rest.trim()).to_string());
-            }
-        }
-        if let Some(rest) = line.strip_prefix("y-legends:") {
-            // `[a, b, "c d", …]` — same shape as the plot
-            // parser's `split_array_value`. Quoted entries
-            // keep their inner whitespace; unquoted bare
-            // tokens are trimmed.
-            let trimmed = rest.trim();
-            if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                positional = split_legend_array(inner);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for line in body.lines() {
-        let line = line.trim();
-        for prefix in ["y:", "y1:", "y2:", "y3:", "y4:"] {
-            if let Some(rest) = line.strip_prefix(prefix) {
-                let key = axis_tag(prefix);
-                let axis_idx: usize = match key {
-                    "y1" => 0,
-                    "y2" => 1,
-                    "y3" => 2,
-                    "y4" => 3,
-                    _ => 0,
-                };
-                let col_name = per_axis_legend
-                    .get(key)
-                    .cloned()
-                    .or_else(|| positional.get(axis_idx).cloned())
-                    .unwrap_or_else(|| key.to_string());
-                let col_name = strip_legend_placeholders(&col_name);
-                // Compact pair shorthand (`(M_x, M_y[, *|label]){...}
-                // by (...)`) isn't valid metricsql — decompose to
-                // the underlying y query before exposing the value
-                // to downstream metricsql parsers (e.g. the
-                // `with-tables` label-tuple discovery in
-                // discover_faceted_tuples). When the value isn't a
-                // shorthand, pass through verbatim.
-                let raw = rest.trim().to_string();
-                let y_query = crate::plot_metrics::try_decompose_y_query(&raw).unwrap_or(raw);
-                out.push((col_name, y_query));
-                break;
-            }
-        }
-    }
-    out
-}
-
-/// Strip a single layer of `"…"` or `'…'` from a token.
-fn strip_outer_quotes(s: &str) -> &str {
-    let s = s.trim();
-    s.strip_prefix('"')
-        .and_then(|t| t.strip_suffix('"'))
-        .or_else(|| s.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')))
-        .unwrap_or(s)
+    crate::plot_metrics::y_queries_of(body)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(heading, query)| (strip_legend_placeholders(&heading), query))
+        .collect()
 }
 
 /// Drop `[placeholder]` tokens from a legend template — the
@@ -3350,49 +3662,6 @@ fn strip_legend_placeholders(s: &str) -> String {
     } else {
         cleaned
     }
-}
-
-/// Split `y-legends:` array contents on top-level commas,
-/// preserving quoted entries verbatim (sans outer quotes).
-fn split_legend_array(inner: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut in_quote: Option<char> = None;
-    let mut depth: i32 = 0;
-    let push = |buf: &mut String, out: &mut Vec<String>| {
-        let trimmed = strip_outer_quotes(buf.trim()).to_string();
-        if !trimmed.is_empty() {
-            out.push(trimmed);
-        }
-        buf.clear();
-    };
-    for c in inner.chars() {
-        if let Some(q) = in_quote {
-            current.push(c);
-            if c == q {
-                in_quote = None;
-            }
-            continue;
-        }
-        match c {
-            '"' | '\'' => {
-                in_quote = Some(c);
-                current.push(c);
-            }
-            '[' | '(' => {
-                depth += 1;
-                current.push(c);
-            }
-            ']' | ')' => {
-                depth -= 1;
-                current.push(c);
-            }
-            ',' if depth == 0 => push(&mut current, &mut out),
-            _ => current.push(c),
-        }
-    }
-    push(&mut current, &mut out);
-    out
 }
 
 /// Pull the `x: <query>` line if present.
@@ -3443,17 +3712,59 @@ fn extract_label_keys(query: &str) -> Vec<String> {
 
 /// Render a text item by writing its body verbatim into the
 /// target markdown file (or `summary.md` when no `target_file`
-/// is set). The heading uses the label, falling back to a
+/// is set), and as HTML into that file's document when the item is
+/// routed there. The heading uses the label, falling back to a
 /// prettified canonical name. No figure number — text isn't a
 /// figure (SRD-46).
-fn render_text(item: &ResolvedItem, output_root: &Path) {
+fn render_text(
+    item: &ResolvedItem,
+    to: Option<&[nmbrs_workload::report::Destination]>,
+    output_root: &Path,
+) {
+    use nmbrs_workload::report::Destination;
     let target = item.target_file.as_deref().unwrap_or("summary.md");
     let path = output_root.join(target);
     let label = item
         .label
         .clone()
-        .unwrap_or_else(|| crate::report::prettify_name(&item.name));
+        .unwrap_or_else(|| nmbrs_workload::report::heading::prettify_name(&item.name));
     let heading_display = crate::report::section_heading(item.headings, &label, "text", None);
+    // With nothing said, a text is in the page. With its routing
+    // said, it is where the routing says: the page, the document, or
+    // nowhere. Prose has no console form, and a routing that names
+    // only a console says so.
+    let (to_page, to_document) = match to {
+        None => (true, false),
+        Some(to) => (
+            to.contains(&Destination::SessionDir),
+            to.contains(&Destination::Html),
+        ),
+    };
+    if let Some(to) = to
+        && !to_page
+        && !to_document
+        && !to.contains(&Destination::None)
+    {
+        eprintln!(
+            "text: '{}' has no console form; `to: {}` renders nothing",
+            item.name,
+            to.iter().map(|d| d.as_str()).collect::<Vec<_>>().join(", ")
+        );
+    }
+    if to_document {
+        crate::report_html::section(
+            &path,
+            &item.name,
+            &heading_display,
+            format!(
+                "<div class=\"scroll\">{}</div>",
+                crate::report_html::prose(&item.body)
+            ),
+        );
+    }
+    if !to_page {
+        return;
+    }
     if let Err(e) = crate::report::write_named_section(
         &path,
         &item.name,
@@ -3670,7 +3981,8 @@ pub fn spec() -> crate::cli_spec::Command {
                 short: None,
                 arity: crate::cli_spec::Arity::Bool,
                 value: crate::cli_spec::ValueProvider::None,
-                help: "Remove rendered report outputs and exit.",
+                help: "After rendering, remove the report files and sections an earlier render \
+                       wrote that the report no longer declares.",
                 repeatable: false,
             },
         ],
@@ -3688,8 +4000,8 @@ pub fn spec() -> crate::cli_spec::Command {
             // providers). The cli_spec adapter honors
             // `completion_override` and uses that Node verbatim.
             //
-            // Only `plot` and `table` are advertised here:
-            // the legacy parser only kind-promotes those two
+            // Only `plot`, `table` and `stat` are advertised here:
+            // the legacy parser only kind-promotes those three
             // (`text`/`file`/`details` exist in the workload
             // YAML grammar but `nmbrs report <kind>` doesn't
             // accept them on the CLI today). Surfacing them
@@ -3704,6 +4016,11 @@ pub fn spec() -> crate::cli_spec::Command {
                 "table",
                 "Render table items by name (kind-filtered).",
                 nmbrs_workload::report::Kind::Table,
+            ),
+            kind_subleaf(
+                "stat",
+                "Render rows of stats, each by the name of any stat in it.",
+                nmbrs_workload::report::Kind::Stat,
             ),
             // `list` and bare-form `nmbrs report` produce the
             // same listing — the user's canonical command is
@@ -3741,6 +4058,12 @@ fn kind_subleaf(
         report_command(&argv, KindFilter::Any);
         Ok(())
     }
+    fn handle_stat(p: ParsedCommand) -> Result<(), String> {
+        let mut argv: Vec<String> = vec!["stat".into()];
+        argv.extend(p.raw.iter().cloned());
+        report_command(&argv, KindFilter::Any);
+        Ok(())
+    }
     fn handle_text(p: ParsedCommand) -> Result<(), String> {
         let mut argv: Vec<String> = vec!["text".into()];
         argv.extend(p.raw.iter().cloned());
@@ -3762,6 +4085,7 @@ fn kind_subleaf(
     let handler = match subname {
         "plot" => Handler::Sync(handle_plot),
         "table" => Handler::Sync(handle_table),
+        "stat" => Handler::Sync(handle_stat),
         "text" => Handler::Sync(handle_text),
         "file" => Handler::Sync(handle_file),
         "details" => Handler::Sync(handle_details),
@@ -3773,6 +4097,9 @@ fn kind_subleaf(
         }
         nmbrs_workload::report::Kind::Table => {
             || crate::completion::kind_subcommand_node(nmbrs_workload::report::Kind::Table)
+        }
+        nmbrs_workload::report::Kind::Stat => {
+            || crate::completion::kind_subcommand_node(nmbrs_workload::report::Kind::Stat)
         }
         nmbrs_workload::report::Kind::Text => {
             || crate::completion::kind_subcommand_node(nmbrs_workload::report::Kind::Text)
@@ -3981,6 +4308,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp dir");
         let dir = tmp.path();
         std::fs::write(dir.join("report_a.md"), "# A").unwrap();
+        std::fs::write(dir.join("report_a.html"), "<!DOCTYPE html>").unwrap();
         std::fs::write(dir.join("results.csv"), "k,v\n1,2\n").unwrap();
         std::fs::write(dir.join("plot.png"), [0u8; 8]).unwrap();
         std::fs::write(dir.join("session.log"), "log").unwrap();
@@ -3995,6 +4323,12 @@ mod tests {
         let body = std::fs::read_to_string(dir.join("index.md")).expect("read index");
         assert!(body.contains("## Reports"), "reports section missing");
         assert!(body.contains("[`report_a.md`](report_a.md)"));
+        // The document is a report, listed with the page it is beside.
+        let reports = &body[body.find("## Reports").unwrap()..body.find("## Figures").unwrap()];
+        assert!(
+            reports.contains("[`report_a.html`](report_a.html)"),
+            "{reports}"
+        );
         assert!(body.contains("## Figures"), "figures section missing");
         assert!(body.contains("[`plot.png`](plot.png)"));
         assert!(
@@ -4044,57 +4378,6 @@ mod tests {
         let body2 = std::fs::read_to_string(dir.join("index.md")).unwrap();
         assert!(body2.contains("second.md"), "new entry missing");
         assert!(!body2.contains("first.md"), "stale entry persisted");
-    }
-
-    #[test]
-    fn clean_wipe_removes_png_and_md_leaves_other_files() {
-        // Mirrors the operator's intent for `--clean all`:
-        // every `.png` and `.md` in the session dir is gone
-        // post-wipe; non-artifact files (metrics.db, log,
-        // checkpoint, etc.) survive. Subdirectories are
-        // left alone — wipe is non-recursive.
-        let dir = std::env::temp_dir().join(format!("nmbrs_clean_wipe_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // Artifact files (should be removed).
-        std::fs::write(dir.join("recall_10_mean_plot.png"), b"PNG").unwrap();
-        std::fs::write(dir.join("throughput_1__optimize_for_recall.md"), b"# tbl").unwrap();
-        std::fs::write(dir.join("summary.md"), b"# top").unwrap();
-        // Non-artifact files (should survive).
-        std::fs::write(dir.join("metrics.db"), b"sqlite").unwrap();
-        std::fs::write(dir.join("session.log"), b"log").unwrap();
-        std::fs::write(dir.join("checkpoint.jsonl"), b"{}").unwrap();
-        // Subdirectory (should survive untouched).
-        std::fs::create_dir_all(dir.join("metrics")).unwrap();
-        std::fs::write(dir.join("metrics/nested.md"), b"# nested").unwrap();
-
-        clean_wipe_artifacts(&dir);
-
-        assert!(
-            !dir.join("recall_10_mean_plot.png").exists(),
-            "png should be removed"
-        );
-        assert!(
-            !dir.join("throughput_1__optimize_for_recall.md").exists(),
-            "companion-table md should be removed"
-        );
-        assert!(
-            !dir.join("summary.md").exists(),
-            "summary.md should be removed"
-        );
-        assert!(dir.join("metrics.db").exists(), "metrics.db must survive");
-        assert!(dir.join("session.log").exists(), "session.log must survive");
-        assert!(
-            dir.join("checkpoint.jsonl").exists(),
-            "checkpoint.jsonl must survive"
-        );
-        assert!(
-            dir.join("metrics/nested.md").exists(),
-            "nested md inside subdir must survive (non-recursive wipe)"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

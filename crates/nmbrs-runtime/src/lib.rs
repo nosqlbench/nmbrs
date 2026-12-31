@@ -158,6 +158,8 @@ pub mod wrappers;
 /// phase's status line itself (the module otherwise stays crate-private).
 pub use readout_context::{build_inline_refresh_context, is_internal_counter};
 pub mod report_anchor;
+/// The record of what a report render wrote (SRD-116 §6).
+pub mod report_manifest;
 
 /// The interpreter kernel of `source` under default compile options:
 /// the kernel a unit test builds a scope or drives wires over.

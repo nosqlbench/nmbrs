@@ -1388,7 +1388,7 @@ impl Parser {
 /// upstream's `aggrFuncs` map. Used during parsing to decide
 /// whether `sum by (l) (...)` (modifier-before-args form) is
 /// legal — only known aggregates can take that shape.
-fn is_aggr_func(name: &str) -> bool {
+pub(crate) fn is_aggr_func(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "any"

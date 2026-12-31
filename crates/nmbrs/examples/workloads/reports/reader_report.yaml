@@ -106,7 +106,7 @@ report:
     published_rate{dataset="large",depth="100"} 160
 
   page: |
-    text summary as "Summary":
+    text summary label "Summary":
       Each stage ran the probe at two depths.
 
       - The fastest step ran at

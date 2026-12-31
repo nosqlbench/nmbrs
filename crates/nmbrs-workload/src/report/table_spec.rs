@@ -121,6 +121,20 @@ impl TableSpec {
     /// error names what was written and what would be accepted; a
     /// directive is never read as something else or dropped.
     pub fn parse(body: &str) -> Result<(Self, Vec<String>), String> {
+        let (spec, residual) = Self::parse_deferring_keys(body)?;
+        spec.check_keys()?;
+        Ok((spec, residual))
+    }
+
+    /// [`Self::parse`] without the rule that a `key` block names a
+    /// label of `group_by` or `pivot`.
+    ///
+    /// A table that takes a view (SRD-113) is keyed by the view's
+    /// labels ahead of its own, and they are not in its body until
+    /// the views are known. Its body is read with this when the
+    /// report is parsed, and with [`Self::parse`] once
+    /// [`under_view`] has written the labels in.
+    pub fn parse_deferring_keys(body: &str) -> Result<(Self, Vec<String>), String> {
         let cleaned = crate::model::strip_hash_line_comments(body);
         let mut spec = TableSpec::default();
         let mut residual: Vec<String> = Vec::new();
@@ -288,6 +302,13 @@ impl TableSpec {
                 return Err(format!("`key {}` is declared twice", key.label));
             }
             keyed.push(&key.label);
+        }
+        Ok(())
+    }
+
+    /// Every `key` block names a label the table lays out.
+    fn check_keys(&self) -> Result<(), String> {
+        for key in &self.keys {
             if !self.group_by.contains(&key.label) && !self.pivot.contains(&key.label) {
                 return Err(format!(
                     "`key {}` names a label that is in neither `group_by` nor `pivot`, \
@@ -298,6 +319,43 @@ impl TableSpec {
         }
         Ok(())
     }
+}
+
+/// A table's body with the labels of the views it takes written into
+/// its `group_by:`, ahead of the labels it names itself (SRD-113).
+///
+/// The first `group_by:` line takes them; a body with none gets one
+/// as its first line. A label the body already names is kept once,
+/// in the view's place. Every reader of the body after this sees an
+/// ordinary table.
+pub fn under_view(body: &str, view_labels: &[String]) -> String {
+    if view_labels.is_empty() {
+        return body.to_string();
+    }
+    let keyed = |own: &str| {
+        let mut labels: Vec<String> = view_labels.to_vec();
+        for label in label_list(own) {
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+        format!("group_by: {}", labels.join(", "))
+    };
+    let mut written = false;
+    let mut lines: Vec<String> = Vec::new();
+    for line in body.lines() {
+        match line.trim().strip_prefix("group_by:") {
+            Some(own) if !written => {
+                written = true;
+                lines.push(keyed(own));
+            }
+            _ => lines.push(line.to_string()),
+        }
+    }
+    if !written {
+        lines.insert(0, keyed(""));
+    }
+    lines.join("\n")
 }
 
 /// Finish the open block into the spec.
@@ -371,7 +429,7 @@ fn short_form_column(line: &str, payload: &str) -> Result<(String, String), Stri
 }
 
 /// `field: value`, where the field is one bare word.
-fn field_line(line: &str) -> Option<(&str, &str)> {
+pub(super) fn field_line(line: &str) -> Option<(&str, &str)> {
     let (field, value) = line.split_once(':')?;
     let field = field.trim();
     if field.is_empty() || field.contains(char::is_whitespace) {

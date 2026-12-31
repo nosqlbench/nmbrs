@@ -202,9 +202,9 @@ params:
 # stays intact for any test_oracles run.
 report:
   sweep_query_section: |
-    file sweep_query_report.md as 'PVS Query Strategy Sweep'
+    file sweep_query_report.md label 'PVS Query Strategy Sweep'
 
-    text query_sweep_heading as "Introduction":
+    text query_sweep_heading label "Introduction":
      This report covers `query_sweep`: per-query-strategy ANN/recall
      sweep against the existing `fknn_default` table. The plots
      surface the bimodal-recall regime (low-LIMIT approximate ANN)
@@ -247,9 +247,9 @@ report:
       query: latency: avg(cycles_servicetime_mean) by (rerank_k_strategy,pruning_strategy,limit)
 
   sweep_idx_section: |
-    file sweep_idx_report.md as 'Index-Build Parameter Sweep'
+    file sweep_idx_report.md label 'Index-Build Parameter Sweep'
 
-    text idx_sweep_heading as "Introduction":
+    text idx_sweep_heading label "Introduction":
      This report covers `idx_sweep`: 64 corner variants of the
      6-dimensional index-build parameter cube (source_model ×
      maximum_node_connections × construction_beam_width ×

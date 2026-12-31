@@ -27,7 +27,7 @@ scenarios:
 # based, not indentation-based (SRD-46).
 report:
   intro_section: |
-    file overview.md as 'Overview'
+    file overview.md label 'Overview'
       text This is the operational summary
        for the demo workload. It contains a
        short narrative followed by a single chart.
@@ -37,7 +37,7 @@ report:
         label "Quick recall@10 sweep"
 
   details_section: |
-    file deep_dive.md as 'Detailed Findings'
+    file deep_dive.md label 'Detailed Findings'
       text Detailed analysis follows.
       table key_metrics
         recall; mean(recall) over profile~label

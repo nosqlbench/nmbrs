@@ -183,11 +183,17 @@ fn report_kind(name: &str) -> Option<nmbrs_workload::report::Kind> {
     match name {
         "plot" => Some(Kind::Plot),
         "table" => Some(Kind::Table),
+        "stat" => Some(Kind::Stat),
         "text" => Some(Kind::Text),
         "file" => Some(Kind::File),
         _ => None,
     }
 }
+
+/// The heading the view lines are printed under, in a table's help and
+/// a plot's.
+const UNDER_A_VIEW: &str =
+    "UNDER A VIEW (the labels of a scenario node that says `anchor: <view>`):";
 
 /// Print forms of the report grammar under a heading, each with what
 /// it does.
@@ -237,19 +243,37 @@ fn print_report_directives(kind: nmbrs_workload::report::Kind) {
     if rows.is_empty() {
         return;
     }
-    let fw = rows.iter().map(|r| r.0.len()).max().unwrap_or(0);
-    let yw = rows.iter().map(|r| r.1.len()).max().unwrap_or(0);
-    eprintln!("DIRECTIVES (flag, form in a workload `report:` block, values):");
-    for (flag, yaml, values) in &rows {
-        eprintln!("  {flag:<fw$}  {yaml:<yw$}  {values}");
+    // A stat's directives are lines of its row and are listed below as
+    // that. Its row is rendered by name and takes no renderer flag, so
+    // a list of flags here would name ones the command refuses.
+    if kind != nmbrs_workload::report::Kind::Stat {
+        let fw = rows.iter().map(|r| r.0.len()).max().unwrap_or(0);
+        let yw = rows.iter().map(|r| r.1.len()).max().unwrap_or(0);
+        eprintln!("DIRECTIVES (flag, form in a workload `report:` block, values):");
+        for (flag, yaml, values) in &rows {
+            eprintln!("  {flag:<fw$}  {yaml:<yw$}  {values}");
+        }
+        eprintln!();
     }
-    eprintln!();
     use nmbrs_workload::report::grammar_help as grammar;
     match kind {
         nmbrs_workload::report::Kind::Table => {
             print_forms("A TABLE'S BODY:", "", grammar::TABLE_BODY);
             print_forms("  in a `column` block:", "  ", grammar::COLUMN_FIELDS);
             print_forms("  in a `key` block:", "  ", grammar::KEY_FIELDS);
+            print_forms(UNDER_A_VIEW, "", grammar::UNDER_A_VIEW);
+            print_forms("IN A LABEL:", "", grammar::IN_TEXT);
+        }
+        nmbrs_workload::report::Kind::Stat => {
+            eprintln!("A stat is one number, shown with the stats that stand beside it in their");
+            eprintln!(
+                "group as one row: a one-line table in the page, tiles in the HTML document."
+            );
+            eprintln!("`nmbrs report stat <name>` renders the row the named stat is in, and");
+            eprintln!("`--to <destinations>` after the name says where.");
+            eprintln!();
+            print_forms("A STAT'S VALUE:", "", grammar::STAT_FIELDS);
+            print_forms("A STAT'S ROW:", "", grammar::STAT_ROW);
             print_forms("IN A LABEL:", "", grammar::IN_TEXT);
         }
         nmbrs_workload::report::Kind::Text => {
@@ -269,9 +293,12 @@ fn print_report_directives(kind: nmbrs_workload::report::Kind) {
             );
         }
         nmbrs_workload::report::Kind::Plot => {
-            eprintln!("A plot's data and axes are written in its body (y1: … y4:, x:, x1:,");
-            eprintln!("series:, legend:, y-ranges:, y-labels:, x-legend:, with-table:, …).");
-            eprintln!("docs/guide/plot_reference.yaml shows every one of them rendering.");
+            eprintln!("A plot's data and axes are the lines indented under its `plot` line.");
+            eprintln!();
+            print_forms("IN A PLOT'S BODY:", "", grammar::PLOT_BODY);
+            print_forms(UNDER_A_VIEW, "", grammar::UNDER_A_VIEW);
+            eprintln!("docs/guide/plot_reference.yaml is a workload that draws a plot for each");
+            eprintln!("of them.");
             eprintln!();
         }
         _ => {}

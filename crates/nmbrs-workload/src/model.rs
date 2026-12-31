@@ -428,7 +428,11 @@ impl SummaryConfig {
     /// [`TableSpec::parse`](crate::report::table_spec::TableSpec::parse),
     /// line by line, so that a MetricsQL expression holding a `;` is
     /// not sliced apart. What that leaves is the `;`-separated form
-    /// above. An error is one of the table grammar's.
+    /// above. An error is one of the table grammar's, or names a
+    /// directive of this form that is none of the four: a column filter
+    /// is a list of measure names, and text that could name no measure
+    /// is refused, not kept as a filter that selects nothing (SRD-116
+    /// §2).
     pub fn parse(raw: &str) -> Result<Self, String> {
         let mut columns = Vec::new();
         let mut row_filters = Vec::new();
@@ -476,6 +480,14 @@ impl SummaryConfig {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
+                    if !is_measure_name(col) {
+                        return Err(format!(
+                            "`{directive}` is not a table directive. A table with no `query:` or \
+                             `column` columns holds the names of the measures to show, separated \
+                             by commas; `filter=<pattern>`; `details=hide`; and an aggregate such \
+                             as `mean(recall) over profile~label`"
+                        ));
+                    }
                     if col != "all" && col != "*" {
                         columns.push(col.to_string());
                     }
@@ -552,6 +564,18 @@ impl SummaryConfig {
             group_by,
         })
     }
+}
+
+/// Whether `text` could be the name of a measure in the older table
+/// form's column filter, or one of its two wildcards (`all`, `*`): one
+/// word of letters, digits, `_`, `.`, `@`, `-` and `*`. Text with a
+/// space, a colon or an equals sign in it names no measure; it is a
+/// misspelt directive, and is refused where it is written.
+fn is_measure_name(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '@' | '-' | '*'))
 }
 
 /// Strip `#` line comments from a multi-line spec body. A `#`
@@ -671,6 +695,30 @@ mod summary_config_tests {
         assert!(agg.group_by.is_empty());
         assert_eq!(agg.label_key, "profile");
         assert_eq!(agg.label_pattern, "label");
+    }
+
+    #[test]
+    fn measure_names_are_kept_as_the_column_filter() {
+        let cfg = SummaryConfig::parse("recall, recall@10\nlatency.p99; all").unwrap();
+        assert_eq!(cfg.columns, vec!["recall", "recall@10", "latency.p99"]);
+    }
+
+    #[test]
+    fn text_that_names_no_measure_is_refused_where_it_is_written() {
+        for stray in [
+            "nonsense here",
+            "titel: Recall",
+            "group_by dataset",
+            "details = hide",
+        ] {
+            let refused = SummaryConfig::parse(&format!("recall\n{stray}"))
+                .expect_err("a line that is no directive of the older form");
+            assert!(
+                refused.contains(&format!("`{stray}` is not a table directive")),
+                "{refused}"
+            );
+            assert!(refused.contains("details=hide"), "{refused}");
+        }
     }
 }
 

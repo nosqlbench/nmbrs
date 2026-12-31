@@ -1083,6 +1083,7 @@ fn value_taking_flags() -> &'static std::collections::HashSet<String> {
         for kind in [
             nmbrs_workload::report::Kind::Plot,
             nmbrs_workload::report::Kind::Table,
+            nmbrs_workload::report::Kind::Stat,
             nmbrs_workload::report::Kind::Text,
             nmbrs_workload::report::Kind::File,
             nmbrs_workload::report::Kind::Details,
@@ -1144,6 +1145,7 @@ pub(crate) fn known_flags() -> &'static std::collections::HashSet<String> {
         for kind in [
             nmbrs_workload::report::Kind::Plot,
             nmbrs_workload::report::Kind::Table,
+            nmbrs_workload::report::Kind::Stat,
             nmbrs_workload::report::Kind::Text,
             nmbrs_workload::report::Kind::File,
             nmbrs_workload::report::Kind::Details,
@@ -1264,6 +1266,15 @@ fn table_positional_provider(partial: &str, ctx: &[&str]) -> Vec<String> {
     with_report_words(summary_name_provider(partial, ctx), partial)
 }
 
+/// Positional completion for `nmbrs report stat <name>`: any stat's
+/// name, which selects the row it is in.
+fn stat_positional_provider(partial: &str, ctx: &[&str]) -> Vec<String> {
+    if !report_name_slot_open(ctx) {
+        return Vec::new();
+    }
+    with_report_words(stat_name_provider(partial, ctx), partial)
+}
+
 pub(crate) fn kind_subcommand_node(kind: nmbrs_workload::report::Kind) -> Node {
     use nmbrs_workload::report::vocab::{self, ValueProvider};
 
@@ -1343,6 +1354,9 @@ pub(crate) fn kind_subcommand_node(kind: nmbrs_workload::report::Kind) -> Node {
             .with_positional_slots(REPORT_POSITIONAL_SLOTS),
         nmbrs_workload::report::Kind::Table => node
             .with_positional_provider(fn_provider(table_positional_provider))
+            .with_positional_slots(REPORT_POSITIONAL_SLOTS),
+        nmbrs_workload::report::Kind::Stat => node
+            .with_positional_provider(fn_provider(stat_positional_provider))
             .with_positional_slots(REPORT_POSITIONAL_SLOTS),
         // text/file/details aren't accepted at this position by the parser yet
         // (see the ignored `report_text_excludes_figure_directives` test), so
@@ -1961,6 +1975,19 @@ fn metric_provider(partial: &str, ctx: &[&str]) -> Vec<String> {
 /// Stored-plot-name completion for `nmbrs report plot --name`. Same
 /// rules as `summary_name_provider`: `workload=<path>` overrides
 /// db lookup.
+/// The stats of the report in context, a workload's or a session's,
+/// that start with `partial`.
+fn stat_name_provider(partial: &str, ctx: &[&str]) -> Vec<String> {
+    let names = match workload_from_context(ctx) {
+        Some(path) => crate::report_stat::names(Some(&path), None),
+        None => crate::report_stat::names(None, Some(&db_path_from_context(ctx))),
+    };
+    names
+        .into_iter()
+        .filter(|n| n.starts_with(partial))
+        .collect()
+}
+
 fn plot_name_provider(partial: &str, ctx: &[&str]) -> Vec<String> {
     if let Some(path) = workload_from_context(ctx) {
         return crate::plot_metrics::list_workload_plot_names(&path)
@@ -2892,7 +2919,7 @@ mod walker_tests {
         // doesn't lie about the surface.
         let cands = complete(&["nmbrs", "report", ""]);
         for required in [
-            "plot", "table", "list", "all", "figure", "rename", "scratch",
+            "plot", "table", "stat", "list", "all", "figure", "rename", "scratch",
         ] {
             assert!(
                 cands.iter().any(|c| c == required),

@@ -133,6 +133,37 @@ fn a_files_own_label_titles_it() {
     assert_eq!(headings_of(&path), ["# Appendix", "## a"]);
 }
 
+/// The `Phases` row counts what the latest execution ran, against what
+/// the workload declares.
+#[test]
+fn the_phases_row_says_what_ran() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let declared = || Some("5".to_string());
+    // A session that stored no outcomes says only what is declared.
+    assert_eq!(phases_fact(&conn, declared()), "5 declared");
+    conn.execute_batch(
+        "CREATE TABLE phase_outcomes (
+            session TEXT NOT NULL, exec_id INTEGER NOT NULL, phase_name TEXT NOT NULL,
+            phase_labels TEXT NOT NULL, status TEXT NOT NULL);
+         INSERT INTO phase_outcomes VALUES ('s', 1, 'old', '', 'completed');
+         INSERT INTO phase_outcomes VALUES ('s', 2, 'load', '', 'completed');
+         INSERT INTO phase_outcomes VALUES ('s', 2, 'search', '(depth=1)', 'completed');
+         INSERT INTO phase_outcomes VALUES ('s', 2, 'search', '(depth=2)', 'completed');",
+    )
+    .unwrap();
+    assert_eq!(phases_fact(&conn, declared()), "2 of 5 declared, in 3 runs");
+    assert_eq!(phases_fact(&conn, None), "2 of ? declared, in 3 runs");
+    conn.execute_batch(
+        "INSERT INTO phase_outcomes VALUES ('s', 2, 'search', '(depth=3)', 'completed_failed');
+         INSERT INTO phase_outcomes VALUES ('s', 2, 'drop', '', 'skipped');",
+    )
+    .unwrap();
+    assert_eq!(
+        phases_fact(&conn, declared()),
+        "2 of 5 declared, in 4 runs (1 completed with failures, 1 skipped)"
+    );
+}
+
 #[test]
 fn several_sessions_are_a_row_each() {
     let fact = |id: &str| SessionFacts {

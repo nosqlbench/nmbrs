@@ -1606,7 +1606,7 @@ impl SessionHost {
 /// NOT tear the session down (that is `SessionHost::shutdown`).
 async fn run_execution(
     host: &SessionHost,
-    args: &[String],
+    loaded: LoadedExecution,
     observer: Arc<dyn crate::observer::RunObserver>,
 ) -> Result<(), String> {
     let session = &host.session;
@@ -1620,533 +1620,25 @@ async fn run_execution(
     let refine_scope = host.refine_scope.as_deref();
     let stick_reattached = host.stick_reattached.clone();
     let mut diag = DiagnosticConfig::normal();
-
-    // Detect scenario shorthand: `workload.yaml <scenario_name>` → `scenario=<name>`
-    let args = normalize_args(args);
-    let mut params = parse_params(&args);
-
-    // ── SRD-109 Part 2 — driver-manifest resolution ──
-    //
-    // `driver=<name>` resolves a driver manifest (local
-    // `drivers/<name>/driver.yaml` under the cwd first, then the
-    // bundled catalog entry `drivers/<name>/driver`; both at once
-    // favors the local one, with a warning). The manifest supplies
-    // the implementation library (as workload= when none was
-    // given, else as impl=), the backing adapter, and default
-    // params at lowest precedence. A `driver=` value matching no
-    // manifest is an error: `driver=` never names an adapter.
-    if let Some(driver_name) = params.get("driver").cloned() {
-        let (manifest, library_ref) = resolve_driver_manifest(&driver_name)?;
-        // A positional `<file>.yaml` argument counts as a given
-        // workload — the manifest's library must not displace it.
-        let workload_given = params.contains_key("workload")
-            || args
-                .iter()
-                .any(|a| a.ends_with(".yaml") || a.ends_with(".yml"));
-        apply_driver_manifest(
-            &mut params,
-            &driver_name,
-            manifest,
-            library_ref,
-            workload_given,
-        )?;
-    }
-    let params = params;
-
-    // Load workload — from inline op= or YAML file.
-    let mut workload_file: Option<String> = None;
-    // SRD-85: true when the workload came from the bundled
-    // catalog — its identity is a catalog name, not a path, and
-    // relative resolution context falls back to the cwd.
-    let mut workload_is_bundled = false;
-    let mut workload_source_text: Option<String> = None;
-    let mut workload = if let Some(op_str) = params.get("op") {
-        if params.contains_key("workload") {
-            crate::diag!(
-                crate::observer::LogLevel::Warn,
-                "warning: op= overrides workload="
-            );
-        }
-        nmbrs_workload::inline::synthesize_inline_workload(op_str)
-            .map_err(|e| format!("inline workload: {e}"))?
-    } else {
-        let workload_raw = params
-            .get("workload")
-            .cloned()
-            .or_else(|| {
-                args.iter()
-                    .find(|a| a.ends_with(".yaml") || a.ends_with(".yml"))
-                    .cloned()
-            })
-            .ok_or("no workload specified. Use workload=file.yaml or op=\"...\"")?;
-
-        // SRD-85 resolution: local files first (as-is, with
-        // extensions, under cwd `workloads/`), then the bundled
-        // catalog by exact name. Both at once is a hard error.
-        match resolve_workload(&workload_raw)? {
-            ResolvedWorkload::Path(workload_path) => {
-                workload_file = Some(workload_path.clone());
-
-                // SRD-72: parse_workload_from_path resolves any
-                // `extends:` chain before delegating to parse_workload.
-                // The merged YAML text is what the parser consumes; the
-                // raw on-disk text is still kept for diagnostic
-                // `<path>:<line>:<col>` reporting (no source-map across
-                // include boundaries today — diagnostics on inherited
-                // fields point at the merged-output position).
-                let yaml_source = std::fs::read_to_string(&workload_path)
-                    .map_err(|e| format!("read workload '{workload_path}': {e}"))?;
-                let workload = nmbrs_workload::parse::parse_workload_from_path(
-                    std::path::Path::new(&workload_path),
-                    &params,
-                )
-                .map_err(|e| format!("parse workload: {e}"))?;
-                workload_source_text = Some(yaml_source);
-                workload
-            }
-            ResolvedWorkload::Bundled(bundled) => {
-                // Catalog name is the workload identity for the
-                // session (session.log, summaries, phase
-                // outcomes) — bundled runs have no path.
-                workload_file = Some(bundled.name.to_string());
-                workload_is_bundled = true;
-                // SRD-72 + SRD-85: a bundled workload's
-                // `extends:` chain resolves through the catalog
-                // (no directory context).
-                let (merged, res_warnings) =
-                    nmbrs_workload::extends::load_and_merge_bundled(bundled)
-                        .map_err(|e| format!("bundled workload `{}`: {e}", bundled.name))?;
-                let mut workload = nmbrs_workload::parse::parse_workload(&merged, &params)
-                    .map_err(|e| format!("parse bundled workload `{}`: {e}", bundled.name))?;
-                workload.resolution_warnings.extend(res_warnings);
-                workload_source_text = Some(bundled.source.to_string());
-                workload
-            }
-        }
-    };
-
-    // ── SRD-108 Part B — implementation binding (load time) ──
-    //
-    // Two invocation forms:
-    //   workload=<impl>                  — the impl's `implements:`
-    //       pulls its blueprint; the BLUEPRINT becomes the
-    //       effective workload with the impl's op bodies bound in.
-    //   workload=<blueprint> impl=<impl> — the blueprint is the
-    //       entry point; `impl=` names the implementation, whose
-    //       own `implements:` must resolve to the same blueprint.
-    // All rules are load errors; by the time synthesis runs the
-    // workload is ordinary and fully concrete.
-    let impl_param = params.get("impl").cloned();
-    if let Some(target) = workload.implements.clone() {
-        if impl_param.is_some() {
-            return Err(format!(
-                "workload '{}' is an implementation (declares \
-                 `implements:`), so `impl=` does not apply — invoke \
-                 either the implementation directly or the blueprint \
-                 with impl=",
-                workload_file.as_deref().unwrap_or("<inline>")
-            ));
-        }
-        workload = bind_into_declared_blueprint(
-            workload,
-            &target,
-            workload_file.as_deref(),
-            workload_is_bundled,
-            &params,
-        )?;
-    } else if let Some(impl_ref) = impl_param {
-        let base_dir = (!workload_is_bundled)
-            .then(|| {
-                workload_file
-                    .as_deref()
-                    .map(std::path::Path::new)
-                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            })
-            .flatten();
-        let bundled_origin = workload_is_bundled
-            .then_some(workload_file.as_deref())
-            .flatten();
-        let (implementation, impl_id) =
-            load_secondary_workload(&impl_ref, &params, base_dir.as_deref(), bundled_origin)?;
-        let declared = implementation.implements.clone().ok_or_else(|| {
-            format!(
-                "impl='{impl_ref}' resolves to '{impl_id}', which declares no \
-             `implements:` — an implementation module must name its \
-             blueprint"
-            )
-        })?;
-        // The impl's declared target must be the SAME document the
-        // operator invoked as workload=.
-        // The impl doc's `implements:` resolves relative to the
-        // IMPL doc's own directory (extends precedent).
-        let impl_dir = std::path::Path::new(&impl_id)
-            .parent()
-            .map(|d| d.to_path_buf());
-        let declared_id =
-            workload_ref_identity(&declared, impl_dir.as_deref(), Some(impl_id.as_str()))?;
-        let invoked_id = workload_file
-            .clone()
-            .map(|f| canonical_identity(&f))
-            .unwrap_or_default();
-        if declared_id != invoked_id {
-            return Err(format!(
-                "impl='{impl_id}' declares implements='{declared}' \
-                 (resolves to '{declared_id}'), which is not the invoked \
-                 workload '{invoked_id}'"
-            ));
-        }
-        crate::diag!(
-            crate::observer::LogLevel::Info,
-            "implements: binding '{impl_id}' into blueprint '{invoked_id}'"
-        );
-        nmbrs_workload::implements::bind_implementation(&mut workload, implementation)
-            .map_err(|e| format!("implements binding: {e}"))?;
-    }
-    {
-        let unbound = nmbrs_workload::implements::unbound_abstract_slots(&workload);
-        if !unbound.is_empty() {
-            return Err(format!(
-                "abstract op slot(s) [{}] unbound — pass impl=<workload> \
-                 or invoke an implementing workload (SRD-108)",
-                unbound.join(", ")
-            ));
-        }
-    }
-
-    // Overlay CLI params on the workload's declared params (CLI wins) so
-    // synthesis (next) can read the operator's `cycles=N` / `concurrency=N`
-    // overrides and promote them onto the synthetic phase. Same precedence
-    // rule the session-tier services use via [`effective_params`], so a key
-    // means the same thing whether declared in the workload or on the CLI.
-    // Also covers the inline (`op=`) path that loaded empty params.
-    workload.params = overlay_cli_params(std::mem::take(&mut workload.params), &params);
-
-    // SRD-122: the workload's text is stored with the session, so it may
-    // not give a secret param a value.
-    crate::secret_params::check_workload_defaults(&workload.param_defaults)?;
-
-    // Unification: the scenario-tree executor is the sole
-    // execution path. Workloads that arrive without an
-    // explicit `phases:` block (the `op=` inline form, the
-    // `blocks:` shorthand, top-level `ops:` lists) get an
-    // implicit `main` phase + `default` scenario synthesized
-    // here. Idempotent on workloads that already declare
-    // phases. See [`nmbrs_workload::model::Workload::synthesize_default_phase`].
-    workload.synthesize_default_phase();
-
-    // `{workload_dir}`: the directory the workload file is in, so a
-    // workload can name a file kept beside it (the logfile adapter's
-    // fixture logs, SRD-117 §3.2). It is supplied as a param, and only
-    // to a workload that reads it, so every scope resolves it as it
-    // does any param and a workload that never mentions it is
-    // untouched. A workload that declares the name itself keeps its
-    // own value. Bundled and inline workloads have no directory of
-    // their own and get the working directory, as relative paths in
-    // them already do.
-    if !workload.params.contains_key(WORKLOAD_DIR_PARAM)
-        && collect_param_references(&workload)
-            .placeholders
-            .contains(WORKLOAD_DIR_PARAM)
-    {
-        let dir = workload_file
-            .as_deref()
-            .filter(|_| !workload_is_bundled)
-            .and_then(|file| std::path::Path::new(file).parent())
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .map_or_else(|| ".".to_string(), |dir| dir.to_string_lossy().into_owned());
-        workload.params.insert(WORKLOAD_DIR_PARAM.to_string(), dir);
-        if !workload
-            .declared_params
-            .iter()
-            .any(|p| p == WORKLOAD_DIR_PARAM)
-        {
-            workload
-                .declared_params
-                .push(WORKLOAD_DIR_PARAM.to_string());
-        }
-    }
-
-    let merged_params = workload.params.clone();
-
-    // A workload's own `driver:` param is not an adapter selector
-    // (only a CLI `driver=` names a manifest, resolved above).
-    if merged_params.contains_key("driver") && !params.contains_key("driver") {
-        return Err(format!(
-            "workload param `driver: {}` does not select an adapter; write `adapter: {}`",
-            merged_params["driver"], merged_params["driver"]
-        ));
-    }
-
-    // Extract core config
-    let driver = merged_params
-        .get("adapter")
-        .cloned()
-        .unwrap_or_else(|| "stdout".into());
-    let explicit_cycles: Option<u64> = merged_params.get("cycles").and_then(|s| parse_count(s));
-    let concurrency: usize = match merged_params.get("concurrency") {
-        Some(s) => s
-            .parse()
-            .map_err(|_| format!("concurrency value '{s}' is not a valid integer"))?,
-        None => 1,
-    };
-    let rate: Option<f64> = match merged_params.get("rate") {
-        Some(s) => Some(
-            s.parse()
-                .map_err(|_| format!("rate value '{s}' is not a valid number"))?,
-        ),
-        None => None,
-    };
-    // Workload-root total-attempts budget — the `tries` sigil for the
-    // conditional TriesDispenser (SRD-82 Part 3b). Absent = ops without
-    // their own `tries:` run single-attempt with no retry wrapper. `N ≥ 2`
-    // retries adapter-retryable op errors (CQL timeouts/overloads) up to N
-    // total attempts before the failure propagates to the result level;
-    // `1` = explicit single-attempt; `0` = ops fail without executing.
-    let tries: Option<u32> = match merged_params.get("tries") {
-        Some(s) => Some(
-            s.parse()
-                .map_err(|_| format!("tries value '{s}' is not a valid integer"))?,
-        ),
-        None => None,
-    };
-    let tag_filter = merged_params.get("tags").cloned();
-    let seq_type = merged_params
-        .get("seq")
-        .map(|s| SequencerType::parse(s).unwrap_or(SequencerType::Bucket))
-        .unwrap_or(SequencerType::Bucket);
-    let error_spec = merged_params
-        .get(crate::phase_errors::ERRORS_PARAM)
-        .cloned()
-        .unwrap_or_else(|| crate::phase_errors::DEFAULT_SPEC.to_string());
-    crate::phase_errors::check(&error_spec)
-        .map_err(|e| format!("errors=\"{error_spec}\" is not an error spec: {e}"))?;
-    // `error_rate_max` — the OPT-IN session-wide error-rate circuit
-    // breaker. When set, a phase fails once >this share of its ops error
-    // (after a 50-op floor); per-phase `error_rate_max:` overrides it.
-    // NO default (SRD-82 §"AggregateGuard retired as a default"): the
-    // former silent 0.1 default was hidden, non-optional, and possibly
-    // not what the operator wanted — operators built duplicate
-    // `stop_when` backstops precisely because this one was invisible.
-    // Aggregate health belongs to visible, workload-authored `stop_when`
-    // conditions (SRD-83); this knob remains only as an explicit opt-in.
-    let error_rate_max: Option<f64> = match merged_params.get("error_rate_max") {
-        Some(s) => match s.trim().parse::<f64>() {
-            Ok(v) if v >= 0.0 => Some(v),
-            _ => {
-                eprintln!(
-                    "error: error_rate_max must be a non-negative number \
-                           (e.g. 0.1 = 10%); got '{s}'"
-                );
-                std::process::exit(2);
-            }
-        },
-        None => None,
-    };
-    // SRD-44 §"--force-retry-failed": when set on a resume
-    // invocation, prepend a `.*:retry,warn` rule to the errors
-    // cascade so any failure surfaces a retry rather than the
-    // workload's normal stop / fail behaviour. Idempotent: when
-    // set on a fresh run, it still applies (doesn't gate on
-    // is_resume) — operators who want the override on a fresh
-    // run get it; operators who pass it accidentally without
-    // resume= get the same generous-retry policy they'd see on
-    // resume.
-    let force_retry_failed = params.get("force_retry_failed").map_or(Ok(false), |s| {
-        nmbrs_workload::boolean::parse_bool("force_retry_failed", s)
-    })? || args.iter().any(|a| a == "--force-retry-failed");
-    if force_retry_failed {
-        crate::diag!(
-            crate::observer::LogLevel::Info,
-            "--force-retry-failed: every phase's errors cascade is prefixed with '{}'",
-            crate::phase_errors::FORCED_RETRY_RULE
-        );
-    }
-
-    // Validate CLI parameters (runner-known + adapter-registered + workload-declared).
-    //
-    // Allow-list = installed param vocabulary ∪ adapter-registered ∪
-    // `workload.declared_params` (the original YAML keys from
-    // the workload's `params:` block). We do **not** consult
-    // `workload.params` here — `parse.rs` merges every CLI arg
-    // into that map regardless of whether the workload declared
-    // it, so checking against it would let any CLI param through
-    // and silently drop typos like `profile=perf` (vs.
-    // `profiler=perf`). `declared_params` preserves the user's
-    // declared surface independent of CLI overlays, which is
-    // what the closed-vocabulary check needs. Skipped entirely
-    // when no CLI vocabulary is installed (library/test driver).
-    crate::secret_params::check_declarations()?;
-    if let Some(cli_params) = known_params() {
-        let adapter_params = registered_adapter_params();
-        let all_known: Vec<&str> = cli_params
-            .iter()
-            .copied()
-            .chain(adapter_params.iter().copied())
-            .chain(workload.declared_params.iter().map(|s| s.as_str()))
-            .collect();
-        for key in params.keys() {
-            if !all_known.contains(&key.as_str()) {
-                return Err(unrecognized_param_error(&args, key, &all_known));
-            }
-        }
-    }
-
-    // Validate workload-declared params are actually referenced.
-    // Unreferenced params can shadow runner params (e.g., a workload
-    // declaring `concurrency` as a param masks the CLI parameter
-    // validation, but if nothing in the workload uses `{concurrency}`
-    // the value is silently ignored).
-    //
-    // AND the reverse direction (SRD-N param-reference validator):
-    // every `{name}` placeholder in the workload must resolve to a
-    // declared param, a known runner/adapter param, or an iter-var
-    // introduced by some Comprehension in the scenario tree. A
-    // stray `{undeclared}` would otherwise survive
-    // `expand_workload_params` as a literal and trip the Polydat parser
-    // later with a cryptic "expected expression, got LBrace" — that
-    // surfaces too late and doesn't name the offender. The check
-    // here points at the placeholder by name so the operator sees
-    // what to fix.
-    {
-        // First — catch `{name}` placeholders that appear inside
-        // Polydat expression bodies outside of string literals. The
-        // Polydat grammar doesn't accept `{...}` as expression syntax;
-        // a `{name}` there will always fail compile with a
-        // cryptic "expected expression, got LBrace". Catch it
-        // here with a targeted message naming the YAML file and
-        // line so the operator can jump straight to it.
-        let mut invalid_polydat_braces: Vec<PolydatBraceFinding> =
-            collect_polydat_brace_refs(&workload);
-        if !invalid_polydat_braces.is_empty() {
-            invalid_polydat_braces.sort();
-            invalid_polydat_braces.dedup();
-            let file_path = workload_file.as_deref().unwrap_or("<inline>");
-            let lines: Vec<String> = invalid_polydat_braces
-                .iter()
-                .map(|f| {
-                    let yaml_line = workload_source_text
-                        .as_deref()
-                        .and_then(|src| find_yaml_line_for_brace(src, &f.placeholder));
-                    let prefix = match yaml_line {
-                        Some(n) => format!("{file_path}:{n}"),
-                        None => file_path.to_string(),
-                    };
-                    format!(
-                        "  {prefix}: in {} — `{{{}}}`. Use bare `{}`.",
-                        f.location, f.placeholder, f.placeholder
-                    )
-                })
-                .collect();
-            return Err(format!(
-                "`{{...}}` braces in Polydat expression context (invalid syntax).\n\
-                 Polydat accepts bare identifiers; braces are only for YAML string\n\
-                 interpolation (op `prepared:`/`raw:`, `cycles:`, etc.).\n{}",
-                lines.join("\n"),
-            ));
-        }
-
-        crate::params::check_param_names(workload.declared_params.iter())?;
-
-        // A phase's `errors:` with nothing to fill is the spec itself,
-        // and is checked before any phase runs. One with a placeholder
-        // is checked when its phase resolves it. Phases are named in
-        // sorted order, so two runs name the same one.
-        let mut declared_specs: Vec<(&String, &String)> = workload
-            .phases
-            .iter()
-            .filter_map(|(name, phase)| phase.errors.as_ref().map(|spec| (name, spec)))
-            .filter(|(_, spec)| crate::phase_errors::scope_reads(Some(spec.as_str())).is_empty())
-            .collect();
-        declared_specs.sort_unstable();
-        for (name, spec) in declared_specs {
-            crate::phase_errors::check(spec).map_err(|e| {
-                format!("phase '{name}': `errors: \"{spec}\"` is not an error spec: {e}")
-            })?;
-        }
-
-        let referenced = collect_param_references(&workload);
-        let adapter_params: std::collections::HashSet<&'static str> =
-            registered_adapter_params().into_iter().collect();
-        let iter_var_names = collect_iter_var_names(&workload);
-        let wire_names = collect_polydat_binding_names(&workload);
-
-        // Declared/known direction: every declared param must be
-        // referenced — except adapter-registered params, which
-        // the driver consumes directly from the merged params
-        // (e.g. `host`/`port`/`consistency` for CQL). Declaring
-        // one in `params:` is how a workload surfaces the knob
-        // with a default in `describe workloads` without a
-        // textual `{name}` reference.
-        // Every offender is named, in sorted order, so one run shows
-        // the whole list and two runs show the same one.
-        let mut unreferenced: Vec<&str> = workload
-            .declared_params
-            .iter()
-            .map(|s| s.as_str())
-            .filter(|name| !is_cli_param(name) && !adapter_params.contains(name))
-            .filter(|name| !referenced.contains(name))
-            .collect();
-        unreferenced.sort_unstable();
-        unreferenced.dedup();
-        match unreferenced.as_slice() {
-            [] => {}
-            [name] => {
-                return Err(format!(
-                    "workload declares param '{name}' but it is never referenced as \
-                     '{{{name}}}' in any op, phase, scenario, or binding. Remove it or use it."
-                ));
-            }
-            names => {
-                return Err(format!(
-                    "workload declares params [{}] but none of them is ever referenced \
-                     (as '{{name}}' or by bare name) in any op, phase, scenario, or \
-                     binding. Remove them or use them.",
-                    names.join(", ")
-                ));
-            }
-        }
-
-        // Undeclared direction: every curly-brace placeholder
-        // must resolve. The legitimate-name set spans every
-        // declaration site the runtime can satisfy:
-        //   - workload.declared_params (the `params:` block)
-        //   - the installed CLI param vocabulary (`cycles`, `concurrency`, …)
-        //   - adapter-registered params (driver-specific config)
-        //   - iter-vars from Comprehensions in the scenario tree
-        //     (`k`, `limit`, `profile` from `for_each: "k in …"`)
-        let declared_set: std::collections::HashSet<&str> = workload
-            .declared_params
-            .iter()
-            .map(|s| s.as_str())
-            .collect();
-        let mut undeclared: Vec<&str> = referenced
-            .placeholders
-            .iter()
-            .map(|s| s.as_str())
-            .filter(|name| !declared_set.contains(*name))
-            .filter(|name| !is_cli_param(name))
-            .filter(|name| !adapter_params.contains(name))
-            .filter(|name| !iter_var_names.contains(*name))
-            .filter(|name| !wire_names.contains(*name))
-            .collect();
-        if !undeclared.is_empty() {
-            undeclared.sort();
-            return Err(format!(
-                "workload references undeclared placeholder{plural} {names} — \
-                 add to the `params:` block, or check for a typo. Recognised \
-                 sources for `{{name}}` placeholders: workload `params:`, \
-                 runner/adapter built-ins, scenario-tree iter-vars from \
-                 `for_each:`/`for_combinations:`, and wire names from Polydat \
-                 `bindings:`.",
-                plural = if undeclared.len() == 1 { "" } else { "s" },
-                names = undeclared
-                    .iter()
-                    .map(|n| format!("`{{{n}}}`"))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            ));
-        }
-    }
+    let LoadedExecution {
+        args,
+        params,
+        workload,
+        workload_file,
+        workload_is_bundled,
+        workload_source_text,
+        merged_params,
+        driver,
+        explicit_cycles,
+        concurrency,
+        rate,
+        tries,
+        tag_filter,
+        seq_type,
+        error_spec,
+        error_rate_max,
+        force_retry_failed,
+    } = loaded;
 
     // Extract workload structure before consuming. M3.6:
     // `workload_params` is the set of *workload-declared* params
@@ -2165,6 +1657,15 @@ async fn run_execution(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     drop(declared);
+    // The views the report's `@<view>` stand for (SRD-113), read
+    // while the workload is whole. Loading checked them when the
+    // report names any; a workload whose report names none stores
+    // none.
+    let report_views = if workload.report.names_views() {
+        nmbrs_workload::report_synth::anchor_views(&workload)?
+    } else {
+        Default::default()
+    };
     let mut phases = workload.phases;
     // Inline-expression rewrite per phase. The
     // `rewrite_inline_exprs` call later in this function (around
@@ -2254,12 +1755,12 @@ async fn run_execution(
     // `report:` block ⇒ no auto-render and no persisted specs.
     let workload_report = workload.report.clone();
     let workload_summaries: HashMap<String, nmbrs_workload::model::SummaryConfig> = workload_report
-        .items()
-        .filter(|i| matches!(i.kind, nmbrs_workload::report::Kind::Table))
-        .map(|i| {
-            nmbrs_workload::model::SummaryConfig::parse(&i.body)
-                .map(|cfg| (i.name.clone(), cfg))
-                .map_err(|e| format!("report: table '{}': {e}", i.name))
+        .tables_under_views(&report_views)?
+        .into_iter()
+        .map(|(name, body)| {
+            nmbrs_workload::model::SummaryConfig::parse(&body)
+                .map(|cfg| (name.clone(), cfg))
+                .map_err(|e| format!("report: table '{name}': {e}"))
         })
         .collect::<Result<_, String>>()?;
 
@@ -4226,6 +3727,15 @@ async fn run_execution(
                 &nmbrs_workload::report::reference::to_text(&workload_report.reference),
             );
         }
+        // The views the stored items' `@<view>` stand for (SRD-113).
+        if !report_views.is_empty() {
+            reporter.set_execution_metadata(
+                &sid,
+                exec_id,
+                nmbrs_workload::report::views::STORED_KEY,
+                &nmbrs_workload::report::views::to_stored(&report_views),
+            );
+        }
     }
 
     if !active_summaries.is_empty() {
@@ -4249,6 +3759,13 @@ async fn run_execution(
                 // narrows to this run's exec_id so a refine
                 // doesn't render rows from prior runs.
                 let report_config = report_config_from_summary(cfg, Some(exec_id));
+                for unselected in reporter.unselected_columns(&report_config) {
+                    crate::diag!(
+                        crate::observer::LogLevel::Warn,
+                        "table '{name}': `{unselected}` selects no measure this run recorded; \
+                         the table is drawn without it."
+                    );
+                }
                 let rendered = reporter.format_summary_with_format(&report_config, &format);
                 if rendered.is_empty() {
                     continue;
@@ -4273,6 +3790,13 @@ async fn run_execution(
                             summary_path.display()
                         );
                     } else {
+                        // The file is this table's, for a later
+                        // `report --clean` (SRD-116 §6).
+                        if let Err(e) =
+                            crate::report_manifest::record(&session.output_dir, &summary_path, name)
+                        {
+                            crate::diag!(crate::observer::LogLevel::Warn, "report manifest: {e}");
+                        }
                         crate::diag!(
                             crate::observer::LogLevel::Info,
                             "summary: {}",
@@ -4394,14 +3918,21 @@ fn close_execution_row(
     }
 }
 
-/// Core runner: set up the shared session host, run one execution, tear down.
-/// Diagnostic mode is controlled by the `dryrun=` param.
+/// Core runner: load the workload, set up the shared session host, run one
+/// execution, tear down. Diagnostic mode is controlled by the `dryrun=` param.
+///
+/// The workload is loaded first (SRD-88 §9): a single run's session is that
+/// run's own, so a workload that is refused when it loads leaves no session
+/// directory behind, and the path can be used again once the workload is
+/// mended. What the load logs is held until the session's log opens
+/// ([`crate::log_sink::hold`]).
 async fn run_impl(
     args: &[String],
     observer: Arc<dyn crate::observer::RunObserver>,
 ) -> Result<(), String> {
+    let loaded = load_execution(args)?;
     let host = SessionHost::setup(args, observer.clone())?;
-    let result = run_execution(&host, args, observer).await;
+    let result = run_execution(&host, loaded, observer).await;
     host.shutdown().await;
     result
 }
@@ -4459,8 +3990,13 @@ pub async fn run_executions(
                     crate::execution_context::ExecutionContext::with_observer(spec.observer.clone())
                 }
             };
-            crate::execution_context::scope(ctx, run_execution(&host, &spec.args, spec.observer))
-                .await
+            // The session is every execution's here, so it is up before
+            // any of them loads; a refused workload fails its own execution.
+            crate::execution_context::scope(ctx, async {
+                let loaded = load_execution(&spec.args)?;
+                run_execution(&host, loaded, spec.observer).await
+            })
+            .await
         }
     });
     let results = futures::future::join_all(futs).await;
@@ -7014,6 +6550,9 @@ pub fn parse_count(s: &str) -> Option<u64> {
 // `crate::runner::extract_manifest` / `ManifestEntry` callers
 // keep working — pure compatibility shim.
 pub use polydat::kernel::{ManifestEntry, extract_manifest};
+
+mod load;
+use load::{LoadedExecution, load_execution};
 
 #[cfg(test)]
 mod tests {

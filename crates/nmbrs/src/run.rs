@@ -684,8 +684,16 @@ fn print_post_run_reports(
     // finished session's files change. The CLI never learns the dry-run's own
     // directory (the runner does not report it back), so the honest answer is
     // `None`: skip post-run artifacts rather than write them somewhere wrong.
+    //
+    // A run refused before it made a session (SRD-45: its workload did not
+    // load) has no directory either, and both fallbacks would be wrong for
+    // it: the `--session-path` it named was never created, and `latest` is
+    // still the previous run's. The display state knows, because the runner
+    // announces the directory it makes.
+    let made_a_session = run_state.load().session_dir.is_some();
     let session_dir: Option<std::path::PathBuf> =
         match nmbrs_runtime::session::read_session_dir(args) {
+            _ if !made_a_session => None,
             Some(explicit) => Some(explicit),
             None if nmbrs_runtime::session::args_request_dryrun(args) => None,
             None => Some(nmbrs_runtime::session::latest_session_dir()),
@@ -703,6 +711,9 @@ fn print_post_run_reports(
     if run_result.is_ok()
         && let Some(dir) = session_dir.as_deref()
     {
+        // The run's own render keeps the manifest a later `--clean`
+        // goes by (SRD-116 §6).
+        let recording = nmbrs_runtime::report_manifest::Recording::begin(dir);
         match crate::report_cmd::render_session_reports(&dir.join("metrics.db")) {
             Ok(_) => {}
             Err(failures) => {
@@ -715,6 +726,12 @@ fn print_post_run_reports(
             }
         }
         crate::report_frame::frame_session_reports(dir);
+        for note in recording.finish(None).notes {
+            nmbrs_runtime::diag!(
+                nmbrs_runtime::observer::LogLevel::Warn,
+                "report manifest: {note}"
+            );
+        }
     }
 
     // Same rule as above: with no directory this run owns, there are no summaries

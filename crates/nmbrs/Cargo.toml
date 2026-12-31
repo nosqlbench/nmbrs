@@ -108,6 +108,9 @@ plotters = { version = "0.3", default-features = false, features = [
     "chrono",
     "histogram"
 ] }
+# CommonMark to HTML, for the prose of a report's HTML document
+# (SRD-116 §7). No default features: no command-line binary, no SIMD.
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 # Used by `nmbrs plot` for direct queries against the metrics db.
 # `bundled` so we don't depend on system libsqlite3.
 rusqlite = { version = "0.44", features = ["bundled"] }

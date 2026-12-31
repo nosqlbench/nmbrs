@@ -117,9 +117,10 @@ impl Drop for ScrollbackReceiver {
 /// adding a variant and a handler arm, by design.
 #[derive(Debug)]
 pub enum RunStateCmd {
-    /// Session directory is ready — open `<dir>/transcript.log` and flush any
-    /// lines buffered since actor start.
-    OpenTranscript(std::path::PathBuf),
+    /// The run's session directory exists: open `<dir>/transcript.log`,
+    /// flush any lines buffered since actor start, and record the
+    /// directory in the snapshot as the one this run made.
+    SessionDirReady(std::path::PathBuf),
     /// Latest sysmon sample window (session-level host utilization).
     Sysmon(nmbrs_runtime::sysmon::SysmonSample),
     /// Replace the scenario tree wholesale (called once after
@@ -432,7 +433,7 @@ impl RunStateHandle {
 ///
 /// The session directory is not known when the actor spawns (the runner
 /// creates it later), so lines are BUFFERED until
-/// [`RunStateCmd::OpenTranscript`] arrives and then flushed in order. Without
+/// [`RunStateCmd::SessionDirReady`] arrives and then flushed in order. Without
 /// that buffer the transcript would silently lose its opening lines — which
 /// are the ones naming the session, the workload, and the resolved params.
 #[derive(Default)]
@@ -578,8 +579,9 @@ fn handle_cmd(
     cmd: RunStateCmd,
 ) {
     match cmd {
-        RunStateCmd::OpenTranscript(path) => {
-            transcript.open(&path);
+        RunStateCmd::SessionDirReady(dir) => {
+            transcript.open(&dir.join("transcript.log"));
+            state.session_dir = Some(dir);
         }
         RunStateCmd::Barrier(tx) => {
             // All prior commands are applied (ordered inbox) but not
@@ -764,8 +766,8 @@ fn apply(state: &mut RunState, cmd: RunStateCmd) {
         // the publish); a stray one reaching the state-mutation fold
         // is a harmless no-op.
         RunStateCmd::Barrier(_) => {}
-        // Handled in `handle_cmd` (it owns the writer); no snapshot state.
-        RunStateCmd::OpenTranscript(_) => {}
+        // Handled in `handle_cmd`, which owns the transcript's writer.
+        RunStateCmd::SessionDirReady(_) => {}
         RunStateCmd::Sysmon(sample) => {
             state.sysmon = Some(sample);
         }

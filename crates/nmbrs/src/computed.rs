@@ -83,27 +83,31 @@ fn value(
                 .map(|shown| shown.lone(v))
                 .map_err(|e| format!("{what}: `[[ {expr} ]]`: {e}")),
         },
-        many => {
-            let sets: Vec<String> = many
-                .iter()
-                .map(|s| {
-                    let labels: Vec<String> = s
-                        .labels
-                        .iter()
-                        .filter(|(k, _)| k != "__name__")
-                        .map(|(k, v)| format!("{k}=\"{v}\""))
-                        .collect();
-                    format!("{{{}}}", labels.join(","))
-                })
-                .collect();
-            Err(format!(
-                "{what}: `[[ {expr} ]]` yields {} series, and a quoted value is one. Add the \
-                 aggregation or the matchers that say which is meant. It returned: {}",
-                many.len(),
-                sets.join(" ")
-            ))
-        }
+        many => Err(format!(
+            "{what}: `[[ {expr} ]]` yields {} series, and a quoted value is one. Add the \
+             aggregation or the matchers that say which is meant. It returned: {}",
+            many.len(),
+            label_sets(many)
+        )),
     }
+}
+
+/// The label sets of several series, as an expression that was meant
+/// to yield one value is told what it yielded instead.
+pub(crate) fn label_sets(series: &[crate::report_source::SeriesValue]) -> String {
+    let sets: Vec<String> = series
+        .iter()
+        .map(|s| {
+            let labels: Vec<String> = s
+                .labels
+                .iter()
+                .filter(|(k, _)| k != "__name__")
+                .map(|(k, v)| format!("{k}=\"{v}\""))
+                .collect();
+            format!("{{{}}}", labels.join(","))
+        })
+        .collect();
+    sets.join(" ")
 }
 
 /// Open the session a report quotes values from, with the report's
@@ -129,9 +133,13 @@ pub(crate) fn fill_items(
     reference: &[nmbrs_workload::report::ReferenceSeries],
 ) {
     use nmbrs_workload::report::Kind;
+    // An item that is split quotes a value once for each of its
+    // renderings, computed for that rendering's tuple (SRD-113): its
+    // label is filled where it is split, and is left as written here.
     let quotes = |item: &crate::report_cmd::ResolvedItem| {
-        item.label.as_deref().is_some_and(has_values)
-            || (item.kind == Kind::Text && has_values(&item.body))
+        item.split_by.is_empty()
+            && (item.label.as_deref().is_some_and(has_values)
+                || (item.kind == Kind::Text && has_values(&item.body)))
     };
     if !items.iter().any(quotes) {
         return;

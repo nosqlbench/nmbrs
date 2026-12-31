@@ -74,15 +74,13 @@ impl Shown {
                     unit.symbol()
                 ));
             }
-            let stored = stored_nanos
-                .or_else(|| is_seconds_domain_query(expr).then_some(1e9))
-                .ok_or_else(|| {
-                    format!(
-                        "`unit: {}` is a time unit, and the unit the expression yields cannot \
+            let stored = stored_time_nanos(expr, present).ok_or_else(|| {
+                format!(
+                    "`unit: {}` is a time unit, and the unit the expression yields cannot \
                          be read from it; say which with `stored:` (ns, us, ms or s)",
-                        unit.symbol()
-                    )
-                })?;
+                    unit.symbol()
+                )
+            })?;
             // A time in a declared unit is never rescaled, so a long
             // one is a long number: 1,492 ms. Its digits are grouped
             // as a whole number's are under `scale: none`.
@@ -204,6 +202,17 @@ impl Shown {
         }
     }
 
+    /// What a stored value is divided by to give the displayed one,
+    /// and the unit the result is in: for a plot's axis, which shows
+    /// many values against one unit (SRD-116 §5). `None` for a clock
+    /// time or a span, which are not a number over a divisor.
+    pub(crate) fn divisor_and_unit(&self) -> Option<(f64, Option<&str>)> {
+        match self.form {
+            Form::Number { divisor } => Some((divisor, self.unit.as_deref())),
+            Form::Clock | Form::Hms => None,
+        }
+    }
+
     /// The unit a heading shows beside `title`, once.
     ///
     /// `from_name` is whether the title is the column's own name (a
@@ -215,6 +224,17 @@ impl Shown {
             .as_deref()
             .filter(|unit| !(from_name && name_states_unit(title, unit)))
     }
+}
+
+/// Nanoseconds in one unit of the times `expr` yields: what `stored`
+/// says, else what the expression's own names say. `None` when neither
+/// says, and a conversion to a time unit is then refused, never assumed.
+pub(crate) fn stored_time_nanos(expr: &str, present: &Presentation) -> Option<f64> {
+    present
+        .stored
+        .map(|u| u.nanos())
+        .or_else(|| duration_nanos_per_unit(expr))
+        .or_else(|| is_seconds_domain_query(expr).then_some(1e9))
 }
 
 /// The divisor and the prefix a number column is shown in.

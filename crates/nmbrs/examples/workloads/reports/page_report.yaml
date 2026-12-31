@@ -1,0 +1,141 @@
+#!/usr/bin/env nmbrs
+# page_report.yaml — a report that opens with its headline numbers and
+# is written as one HTML document beside its markdown page
+# (SRD-116 §4 and §7).
+#
+# Two things are shown here.
+#
+#   stat <name>:     one number. The stats that stand together in a
+#                    group are one row: a one-line table in the markdown
+#                    page, a row of tiles in the HTML document. A stat
+#                    takes the fields of a table's `column` block.
+#
+#   to: …, html      the report is also written as `summary.html`: one
+#                    file with its styles, its charts and its tables
+#                    inside it, which follows the reader's light or dark
+#                    setting and opens with no network.
+#
+#   nmbrs run workload=page_report.yaml
+#
+# What to look for in the session directory:
+#
+#   summary.md       opens with "At a glance", a table of one line.
+#   summary.html     the same report. Each point of the chart shows its
+#                    values under the pointer, and "The points of this
+#                    chart" under it lists them all.
+#
+# A plot that goes to `html` is drawn in the palette `light_dark`, which
+# has a step for each theme. A palette chosen for a white page
+# (`palette=wong`) is refused there, by name.
+#
+# The session stores the report, so both files are written again from
+# it:
+#
+#   nmbrs report all               the page and the document
+#   nmbrs report all --to html     the document alone
+#   nmbrs report stat deepest      the row that stat is in
+#   nmbrs report list              each row, and the stats in it
+#   nmbrs report stat --help       lists a stat's lines
+#
+# The document is written whole, by a render of the whole report. A
+# render of one item updates the page and leaves the document as it
+# was, and says so.
+
+#@ case the_page_and_the_document_are_written
+#@   run
+#@   expect 6 completed, 0 failed
+#@   expect rendered 4 item\(s\); 0 failure\(s\)
+#@   expect report: .*summary\.html
+#@   metric max(max_over_time(cycles_total{phase="probe"}[30d]))
+#@     series one
+#@     at-least 1000
+
+description: |
+  A probe and a scan at three depths, and a report of them that opens
+  with a row of stats and is written as an HTML document as well.
+
+scenarios:
+  default:
+    - for: "depth in 10, 100, 1000"
+      anchor: sweep
+      phases:
+        - probe
+        - scan
+
+phases:
+
+  # As many cycles as the depth says.
+  probe:
+    adapter: stdout
+    cycles: "{depth}"
+    rate: 2000
+    ops:
+      one:
+        stmt: "probe"
+
+  # The same number at every depth.
+  scan:
+    adapter: stdout
+    cycles: 300
+    rate: 2000
+    ops:
+      one:
+        stmt: "scan"
+
+report:
+
+  document:
+    title: "Probe depth"
+    subtitle: "a probe and a scan at three depths"
+    frame: minimal
+    headings: plain
+
+  # Every item goes to the page and to the document.
+  defaults:
+    to: sessiondir, html
+
+  # Three stats, one row. `label` on the first heads the row; without
+  # it the row is headed by its group's name.
+  headline: |
+    stat deepest label "At a glance":
+      query: max(max_over_time(cycles_total{phase="probe"}[30d]))
+      title: Deepest probe
+      unit: cycles
+      scale: none
+      note: the most one probe ran
+    stat depths:
+      query: count(max_over_time(cycles_total{phase="probe"}[30d]))
+      title: Depths probed
+      unit: depths
+    stat all:
+      query: sum(max_over_time(cycles_total[30d]))
+      title: Run in all
+      unit: cycles
+      scale: none
+
+  figures: |
+    text about label "What ran":
+      At each depth `probe` ran as many cycles as the depth says, and
+      `scan` ran the same number every time.
+
+    table tally
+      label "Cycles at each depth"
+      group_by: @sweep
+      column probe:
+        query: max(max_over_time(cycles_total{phase="probe"}[30d]))
+        title: "probe: cycles run"
+        unit: cycles
+        scale: none
+      column scan:
+        query: max(max_over_time(cycles_total{phase="scan"}[30d]))
+        title: "scan: cycles run"
+        unit: cycles
+        scale: none
+
+    plot curve
+      label "Cycles at each depth, in each phase"
+      series: phase
+      x: depth
+      x-scale: log
+      y1: max(max_over_time(cycles_total[30d])) by (phase, depth)
+      y1-label: "cycles run (count)"

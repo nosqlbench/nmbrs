@@ -63,7 +63,9 @@ use rusqlite::{Connection, params};
 ///      INSERT OR IGNORE; the merge's queries don't depend
 ///      on label_set IDs being stable, only on
 ///      metric_instance.spec.
-///    e. Carry forward session_metadata: stored summary and
+///    e. Bring the source's phase outcomes, whose start and end
+///      times a report reads (SRD-116 §15).
+///    f. Carry forward session_metadata: stored summary and
 ///      plot specs are preserved (last-input wins on key
 ///      collision).
 // The numbered/lettered ASCII outline in the doc above is a deliberate
@@ -338,6 +340,25 @@ fn merge_one(merged: &Connection, src_path: &Path) -> rusqlite::Result<()> {
     drop(sv_iter);
     drop(select_sv);
     drop(insert_sv);
+
+    // phase_outcomes: when each phase of the source started and ended,
+    // which a report reads as its phase times (SRD-116 §15). A row is
+    // keyed by its session and execution, so two sessions' rows stand
+    // side by side. A db from before the times were stored has none
+    // to bring.
+    if has_column(merged, "main", "phase_outcomes", "ended_at_nanos")?
+        && has_column(merged, "src", "phase_outcomes", "ended_at_nanos")?
+    {
+        merged.execute(
+            "INSERT OR IGNORE INTO main.phase_outcomes \
+             (session, exec_id, phase_name, phase_labels, status, duration_secs, \
+              started_at_nanos, ended_at_nanos) \
+             SELECT session, exec_id, phase_name, phase_labels, status, duration_secs, \
+                    started_at_nanos, ended_at_nanos \
+             FROM src.phase_outcomes",
+            [],
+        )?;
+    }
 
     // session_metadata: preserve every key. Last-input wins on
     // collisions so the user can layer override specs by db

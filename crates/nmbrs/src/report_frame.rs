@@ -21,7 +21,7 @@ use nmbrs_workload::report::{Document, Frame};
 /// The anchor of the Run Details section.
 const DETAILS_ANCHOR: &str = "run_details";
 /// The report file every session has.
-const DEFAULT_FILE: &str = "summary.md";
+pub(crate) const DEFAULT_FILE: &str = "summary.md";
 
 /// What a framing pass works on.
 pub(crate) struct Framing<'a> {
@@ -33,7 +33,7 @@ pub(crate) struct Framing<'a> {
     /// already filled.
     pub document: &'a Document,
     /// The files the report's items target, each with the label
-    /// that titles it when a `file <name> as '<label>'` gave one.
+    /// that titles it when a `file <name> label '<label>'` gave one.
     /// `summary.md` is framed whether or not it is listed.
     pub files: BTreeMap<String, Option<String>>,
     /// Create `summary.md` when nothing rendered into it. The run's
@@ -175,7 +175,7 @@ pub(crate) fn document_with_values(
 }
 
 /// The files a report's items are written into, each with the label
-/// that titles it when a `file <name> as '<label>'` gave one.
+/// that titles it when a `file <name> label '<label>'` gave one.
 pub(crate) fn target_files(
     items: &[crate::report_cmd::ResolvedItem],
 ) -> BTreeMap<String, Option<String>> {
@@ -226,6 +226,14 @@ pub(crate) fn frame(framing: &Framing<'_>) -> Framed {
             );
         }
     }
+    // The HTML documents of the render that just ended (SRD-116 §7):
+    // written here, where the title and Run Details are known.
+    crate::report_html::write(&crate::report_html::Framed {
+        out_dir: framing.out_dir,
+        document: framing.document,
+        labels: &files,
+        details: details.as_deref(),
+    });
     framed
 }
 
@@ -298,9 +306,63 @@ impl SessionFacts {
                 (Some(s), Some(e)) if e >= s => format_duration(e - s),
                 _ => unknown(),
             },
-            phases: meta("phase_count").unwrap_or_else(unknown),
+            phases: phases_fact(&conn, meta("phase_count")),
             scenarios: meta("scenario_count").unwrap_or_else(unknown),
         })
+    }
+}
+
+/// What the `Phases` row says (SRD-116 §1): how many of the workload's
+/// declared phases ran in the latest execution, and in how many runs,
+/// since a phase inside a `for` scope runs once for each iteration:
+/// `14 of 50 declared, in 26 runs`. A skipped phase is not a run.
+/// Outcomes other than a completed run follow in parentheses with
+/// their counts. A session that stored no outcomes (an older db, or a
+/// run that was refused before its first phase) says only how many
+/// phases are declared.
+fn phases_fact(conn: &rusqlite::Connection, declared: Option<String>) -> String {
+    let declared = declared.unwrap_or_else(|| "?".to_string());
+    let latest = "exec_id = (SELECT MAX(exec_id) FROM phase_outcomes)";
+    let ran: Option<(i64, i64)> = conn
+        .query_row(
+            &format!(
+                "SELECT COUNT(DISTINCT phase_name), COUNT(*) FROM phase_outcomes \
+                 WHERE {latest} AND status != 'skipped'"
+            ),
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let others: Vec<String> = conn
+        .prepare(&format!(
+            "SELECT status, COUNT(*) FROM phase_outcomes \
+             WHERE {latest} AND status != 'completed' GROUP BY status ORDER BY status"
+        ))
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(status, count)| {
+            // The stored label of a run that finished and did not pass.
+            let words = match status.as_str() {
+                "completed_failed" => "completed with failures",
+                other => other,
+            };
+            format!("{count} {words}")
+        })
+        .collect();
+    match ran {
+        Some((phases, runs)) if runs > 0 || !others.is_empty() => {
+            let runs_word = if runs == 1 { "run" } else { "runs" };
+            let mut fact = format!("{phases} of {declared} declared, in {runs} {runs_word}");
+            if !others.is_empty() {
+                fact.push_str(&format!(" ({})", others.join(", ")));
+            }
+            fact
+        }
+        _ => format!("{declared} declared"),
     }
 }
 
@@ -320,7 +382,7 @@ fn details_body(facts: &[SessionFacts]) -> Option<String> {
              | Ended | {} |\n\
              | Duration | {} |\n\
              | Phases | {} |\n\
-             | Scenarios | {} |\n",
+             | Scenarios declared | {} |\n",
             f.session,
             f.workload,
             f.scenario,
@@ -333,7 +395,7 @@ fn details_body(facts: &[SessionFacts]) -> Option<String> {
         )),
         many => {
             let mut out = String::from(
-                "| Session | Workload | Scenario | Adapter | Started | Ended | Duration | Phases | Scenarios |\n\
+                "| Session | Workload | Scenario | Adapter | Started | Ended | Duration | Phases | Scenarios declared |\n\
                  | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
             );
             for f in many {

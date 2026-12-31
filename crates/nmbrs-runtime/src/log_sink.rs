@@ -21,9 +21,9 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 
 /// Capacity of the bounded log channel. Sized for short bursts
@@ -35,6 +35,36 @@ const LOG_CHANNEL_CAPACITY: usize = 4096;
 /// The single global log sink — set once via [`init`] when the
 /// session directory is known.
 static GLOBAL_LOG_SINK: OnceLock<LogSink> = OnceLock::new();
+
+/// How many lines logged before the sink opens are kept for it.
+const HELD_CAPACITY: usize = 256;
+
+/// Lines logged before the sink opened ([`hold`]).
+static HELD: OnceLock<Held> = OnceLock::new();
+
+/// A bounded queue of the lines logged before the sink opened. A producer
+/// sends without a lock; the receiving end is read once, by [`init`].
+struct Held {
+    sender: mpsc::SyncSender<Vec<u8>>,
+    receiver: Mutex<mpsc::Receiver<Vec<u8>>>,
+}
+
+/// Keep a fully-formatted line logged before the session's log file
+/// exists, to be written first when it opens. A run loads its workload
+/// before it has a session (SRD-88 §9), and what the load logs belongs in
+/// the session's log all the same. Never blocks; past the queue's
+/// capacity (256 lines) the rest are dropped, and a process that opens no
+/// session keeps at most that many.
+pub fn hold(line: Vec<u8>) {
+    let held = HELD.get_or_init(|| {
+        let (sender, receiver) = mpsc::sync_channel(HELD_CAPACITY);
+        Held {
+            sender,
+            receiver: Mutex::new(receiver),
+        }
+    });
+    let _ = held.sender.try_send(line);
+}
 
 /// Producer side of the async log sink.
 pub struct LogSink {
@@ -74,10 +104,21 @@ impl LogSink {
 /// Initialize the global log sink with a target file. Called
 /// once by the runner after the session directory exists.
 /// Silently no-ops on a second call — the first session wins,
-/// matching the previous behavior of `set_log_file`.
+/// matching the previous behavior of `set_log_file`. The lines
+/// held since the process started ([`hold`]) are written first.
 pub fn init(path: &Path) -> io::Result<()> {
     let file = OpenOptions::new().create(true).append(true).open(path)?;
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(LOG_CHANNEL_CAPACITY);
+    // Ahead of anything a producer sends once the sink is set. This is
+    // session setup, not a runtime worker, so the lock is taken here
+    // and nowhere else.
+    if let Some(held) = HELD.get()
+        && let Ok(receiver) = held.receiver.lock()
+    {
+        while let Ok(line) = receiver.try_recv() {
+            let _ = tx.try_send(line);
+        }
+    }
     spawn_writer_thread(file, rx);
     let _ = GLOBAL_LOG_SINK.set(LogSink {
         sender: tx,

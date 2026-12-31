@@ -21,6 +21,12 @@
 //!   (<https://personal.sron.nl/~pault/>).
 //! - `wong` — Okabe-Ito 8-color, popularized by Wong's *Nature
 //!   Methods* (2011) editorial.
+//!
+//! One more palette, [`LIGHT_DARK`], has two sets of steps: one chosen
+//! for a light page and one for a dark page. It is the palette of the
+//! HTML document (SRD-116 §7), which follows the reader's theme. It is
+//! named, and has no numeric index, so the indices above stay as they
+//! are.
 
 /// One palette entry. `Vec<(u8, u8, u8)>` of sRGB triples.
 pub type Palette = &'static [(u8, u8, u8)];
@@ -123,6 +129,60 @@ pub const PALETTES: &[(&str, Palette)] = &[
     ),
 ];
 
+/// The name of the palette with steps for a light page and for a dark
+/// one.
+pub const LIGHT_DARK_NAME: &str = "light_dark";
+
+/// A palette of eight series, each with a step for a light page and a
+/// step for a dark one: the same hue, stepped for the background it is
+/// drawn on.
+///
+/// The order is part of it. Neighbours in this order stay apart for
+/// readers with protanopia and deuteranopia as well as for full-colour
+/// vision, on each background; the tests below measure that, and the
+/// contrast of each step against its page. Four of the light steps
+/// (orange, aqua, yellow, magenta) sit under 3:1 on white, which is why
+/// the HTML document lists every chart's points as a table.
+pub struct TwoMode {
+    /// The steps for a light page, which are also what a PNG or SVG
+    /// artifact on its white background is drawn with.
+    pub light: Palette,
+    /// The steps for a dark page.
+    pub dark: Palette,
+}
+
+/// The page surfaces [`LIGHT_DARK`] was chosen against: light, dark.
+pub const SURFACES: ((u8, u8, u8), (u8, u8, u8)) = ((0xff, 0xff, 0xff), (0x19, 0x19, 0x19));
+
+/// The palette named [`LIGHT_DARK_NAME`].
+pub const LIGHT_DARK: TwoMode = TwoMode {
+    light: &[
+        (0x25, 0x7d, 0xe0), // blue
+        (0xf4, 0x72, 0x30), // orange
+        (0x00, 0xb8, 0x94), // aqua
+        (0xf2, 0xa6, 0x00), // yellow
+        (0xee, 0x7f, 0xac), // magenta
+        (0x00, 0x8a, 0x17), // green
+        (0x6a, 0x4c, 0xe2), // violet
+        (0xec, 0x46, 0x47), // red
+    ],
+    dark: &[
+        (0x33, 0x8c, 0xed),
+        (0xe7, 0x66, 0x24),
+        (0x00, 0xa8, 0x88),
+        (0xd2, 0x8e, 0x05),
+        (0xe2, 0x4d, 0x8b),
+        (0x0a, 0xac, 0x23),
+        (0x98, 0x87, 0xef),
+        (0xeb, 0x62, 0x63),
+    ],
+};
+
+/// The two-mode palette `spec` names, when it names one.
+pub fn two_mode(spec: &str) -> Option<&'static TwoMode> {
+    (spec == LIGHT_DARK_NAME).then_some(&LIGHT_DARK)
+}
+
 /// Default palette when `Style.palette` is unset everywhere up
 /// the cascade.
 pub const DEFAULT_PALETTE_NAME: &str = "wong";
@@ -133,9 +193,15 @@ pub const DEFAULT_PALETTE_NAME: &str = "wong";
 /// Names match case-sensitively. Returns `None` for unknown
 /// names and out-of-range indexes; callers should fall back to
 /// [`DEFAULT_PALETTE_NAME`] in that case (with a warning).
+///
+/// A two-mode palette resolves to its light steps: what is drawn on a
+/// white background.
 pub fn resolve(spec: &str) -> Option<Palette> {
     if let Ok(idx) = spec.parse::<usize>() {
         return PALETTES.get(idx).map(|(_, p)| *p);
+    }
+    if let Some(two) = two_mode(spec) {
+        return Some(two.light);
     }
     PALETTES.iter().find(|(n, _)| *n == spec).map(|(_, p)| *p)
 }
@@ -224,4 +290,17 @@ mod tests {
     fn default_resolves() {
         assert!(resolve(DEFAULT_PALETTE_NAME).is_some());
     }
+
+    #[test]
+    fn the_two_mode_palette_is_named_and_has_no_index() {
+        assert_eq!(resolve(LIGHT_DARK_NAME), Some(LIGHT_DARK.light));
+        assert_eq!(LIGHT_DARK.light.len(), LIGHT_DARK.dark.len());
+        // The numbered palettes are the ones they were.
+        assert_eq!(resolve("7"), resolve("wong"));
+        assert!(resolve("8").is_none());
+        assert!(two_mode("wong").is_none());
+    }
 }
+
+#[cfg(test)]
+mod two_mode_checks;
