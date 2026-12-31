@@ -120,6 +120,27 @@ recursion classified into the same four cases).
   cross-kernel caching through the node's contract, not the
   kernel layer.
 
+**The binding is taken from the nearest scope that binds it**
+(amended 2026-12-30). The scope a subscope is built under is not
+always the one that binds the wire: a `for` scope, or a phase's own
+scope, between the two has the wire only as a name it inherits, an
+`extern` the cascade declared so the name reaches the scopes
+beneath. Nothing positions such a scope for a cycle, so it has no
+value to hand down. The synthesizer therefore asks each scope
+outward in turn (`ScopeKernel::inclusion_chain`): a scope whose AST
+binds the wire gives the binding; a scope that only inherits the
+name passes the question to its parent; a scope where the name is
+its own (an iteration variable, a `const`, an `extern` it declares)
+ends the walk, because it shadows whatever lies further out. The
+subscope that reads the wire includes the binding and computes it
+for its own cycle, with any number of scopes between. Before this
+amendment only the immediate parent was asked, so a workload-level
+binding read in a phase inside a `for` scope was an `extern` no
+scope filled, and the op failed at its first cycle with no value.
+Every reader uses the one walk: the cascade for a phase's or a
+loop's own scope, the phase's run scope, and the check that an op's
+placeholders resolve.
+
 ### 4. Unresolved → matter validation error
 
 The referenced name is found nowhere up the lineage and isn't

@@ -42,11 +42,13 @@
 //!    extern cascade. They're added to a skip set.
 //! 2. **Local-inclusion-chain inline.** For each `referenced`
 //!    name that resolves to a non-final cycle binding in the
-//!    parent's AST (i.e., would have to be re-computed at this
-//!    scope), pretty-prints the parent's inclusion chain and
-//!    emits it as local matter. Names included this way are
-//!    marked as `emitted`. (SRD-13f §"Wire-reference
-//!    classification" case 3.)
+//!    AST of the nearest scope that binds it — the parent, or a
+//!    scope around the parent where the scopes between only
+//!    inherit the name (`ScopeKernel::inclusion_chain`) — i.e.,
+//!    one that would have to be re-computed at this scope,
+//!    pretty-prints the inclusion chain and emits it as local
+//!    matter. Names included this way are marked as `emitted`.
+//!    (SRD-13f §"Wire-reference classification" case 3.)
 //! 3. **Referenced-name cascade.** For each remaining
 //!    `referenced` name, looks it up in `parent_manifest` for
 //!    its typed port; emits `extern NAME: TYPE` and marks
@@ -191,7 +193,7 @@ pub fn cascade_parent_into_source(inputs: CascadeInputs<'_>, outputs: CascadeOut
             {
                 continue;
             }
-            let chain = parent_program.local_inclusion_chain(name, &already_satisfied);
+            let chain = parent_kernel.inclusion_chain(name, &already_satisfied);
             if chain.is_empty() {
                 continue;
             }

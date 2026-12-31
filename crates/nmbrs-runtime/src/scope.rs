@@ -2205,6 +2205,11 @@ pub fn build_scope(
 /// reference is; any other is left to the module that reads it, which
 /// declares the runtime-state wires itself and is refused by polydat
 /// for a name nothing has.
+///
+/// A binding the phase reads is taken from the nearest scope that binds
+/// it, `parent_kernel` or one around it
+/// ([`crate::scope_kernel::ScopeKernel::inclusion_chain`]), however many
+/// scopes lie between.
 // reason: as `build_scope`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_scope_with_reads(
@@ -2584,11 +2589,11 @@ pub fn build_scope_with_reads(
                 already_satisfied.insert(name.to_string());
                 continue;
             }
-            // Pull the inclusion chain. If the name isn't in the
-            // parent's AST (or it's a final/shared binding in
-            // the AST), the chain is empty — the auto-extern
-            // loop below handles those.
-            let chain = parent_prog.local_inclusion_chain(name, &already_satisfied);
+            // Pull the inclusion chain, from the nearest scope
+            // that binds the name. If no scope's AST binds it (or
+            // it's a final/shared binding there), the chain is
+            // empty — the auto-extern loop below handles those.
+            let chain = parent_kernel_ref.inclusion_chain(name, &already_satisfied);
             if chain.is_empty() {
                 continue;
             }
@@ -2973,26 +2978,22 @@ pub fn build_scope_with_reads(
 /// Mutation of the workload model is no longer load-bearing —
 /// only the diagnostic surface is.
 ///
-/// `enclosing` are the programs of the scopes around the phase — the
-/// current parent and every installed ancestor. A name one of them
-/// BINDS (a per-cycle workload or scenario binding, not a folded
-/// constant) resolves nowhere now, yet the phase scope pulls its
-/// binding in as local matter (`local_inclusion_chain`, SRD-13f case
+/// `scope` is the scope the phase's own is built under. A name it or a
+/// scope around it BINDS (a per-cycle workload or scenario binding, not
+/// a folded constant) resolves nowhere now, yet the phase scope pulls
+/// its binding in as local matter
+/// ([`crate::scope_kernel::ScopeKernel::inclusion_chain`], SRD-13f case
 /// 3), so it is per-cycle here exactly like a phase-declared one.
 pub fn validate_placeholders_via_kernel(
     ops: &[ParsedOp],
-    kernel: &dyn polydat::Kernel,
-    enclosing: &[&polydat::kernel::PolydatProgram],
+    scope: &crate::scope_kernel::ScopeKernel,
 ) -> Result<(), String> {
+    let kernel = scope.kernel();
     let mut per_cycle_names = collect_phase_binding_lhs_names(ops);
     let nothing_excluded = HashSet::new();
     for name in collect_op_placeholder_names(ops)? {
         if !per_cycle_names.contains(&name)
-            && enclosing.iter().any(|program| {
-                !program
-                    .local_inclusion_chain(&name, &nothing_excluded)
-                    .is_empty()
-            })
+            && !scope.inclusion_chain(&name, &nothing_excluded).is_empty()
         {
             per_cycle_names.push(name);
         }

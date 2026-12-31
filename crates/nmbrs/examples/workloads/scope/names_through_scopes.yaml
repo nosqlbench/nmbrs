@@ -1,0 +1,78 @@
+#!/usr/bin/env nmbrs
+# names_through_scopes.yaml — a name the workload's own scope supplies is
+# read by the same name at every depth.
+#
+# The workload declares one coordinate, `turn`, and binds one value from
+# it for each cycle, `twice`. A phase reads both, whether it stands at the
+# top of the scenario, inside a `for` scope, or inside two; and whether it
+# has no bindings of its own or some, one of which reads the workload's.
+#
+# A scope has its parent's coordinates, so `turn` is the same coordinate
+# in every scope beneath the workload, and a name that is none of them is
+# refused wherever it is read. A binding is taken from the nearest scope
+# that binds it: the `for` scopes between a phase and the workload only
+# pass `twice` on, and the phase computes it for its own cycle.
+
+bindings: |
+  input turn: u64
+  twice := turn * 2
+
+scenarios:
+  default:
+    - top_plain
+    - top_bound
+    - for: 'side in ["left", "right"]'
+      phases:
+        - in_plain
+        - in_bound
+        - for: 'depth in [2]'
+          phases:
+            - deep_plain
+            - deep_bound
+
+phases:
+  top_plain:
+    cycles: 2
+    ops:
+      show:
+        stmt: "top plain turn={turn} twice={twice}"
+  top_bound:
+    cycles: 2
+    bindings: |
+      thrice := twice + turn
+    ops:
+      show:
+        stmt: "top bound turn={turn} twice={twice} thrice={thrice}"
+  in_plain:
+    cycles: 2
+    ops:
+      show:
+        stmt: "{side} plain turn={turn} twice={twice}"
+  in_bound:
+    cycles: 2
+    bindings: |
+      thrice := twice + turn
+    ops:
+      show:
+        stmt: "{side} bound turn={turn} twice={twice} thrice={thrice}"
+  deep_plain:
+    cycles: 2
+    ops:
+      show:
+        stmt: "{side} {depth} plain turn={turn} twice={twice}"
+  deep_bound:
+    cycles: 2
+    bindings: |
+      thrice := twice + turn
+    ops:
+      show:
+        stmt: "{side} {depth} bound turn={turn} twice={twice} thrice={thrice}"
+
+#@ run adapter=stdout
+#@ expect top plain turn=1 twice=2
+#@ expect top bound turn=1 twice=2 thrice=3
+#@ expect left plain turn=1 twice=2
+#@ expect right bound turn=1 twice=2 thrice=3
+#@ expect left 2 plain turn=1 twice=2
+#@ expect right 2 bound turn=1 twice=2 thrice=3
+#@ expect 10 completed, 0 failed

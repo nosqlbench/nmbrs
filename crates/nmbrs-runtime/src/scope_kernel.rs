@@ -16,8 +16,9 @@
 //! engine's image has the program's inputs and listed outputs
 //! (`fiber_engine::agrees`), and on the interpreter otherwise. A child
 //! scope reads its parent's names, and polydat refuses one it reads that
-//! neither declares; the first scope to take coordinates infers them from
-//! its body (`crate::inferred_inputs`).
+//! neither declares. A scope has its parent's coordinates
+//! ([`ScopeKernel::build_under`]); the first scope to take any infers them
+//! from its body (`crate::inferred_inputs`).
 
 use std::sync::Arc;
 
@@ -38,6 +39,10 @@ pub struct ScopeKernel {
     /// The module a source-built scope finalized to: another instance
     /// carries its write-throughs.
     module: Option<Arc<OpTemplateModule>>,
+    /// The programs of the scopes around this one, nearest first: what
+    /// [`Self::inclusion_chain`] reads. Empty for a scope built under no
+    /// scope kernel (a root, a fixture).
+    around: Vec<Arc<PolydatProgram>>,
 }
 
 impl std::fmt::Debug for ScopeKernel {
@@ -73,6 +78,7 @@ impl From<PolydatKernel> for ScopeKernel {
             program,
             kernel: Box::new(kernel),
             module: None,
+            around: Vec::new(),
         }
     }
 }
@@ -89,6 +95,7 @@ impl ScopeKernel {
                 kernel: image.clone().create_kernel(),
                 image,
                 module: None,
+                around: Vec::new(),
             },
             None => Self::from(interpreter),
         }
@@ -105,6 +112,13 @@ impl ScopeKernel {
     /// the matter finalizes to a module, which is instantiated under
     /// `parent`. Strict mode refuses a const that silently fell through
     /// to an outer value, as `build_subscope` does.
+    ///
+    /// The child has the parent's coordinates (SRD-10 §"Names a Scope
+    /// Reads"): its source declares them unless it declares inputs of
+    /// its own. polydat gives a module a coordinate of its parent only
+    /// where the module's body reads it (subcontext_construction.md
+    /// §2.5), so a scope whose body reads none would have none, and the
+    /// scopes beneath it could not read what the scopes above it have.
     pub fn build_under(parent: &dyn Kernel, matter: SourceMatter) -> Result<Self, String> {
         use polydat::kernel::subcontext::{
             ContractViolation, RootMarker, SourceContext, SubcontextBuilder,
@@ -131,11 +145,7 @@ impl ScopeKernel {
             .mark_inherited_outputs(inherited_outputs)
             .with_compile_options(options)
             .infer_coordinates(infer)
-            .body(if strict {
-                declare_chain_coordinates(parent, body)
-            } else {
-                body
-            });
+            .body(declare_chain_coordinates(parent, body));
         if let Some(src) = result_bindings {
             builder
                 .add_result_bindings(&src)
@@ -153,6 +163,7 @@ impl ScopeKernel {
             program,
             image,
             module: Some(module),
+            around: Vec::new(),
         };
         if strict {
             let fell_through = scope.silent_fall_throughs();
@@ -171,10 +182,14 @@ impl ScopeKernel {
     /// parent's input values into the child's input of the same name —
     /// how every synthesized scope (phase, for_each, do-loop, op
     /// template) is built. A value the child's input refuses is an error.
+    /// The child knows the scopes around it, for [`Self::inclusion_chain`].
     pub fn synthesize_under(parent: &ScopeKernel, matter: SourceMatter) -> Result<Self, String> {
         let mut child = Self::build_under(parent.kernel(), matter)?;
         polydat::kernel::propagate_inputs(parent.kernel(), child.kernel_mut())
             .map_err(|e| e.to_string())?;
+        child.around = std::iter::once(parent.program.clone())
+            .chain(parent.around.iter().cloned())
+            .collect();
         Ok(child)
     }
 
@@ -208,7 +223,38 @@ impl ScopeKernel {
             program: self.program.clone(),
             image: self.image.clone(),
             module: self.module.clone(),
+            around: self.around.clone(),
         }
+    }
+
+    /// The statements that bind `name` for each cycle, from the nearest
+    /// scope that binds it — this one or one around it — for a scope
+    /// beneath to include as local matter (SRD-13f case 3). The order and
+    /// the meaning of `excluded` are `local_inclusion_chain`'s.
+    ///
+    /// A scope between a reader and the scope that binds the name has the
+    /// name only as one it inherits: an extern the cascade declared so
+    /// that the name reaches the scopes beneath. Nothing positions that
+    /// scope for a cycle, so it has no value to hand down, and the
+    /// binding is taken from the scope that has it. The walk stops at the
+    /// first scope where the name is the scope's own (an iteration
+    /// variable, a const or an extern it declares), which shadows any
+    /// binding further out. Empty when no scope reached binds the name.
+    pub fn inclusion_chain(
+        &self,
+        name: &str,
+        excluded: &std::collections::HashSet<String>,
+    ) -> Vec<&polydat::dsl::ast::Statement> {
+        let mut holder = &self.program;
+        let mut chain = holder.local_inclusion_chain(name, excluded);
+        for program in &self.around {
+            if !chain.is_empty() || !holder.is_inherited(name) {
+                break;
+            }
+            holder = program;
+            chain = holder.local_inclusion_chain(name, excluded);
+        }
+        chain
     }
 
     /// The interpreter program this scope stands for: what synthesis and
@@ -413,13 +459,14 @@ impl SourceMatter {
     }
 }
 
-/// A synthesized scope's source with its coordinates declared, for strict
-/// mode. Strict mode compiles no source without an explicit `input`
-/// declaration, and a synthesized scope's coordinates are its parent's,
-/// positioned through the kernel chain: what non-strict inference gives a
-/// scope from the names it leaves unbound. A body that declares its own
-/// inputs, or a parent with no coordinates, is left as it is; the
-/// declarations follow any leading `pragma` lines.
+/// A scope's source with its parent's coordinates declared, each with the
+/// type the parent declares it by. A scope's coordinates are its parent's,
+/// positioned through the kernel chain, whether or not its own body reads
+/// them, so that the scopes beneath it have them too. (Strict mode also
+/// compiles no source without an explicit `input` declaration.) A body
+/// that declares its own inputs, or a parent with no coordinates, is left
+/// as it is, and so is a body given as statements, which a predicate is;
+/// the declarations follow any leading `pragma` lines.
 fn declare_chain_coordinates(
     parent: &dyn Kernel,
     body: polydat::kernel::subcontext::BodyFragment,
@@ -434,7 +481,12 @@ fn declare_chain_coordinates(
     }
     let declarations: String = parent.input_names()[..coords]
         .iter()
-        .map(|name| format!("input {name}: u64\n"))
+        .map(|name| {
+            let port_type = parent
+                .input_port_type(name)
+                .unwrap_or(polydat::ast::PortType::U64);
+            format!("input {name}: {port_type}\n")
+        })
         .collect();
     let pragmas: String = source
         .lines()
@@ -462,18 +514,72 @@ mod tests {
     }
 
     #[test]
-    fn strict_declares_the_parents_coordinates_after_any_pragmas() {
-        let parent = ScopeKernel::compile("input cycle: u64\nx := 1\n").expect("parent");
-        let body = BodyFragment::PolydatSource("pragma strict\ny := cycle\n".into());
+    fn the_parents_coordinates_are_declared_after_any_pragmas() {
+        let parent = ScopeKernel::compile("input turn: u64\nx := 1\n").expect("parent");
+        let body = BodyFragment::PolydatSource("pragma strict\ny := turn\n".into());
         assert_eq!(
             source(declare_chain_coordinates(parent.kernel(), body)),
-            "pragma strict\ninput cycle: u64\ny := cycle\n"
+            "pragma strict\ninput turn: u64\ny := turn\n"
         );
     }
 
     #[test]
+    fn a_scope_whose_body_reads_no_coordinate_still_has_its_parents() {
+        let root = ScopeKernel::compile("input turn: u64\nx := 1\n").expect("root");
+        let middle = ScopeKernel::synthesize_under(
+            &root,
+            SourceMatter::source("middle", "extern x: u64\n", Default::default()),
+        )
+        .expect("middle");
+        assert_eq!(middle.kernel().coord_count(), 1);
+        // So the scope beneath it reads the coordinate by name, and a
+        // name nothing declares is refused there, not taken as another.
+        let leaf = ScopeKernel::synthesize_under(
+            &middle,
+            SourceMatter::source("leaf", "y := turn + 1\n", Default::default()),
+        )
+        .expect("leaf");
+        assert_eq!(leaf.kernel().input_names()[..1], ["turn".to_string()]);
+        let misspelt = ScopeKernel::synthesize_under(
+            &middle,
+            SourceMatter::source("leaf", "y := turnn + 1\n", Default::default()),
+        );
+        let refused = misspelt.expect_err("a name nothing declares");
+        assert!(refused.contains("turnn"), "{refused}");
+    }
+
+    #[test]
+    fn a_binding_is_taken_from_the_nearest_scope_that_binds_it() {
+        let nothing = std::collections::HashSet::new();
+        let root = ScopeKernel::compile("input turn: u64\nm := turn * 2\n").expect("root");
+        // A scope between has the name only as one it inherits.
+        let middle = ScopeKernel::synthesize_under(
+            &root,
+            SourceMatter::source("middle", "extern m: u64\n", Default::default())
+                .inherited(vec!["m".to_string()]),
+        )
+        .expect("middle");
+        assert!(
+            middle
+                .program()
+                .local_inclusion_chain("m", &nothing)
+                .is_empty()
+        );
+        assert_eq!(middle.inclusion_chain("m", &nothing).len(), 1);
+        // Another instance of the scope reads the same scopes around it.
+        assert_eq!(middle.fork().inclusion_chain("m", &nothing).len(), 1);
+        // A scope that declares the name itself shadows the binding.
+        let shadowing = ScopeKernel::synthesize_under(
+            &root,
+            SourceMatter::source("shadowing", "extern m: u64\n", Default::default()),
+        )
+        .expect("shadowing");
+        assert!(shadowing.inclusion_chain("m", &nothing).is_empty());
+    }
+
+    #[test]
     fn a_body_that_declares_its_inputs_is_left_alone() {
-        let parent = ScopeKernel::compile("input cycle: u64\nx := 1\n").expect("parent");
+        let parent = ScopeKernel::compile("input turn: u64\nx := 1\n").expect("parent");
         let own = "input n: u64\ny := n\n";
         let body = BodyFragment::PolydatSource(own.into());
         assert_eq!(

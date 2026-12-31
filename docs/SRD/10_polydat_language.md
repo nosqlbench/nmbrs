@@ -195,16 +195,43 @@ shared binding to the enclosing scope instead.
 A scope's bindings read the names its own body declares and the
 names of the scopes around it. A name it reads that neither declares
 is refused when the scope is built, naming the nearest name (polydat
-0.16.1). One shape keeps the top-level program's inference: a scope
-that declares no `input`, under a parent that has no coordinates, is
-the first to take coordinates, and they are the names its bindings
-read that nothing declares, as `u64` coordinates in name order
-(polydat 0.17.0's `SubcontextBuilder::infer_coordinates`, which nmbrs
-turns on for that shape only). A
-phase under a workload root or a `for_each` scope reads `cycle` that
-way; nothing about that name is special. A predicate (a stop
-condition) only reads its scope's names and takes no coordinates, and
-strict mode infers none.
+0.16.1).
+
+**A scope has its parent's coordinates** (amended 2026-12-30). Every
+scope nmbrs builds from source under a parent that has coordinates
+declares the same inputs, in the parent's order and with the parent's
+types, unless its own body declares an `input`. So a coordinate is one
+name at every depth: an op reads it in a phase at the top of a
+scenario, in a phase with bindings of its own, and in a phase inside
+any number of `for` scopes, and a name that is no coordinate and that
+nothing declares is refused at each of them. polydat gives a module a
+coordinate of its parent only where the module's body reads it
+(subcontext_construction.md §2.5), so before this amendment a `for`
+scope and a phase's own scope, whose bodies read none, had none. An op
+beneath one could not read a coordinate the workload declared, and a
+phase inside a `for` scope took any name nothing declared, a misspelt
+one included, as a coordinate of its own. The rule is about the
+position, never the name: `scope/names_through_scopes.yaml` declares
+`input turn: u64` and reads it at three depths.
+
+One shape keeps the top-level program's inference: a scope that
+declares no `input`, under a parent that has no coordinates, is the
+first to take coordinates, and they are the names its bindings read
+that nothing declares, as `u64` coordinates in name order (polydat
+0.17.0's `SubcontextBuilder::infer_coordinates`, which nmbrs turns on
+for that shape only). A predicate (a stop condition) only reads its
+scope's names and takes no coordinates, and strict mode infers none.
+
+**Open (2026-12-30): the workload root's default coordinate.** A
+workload root whose source declares no `input` is given one by nmbrs,
+`input cycle: u64` (`bindings.rs`, mirrored by the load-time
+placeholder check in `runner.rs`), so every scope beneath a workload
+root has a parent with coordinates and the inference above is not
+reached there. That default is the one place this path gives a wire
+name a meaning in code that no other name has: with nothing declared,
+an op reads `{cycle}` and is refused `{turn}`. Whether the default
+stays, and what an op placeholder that nothing declares means without
+it, is not decided here.
 
 ---
 
