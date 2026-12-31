@@ -51,6 +51,7 @@ mod report_scratch;
 mod report_sessions;
 mod report_source;
 mod report_stat;
+mod report_stored;
 mod report_views;
 mod run;
 mod session_cmd;

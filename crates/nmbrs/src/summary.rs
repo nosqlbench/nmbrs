@@ -278,9 +278,11 @@ pub(crate) fn summary_tables(
     //
     // Either way the tables are resolved as `nmbrs report` resolves
     // them: the same items, with the params the session ran with, and
-    // the reference series the report declares beside them. Tables a
-    // workload does not declare but a report would synthesize from
-    // its fixtures are that command's, and are not listed here.
+    // the reference series the report declares beside them. Among them
+    // are the tables a report synthesizes where the workload declares
+    // none, and the tables a `--create` stored in the session, after
+    // the report's own (SRD-64, `report_stored`). So this form and
+    // `nmbrs report table <selector>` show the same tables.
     let resolved = match crate::report_cmd::resolve_items(
         opts.workload.as_deref(),
         Some(&output_anchor),
@@ -294,43 +296,28 @@ pub(crate) fn summary_tables(
         }
     };
     let reference = resolved.reference;
+    let created = resolved.stored;
+    created.note_shadowed("nmbrs report table");
     // What each stored table takes from the views of its report.
     let mut stored_keys: std::collections::HashMap<String, Vec<String>> = Default::default();
     let mut stored_split: std::collections::HashMap<String, Vec<String>> = Default::default();
-    let declared: Vec<(String, String)> = if resolved.synthesized {
-        Vec::new()
-    } else {
-        resolved
-            .items
-            .into_iter()
-            .filter(|i| matches!(i.kind, nmbrs_workload::report::Kind::Table))
-            .map(|i| {
-                stored_keys.insert(i.name.clone(), i.view_keys);
-                stored_split.insert(i.name.clone(), i.split_by);
-                (i.name, i.body)
-            })
-            .collect()
-    };
-    // The stored tables: those the report declares, then those a
-    // `--create` stored in the session. `--create` refuses a name the
-    // report declares, so the two share one only where the report in
-    // hand is not the one the table was created beside (`workload=`
-    // names another, or a later execution declared the name). The
-    // report's table is then the one of that name, and the note says
-    // so.
-    let mut stored = declared.clone();
-    for (name, spec) in reporter.read_created_tables() {
-        if declared
-            .iter()
-            .any(|(declared_name, _)| *declared_name == name)
-        {
-            eprintln!(
-                "nmbrs report table: the report declares a table '{name}', and one of that \
-                 name was stored in the session with --create: the report's is the one read"
-            );
-        } else {
-            stored.push((name, spec));
+    // The names the report has an item of its own under, of any kind:
+    // a table stored with `--create` needs a name none of them has.
+    let mut own_names: Vec<String> = Vec::new();
+    // The report's tables, then those a `--create` stored in the
+    // session.
+    let mut stored: Vec<(String, String)> = Vec::new();
+    for item in resolved.items {
+        let is_created = created.holds(&item.name);
+        if !is_created {
+            own_names.push(item.name.clone());
         }
+        if !matches!(item.kind, nmbrs_workload::report::Kind::Table) {
+            continue;
+        }
+        stored_keys.insert(item.name.clone(), item.view_keys);
+        stored_split.insert(item.name.clone(), item.split_by);
+        stored.push((item.name, item.body));
     }
     // A stored table is rendered as stored; a literal one has only
     // the scope it was handed.
@@ -358,13 +345,10 @@ pub(crate) fn summary_tables(
             (Some(name), false, Some(spec_text)) => literal_spec(spec_text, Some(name)),
             // Case 5: persist + render.
             (Some(name), true, Some(spec_text)) => {
-                if declared
-                    .iter()
-                    .any(|(declared_name, _)| declared_name == name)
-                {
+                if own_names.iter().any(|own| own == name) {
                     eprintln!(
-                        "nmbrs report table: --create: the session's report already declares \
-                         a table '{name}'. A stored table needs a name of its own."
+                        "nmbrs report table: --create: the session's report already has an \
+                         item '{name}'. A stored table needs a name of its own."
                     );
                     crate::report_sessions::exit(1);
                 }

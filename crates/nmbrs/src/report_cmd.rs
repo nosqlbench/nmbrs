@@ -261,6 +261,8 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
     let (document, reference) = (resolved.document, resolved.reference);
     let (mut items, items_synthesized) = (resolved.items, resolved.synthesized);
     let source_kind = resolved.source.describe(items_synthesized);
+    let stored_tables = resolved.stored;
+    stored_tables.note_shadowed("nmbrs report");
 
     // SRD-46 routing — EXPLICIT invocation. `to:` governs the
     // automatic end-of-run render; typing `nmbrs report` is a
@@ -331,10 +333,11 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
         });
     if !is_synth_dump {
         eprintln!(
-            "nmbrs report: {} item(s) resolved from {} ({})",
+            "nmbrs report: {} item(s) resolved from {} ({}){}",
             items.len(),
             source_kind,
-            source_path
+            source_path,
+            stored_tables.described()
         );
         eprintln!("nmbrs report: output → {}", output_root.display());
     }
@@ -384,7 +387,7 @@ pub fn report_command(args: &[String], kind_filter: KindFilter) {
         // form: `nmbrs report list` and `nmbrs report` produce
         // the same output.
         None | Some("list") => {
-            print_listing(&items, kind_filter);
+            print_listing(&items, kind_filter, &stored_tables);
             Vec::new()
         }
         Some("all") => render_all(
@@ -1549,7 +1552,7 @@ fn extract_workload(args: &[String]) -> (Option<PathBuf>, Vec<String>) {
 /// keyed by a view has the view's labels written into its body's
 /// `group_by:`, so everything that reads the body reads an ordinary
 /// table.
-fn resolve_item(
+pub(crate) fn resolve_item(
     item: &nmbrs_workload::report::ReportItem,
     style: &nmbrs_workload::report::Style,
     params: &std::collections::HashMap<String, String>,
@@ -1750,6 +1753,8 @@ pub(crate) struct ResolvedReport {
     pub synthesized: bool,
     /// Where the items were read from.
     pub source: ItemSource,
+    /// Which of the items are tables stored in the session (SRD-64).
+    pub stored: crate::report_stored::StoredTables,
     /// The document the report renders into (SRD-116 §1), its title
     /// and subtitle with params filled.
     pub document: nmbrs_workload::report::Document,
@@ -1768,6 +1773,7 @@ impl ResolvedReport {
             items: Vec::new(),
             synthesized: false,
             source: ItemSource::Nothing,
+            stored: Default::default(),
             document: Default::default(),
             reference: Vec::new(),
             title_faults: Default::default(),
@@ -1898,6 +1904,7 @@ fn report_from_workload(
         items,
         synthesized: was_synthesized,
         source,
+        stored: Default::default(),
         document,
         reference: workload.report.reference.clone(),
         title_faults,
@@ -1948,14 +1955,14 @@ pub(crate) fn resolve_items(
         // session's: a report is about a session, and `{table}` in a
         // query means the table that session wrote.
         let workload = report_inputs::load_workload_for_session(&resolved, Some(&db_path), cli)?;
-        return Ok(report_from_workload(
+        let report = report_from_workload(
             ItemSource::WorkloadFile,
             &workload,
             synthesized_only,
             scenario,
             overlay,
-        )?
-        .finish(&db_path));
+        )?;
+        return Ok(with_stored_tables(report, conn.as_ref(), overlay, &db_path));
     }
     // Db fallback: read `report.<name>` rows from the session db
     // (SRD-46). Each value carries the kind keyword + name + optional
@@ -2004,15 +2011,16 @@ pub(crate) fn resolve_items(
         out.sort_by_key(|(order, _)| order.unwrap_or(usize::MAX));
         let (document, title_faults) =
             expand_document(&report_inputs::stored_document(&db_path)?, &params, overlay);
-        return Ok(ResolvedReport {
+        let report = ResolvedReport {
             items: out.into_iter().map(|(_, item)| item).collect(),
             synthesized: false,
             source: ItemSource::StoredItems,
+            stored: Default::default(),
             document,
             reference: report_inputs::stored_reference(&db_path)?,
             title_faults,
-        }
-        .finish(&db_path));
+        };
+        return Ok(with_stored_tables(report, Some(&conn), overlay, &db_path));
     }
     // LIVE-SESSION fallback: no `report.*` rows yet. Those are persisted when
     // a run ENDS, so during a run the db has none — which used to force
@@ -2034,14 +2042,9 @@ pub(crate) fn resolve_items(
         });
         match loaded {
             Ok(w) => {
-                return Ok(report_from_workload(
-                    ItemSource::StoredWorkload,
-                    &w,
-                    false,
-                    scenario,
-                    overlay,
-                )?
-                .finish(&db_path));
+                let report =
+                    report_from_workload(ItemSource::StoredWorkload, &w, false, scenario, overlay)?;
+                return Ok(with_stored_tables(report, Some(&conn), overlay, &db_path));
             }
             Err(e) => {
                 eprintln!(
@@ -2051,7 +2054,28 @@ pub(crate) fn resolve_items(
             }
         }
     }
-    Ok(ResolvedReport::empty())
+    // No report of its own: the session's stored tables are its items.
+    Ok(with_stored_tables(
+        ResolvedReport::empty(),
+        Some(&conn),
+        overlay,
+        &db_path,
+    ))
+}
+
+/// A resolved report with the session's stored tables after its own
+/// items (SRD-64, `report_stored`), and every item given what it takes
+/// from the report around it.
+fn with_stored_tables(
+    mut report: ResolvedReport,
+    conn: Option<&rusqlite::Connection>,
+    overlay: &ParamOverlay,
+    db_path: &Path,
+) -> ResolvedReport {
+    if let Some(conn) = conn {
+        crate::report_stored::append(&mut report, conn, overlay);
+    }
+    report.finish(db_path)
 }
 
 /// One-line content hint for a figure whose author gave no
@@ -2178,7 +2202,11 @@ fn wrap_hint_to(text: &str, indent: usize, width: usize) -> String {
     out
 }
 
-fn print_listing(items: &[ResolvedItem], filter: KindFilter) {
+fn print_listing(
+    items: &[ResolvedItem],
+    filter: KindFilter,
+    stored: &crate::report_stored::StoredTables,
+) {
     use nmbrs_workload::report::Kind;
     let kind_label = match filter {
         KindFilter::Any => "items",
@@ -2231,6 +2259,9 @@ fn print_listing(items: &[ResolvedItem], filter: KindFilter) {
                 }
                 if !item.split_by.is_empty() {
                     display.push_str(&format!(" — one for each {}", item.split_by.join(", ")));
+                }
+                if stored.holds(&item.name) {
+                    display.push_str(" — stored in the session with --create");
                 }
                 let prefix = format!(
                     "  {fig_num:3} — {name:24} {kind:6} ",

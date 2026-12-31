@@ -148,14 +148,36 @@ which the command removes when it is done. `report table --create`
 stores a table in a session's db, and is refused with several.
 
 **A table stored with `--create`** (`report table --name <NAME>
---create <spec>`) is the session's own, kept as its row
-`summary.<NAME>` beside the tables its report declares. It is read
-back by its name (`report table --name <NAME>`), listed with the
-report's tables by a bare `report table`, and rendered with them by
-`report table --db <db> all`. Its name may not be one the session's
-report declares: `--create` refuses it. Where the report in hand
-declares a name a table was stored under earlier (`workload=` names
-another report), the report's table is the one read, and a note says
+--create <spec>`) is a table item of the session's report (ruling of
+2026-12-31). It is kept as the session's row `summary.<NAME>` and is
+placed after the items the report declares, in name order, so the
+figure numbers of the declared items do not move when a table is
+stored. Every form of the command reads the same items from the one
+resolver, so every form shows the same set: `report list`, `report
+all`, `report table all`, `report table <NAME>`, `report <NAME>`,
+`report figure <N>`, and the table renderer's own flags (`report table
+--name <NAME>`, a bare `report table`, `report table --db <db> all`).
+This holds whichever source the report's own items come from: a
+workload file named on the command line, the items the session stored,
+or its stored workload source. A session whose workload declares no
+report has its stored tables after the tables the report synthesizes
+for it, and after nothing where it synthesizes none. The table
+renderer's own flags show the synthesized tables as well, as the
+selector forms do. The listing marks a stored
+table as stored, and the command's opening line says how many of the
+items are. The render at the end of a later execution of the session
+(`resume`, `refine`) is the same pipeline as `report all`, and renders
+them with the rest.
+
+A stored table's `{name}` placeholders are filled as a declared item's
+are: with the params the session recorded, and a param on the command
+line over those. It is written to the default document
+(`summary.md`), as an item under no `file` directive is.
+
+Its name may not be one the session's report has an item under, of
+any kind: `--create` refuses it. Where the report in hand has an item
+under a name a table was stored under earlier (`workload=` names
+another report), the report's item is the one read, and a note says
 so. Stored again under its name, a table replaces itself: it is
 configuration and not a measurement
 ([SRD-77](77_working_sessions_and_refine.md) §Invariants, 6).

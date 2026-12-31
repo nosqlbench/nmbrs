@@ -101,6 +101,22 @@ mod inner {
         .or_else(|| layout::stored_value(conn, key))
     }
 
+    /// The tables stored in a session by `report table --name <NAME>
+    /// --create <spec>`: `(name, spec)` in name order, from the
+    /// session's `summary.<name>` rows. They are items of the session's
+    /// report, after the ones it declares (SRD-64). Where the store
+    /// holds several sessions they are the first one's, as the report
+    /// is.
+    pub fn stored_tables(conn: &Connection) -> Vec<(String, String)> {
+        layout::stored_values_like(conn, "summary.%")
+            .into_iter()
+            .filter_map(|(key, spec)| {
+                key.strip_prefix("summary.")
+                    .map(|name| (name.to_string(), spec))
+            })
+            .collect()
+    }
+
     pub struct SqliteReporter {
         conn: Connection,
         /// `metric_family.name → metric_family.id`.
@@ -2329,19 +2345,9 @@ mod inner {
         }
 
         /// The tables stored in the session by `report table --name
-        /// <NAME> --create <spec>`: `(name, spec)` in name order, from
-        /// the session's `summary.<name>` rows. They are the session's
-        /// own, beside the tables its report declares
-        /// ([`Self::read_stored_summaries`]). Where the store holds
-        /// several sessions they are the first one's, as the report is.
+        /// <NAME> --create <spec>` ([`stored_tables`]).
         pub fn read_created_tables(&self) -> Vec<(String, String)> {
-            layout::stored_values_like(&self.conn, "summary.%")
-                .into_iter()
-                .filter_map(|(key, spec)| {
-                    key.strip_prefix("summary.")
-                        .map(|name| (name.to_string(), spec))
-                })
-                .collect()
+            stored_tables(&self.conn)
         }
 
         /// The names in `config.columns` that select no measure this
@@ -5384,7 +5390,7 @@ pub use inner::SqliteShutdownGuard;
 pub use inner::{
     ExemplarRow, NativeSample, PhaseErrorRow, PhaseOutcomeRow, ReportAggregate, ReportConfig,
     SummaryExecutions, latest_execution_metadata_like, latest_execution_metadata_value,
-    latest_execution_with_metadata_like,
+    latest_execution_with_metadata_like, stored_tables,
 };
 
 /// Split a summary name into `(basename, format)`.
