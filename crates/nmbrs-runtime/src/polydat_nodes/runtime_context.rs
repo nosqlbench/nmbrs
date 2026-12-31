@@ -4,9 +4,10 @@
 //! Runtime context nodes (SRD 12 §"Runtime context nodes").
 //!
 //! These nodes project stable runtime surfaces — the current
-//! phase, the current cycle ordinal, the value of a dynamic
-//! control, the active rate-limiter target, the active fiber
-//! count — into GK-readable wires. They are the read-side of
+//! phase, the value of a dynamic control, the active rate-limiter
+//! target, the active fiber count — into GK-readable wires. An op's
+//! ordinal is not among them: it is the value of its scope's input
+//! (SRD-29, amendment 2026-12-31). They are the read-side of
 //! the reification principle (SRD 10 §"GK as the unified access
 //! surface"): any value a workload might want to read is reached
 //! through a Polydat binding, not a side channel.
@@ -19,7 +20,6 @@
 //! tick.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 // All nodes here are authored via `#[polydat::polydat_node]` (fully-qualified
@@ -91,10 +91,6 @@ pub struct FiberContext {
     /// Name of the phase this fiber is running under. Arc'd so
     /// two fibers under the same phase share one allocation.
     pub phase: Arc<str>,
-    /// Current cycle ordinal. `AtomicU64` rather than `Cell` so
-    /// the context is `Sync` — tokio requires task-local values
-    /// to be `Send + Sync`.
-    pub cycle: AtomicU64,
     /// SRD-89 — the **current component's** control resolution, for this
     /// fiber's execution: control name → live erased handle, walked up **once**
     /// from the fiber's own phase component
@@ -133,32 +129,19 @@ pub fn empty_controls() -> ControlMap {
 
 tokio::task_local! {
     /// Task-local fiber context. Set once per fiber at spawn
-    /// time via [`with_fiber_context`]; updated per cycle via
-    /// [`set_task_cycle`]. Reads outside a scope (e.g. unit
-    /// tests, non-fiber code paths) silently return defaults.
+    /// time via [`with_fiber_context`]. Reads outside a scope (e.g.
+    /// unit tests, non-fiber code paths) silently return defaults.
     static FIBER_CTX: FiberContext;
 }
 
 /// Wrap a fiber's async body in a `FiberContext` scope. Every
 /// runtime-context node read performed inside the future sees
-/// the phase name and cycle counter set here.
-///
-/// Cycle starts at 0 and is updated via [`set_task_cycle`] on
-/// every iteration of the fiber's loop.
+/// the phase name and the controls set here.
 pub async fn with_fiber_context<F>(phase: Arc<str>, controls: ControlMap, fut: F) -> F::Output
 where
     F: Future,
 {
-    FIBER_CTX
-        .scope(
-            FiberContext {
-                phase,
-                cycle: AtomicU64::new(0),
-                controls,
-            },
-            fut,
-        )
-        .await
+    FIBER_CTX.scope(FiberContext { phase, controls }, fut).await
 }
 
 /// Resolve a control from the running fiber's **current component** snapshot
@@ -171,22 +154,8 @@ fn current_phase_control(name: &str) -> Option<Arc<dyn nmbrs_metrics::controls::
         .flatten()
 }
 
-/// Update the cycle counter in the enclosing [`FiberContext`].
-/// Safe to call outside a scope — the update is a no-op if
-/// there is no active fiber context (e.g. when the node is
-/// evaluated from a unit test that didn't install one).
-pub fn set_task_cycle(cycle: u64) {
-    let _ = FIBER_CTX.try_with(|ctx| ctx.cycle.store(cycle, Ordering::Relaxed));
-}
-
 fn task_phase() -> Option<Arc<str>> {
     FIBER_CTX.try_with(|ctx| ctx.phase.clone()).ok()
-}
-
-fn task_cycle() -> u64 {
-    FIBER_CTX
-        .try_with(|ctx| ctx.cycle.load(Ordering::Relaxed))
-        .unwrap_or(0)
 }
 
 // =========================================================================
@@ -510,33 +479,13 @@ fn phase_elapsed_millis() -> u64 {
 }
 
 // =========================================================================
-// cycle() — current cycle ordinal (thread-local)
-// =========================================================================
-
-/// Current cycle ordinal. Reads a thread-local set by the phase executor.
-/// For bindings that already declare `cycle` as a named input this is
-/// redundant; it exists so bindings which never named `cycle` explicitly can
-/// still reach it (SRD 10's "cycle is not magic" rule — the node is context,
-/// not a privileged input).
-///
-/// Intrinsically `Nondeterministic`: the cycle ordinal changes every cycle,
-/// so the node is never const-folded.
-#[polydat::polydat_node(
-    category = Context,
-    purity = Nondeterministic("reads the per-fiber cycle ordinal; changes every cycle"),
-)]
-fn cycle() -> u64 {
-    task_cycle()
-}
-
-// =========================================================================
 // Registration
 // =========================================================================
 //
 // Every node in this module is authored via `#[polydat::polydat_node]`
 // (SRD-80b) — the control readers (`control` / `control_u64` /
 // `control_bool` / `control_str` / `rate` / `concurrency`), the fiber-context
-// readers (`phase` / `cycle`), and the `control_set` writer. Each macro
+// reader (`phase`), and the `control_set` writer. Each macro
 // emits its own FuncSig + builder + `inventory::submit!`, so there is no
 // hand-written `signatures()` / `build_node()` / `register_nodes!` here.
 
@@ -616,16 +565,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn phase_and_cycle_read_from_task_locals() {
+    async fn phase_reads_from_the_task_local() {
         let phase_arc: Arc<str> = Arc::from("rampup");
         with_fiber_context(phase_arc.clone(), empty_controls(), async {
-            set_task_cycle(4242);
-            let mut k = crate::interpreter_kernel("p := phase()\nc := cycle()")
-                .expect("compile phase/cycle");
+            let mut k = crate::interpreter_kernel("p := phase()").expect("compile phase");
             assert_eq!(k.pull_ref("p").as_str(), "rampup");
-            assert_eq!(k.pull_ref("c").as_u64(), 4242);
         })
         .await;
+    }
+
+    #[test]
+    fn no_node_gives_the_op_ordinal() {
+        // The ordinal is the value of a scope's input (SRD-29, amendment
+        // 2026-12-31), so `cycle()` is no function, as `turn()` is none.
+        for name in ["cycle", "turn"] {
+            let refusal = crate::interpreter_kernel(&format!("c := {name}()"))
+                .err()
+                .unwrap_or_else(|| panic!("`{name}()` compiled"))
+                .to_string();
+            assert!(refusal.contains(name), "{refusal}");
+        }
     }
 
     #[test]
@@ -635,20 +594,6 @@ mod tests {
         // than panicking (the task_local's `try_with` Err maps to default).
         let mut k = crate::interpreter_kernel("p := phase()").expect("compile");
         assert_eq!(k.pull_ref("p").as_str(), "");
-    }
-
-    #[test]
-    fn cycle_is_zero_outside_fiber_scope() {
-        let mut k = crate::interpreter_kernel("c := cycle()").expect("compile");
-        assert_eq!(k.pull_ref("c").as_u64(), 0);
-    }
-
-    #[tokio::test]
-    async fn set_task_cycle_is_noop_outside_scope() {
-        // A stray call with no active scope must not panic.
-        set_task_cycle(99);
-        let mut k = crate::interpreter_kernel("c := cycle()").expect("compile");
-        assert_eq!(k.pull_ref("c").as_u64(), 0);
     }
 
     // ---- control_set ------------------------------------------

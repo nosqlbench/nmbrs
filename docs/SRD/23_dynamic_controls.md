@@ -14,7 +14,7 @@
 >   component at `attach_component` time.
 > - `polydat/src/nodes/runtime_context.rs` — `control`,
 >   `control_u64`, `control_bool`, `control_str`, `control_set`,
->   `rate`, `concurrency`, `phase`, `cycle`. The Polydat compiler
+>   `rate`, `concurrency`, `phase`. The Polydat compiler
 >   threads the enclosing DSL binding name into `ControlSet`
 >   for attribution (`ControlOrigin::Gk { binding }`).
 > - `crates/nmbrs-runtime/src/runner.rs` — `dryrun=controls` renders the

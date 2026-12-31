@@ -13,8 +13,8 @@
 //!   1. A session root carries a branch-scoped, f64-writable
 //!      `concurrency` control that reifies as a gauge.
 //!   2. A simulated fiber runs under
-//!      [`with_fiber_context`] so `phase()` / `cycle()` / the
-//!      task-local scope resolve.
+//!      [`with_fiber_context`] so `phase()` and the task-local
+//!      scope resolve.
 //!   3. From inside, `control("concurrency")` returns the live
 //!      gauge value; `control_set("concurrency", v)` submits a
 //!      non-blocking write that later commits to the underlying
@@ -35,7 +35,7 @@ use nmbrs_metrics::component::Component;
 use nmbrs_metrics::controls::{BranchScope, ControlBuilder, ControlOrigin};
 use nmbrs_metrics::labels::Labels;
 use nmbrs_runtime::polydat_nodes::runtime_context::{
-    empty_controls, set_session_root, set_task_cycle, snapshot_controls, with_fiber_context,
+    empty_controls, set_session_root, snapshot_controls, with_fiber_context,
 };
 use polydat::ast::{PolydatNode, Value};
 use polydat::library::param_helpers::{AssertDefined, AssertInRange, AssertPositive, ThisOr};
@@ -71,21 +71,15 @@ fn build_session_with_concurrency(initial: u32) -> Arc<std::sync::RwLock<Compone
 }
 
 #[tokio::test]
-async fn fiber_reads_phase_and_cycle_from_task_context() {
+async fn fiber_reads_phase_from_task_context() {
     let _g = TEST_LOCK.lock().unwrap();
     let phase: Arc<str> = Arc::from("rampup");
 
     with_fiber_context(phase.clone(), empty_controls(), async {
-        // The fiber body advances the cycle a few times, asserting each
-        // read reflects the most-recent update. `phase`/`cycle` are
-        // macro-authored — compile a fresh kernel per iteration so each
-        // first-pull reads the current thread-local.
-        for cycle in [0u64, 1, 17, 999] {
-            set_task_cycle(cycle);
-            let mut k = compile("p := phase()\nc := cycle()").expect("compile phase/cycle");
-            assert_eq!(k.pull("p").as_str(), "rampup");
-            assert_eq!(k.pull("c").as_u64(), cycle);
-        }
+        // `phase` is macro-authored: compile a fresh kernel so its first
+        // pull reads the task-local.
+        let mut k = compile("p := phase()").expect("compile phase");
+        assert_eq!(k.pull("p").as_str(), "rampup");
     })
     .await;
 }
@@ -128,8 +122,6 @@ async fn fiber_reads_control_through_context() {
 
     let phase: Arc<str> = Arc::from("rampup");
     with_fiber_context(phase, snapshot_controls(&root), async {
-        set_task_cycle(0);
-
         // The control readers (`control` / `control_u64` / `control_str`)
         // are macro-authored — compile + pull them through the live session
         // root. All three project the same walk-up.

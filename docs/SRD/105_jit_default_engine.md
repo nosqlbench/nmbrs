@@ -51,7 +51,7 @@ contract:
 - slot indices vs named wires (scope chains, `lookup`,
   `materialize_wiring_from_outer` assume names);
 - no SharedCell participation, no per-cycle `set_input`, no captures,
-  no runtime-context reads (`cycle`/`control`/`rate`/`phase` nodes);
+  no runtime-context reads (`control`/`rate`/`phase` nodes);
 - externs baked as immediates.
 
 ## Decision

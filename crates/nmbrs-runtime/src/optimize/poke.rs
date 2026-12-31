@@ -5,40 +5,46 @@
 
 use polydat::Kernel;
 
-/// How a settle pulse writes its ordinal into the objective kernel: as
-/// one of the kernel's coordinates, which are put together, or as a
-/// named input written on its own.
+/// How a settle pulse writes its ordinal into the objective kernel: at
+/// the kernel's own input, the first of its coordinates, which are put
+/// together. The input is found by its position and never by a name, so
+/// a workload whose input is `turn` is pulsed as one whose input is
+/// `cycle` is. A kernel with no coordinate has nothing to position, and
+/// the pulse only invalidates its outputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Poke {
-    /// The input is the coordinate at `position` among `coordinates`,
-    /// the kernel's coordinate names in order.
-    Coordinate {
-        /// The poked coordinate's position among `coordinates`.
-        position: usize,
-        /// Every coordinate of the kernel, in order.
-        coordinates: Vec<String>,
-    },
-    /// The input is a named, non-coordinate input.
-    Input(String),
+pub(crate) struct Poke {
+    /// Every coordinate of the kernel, in order; the pulse writes the
+    /// first and puts the others back as they stand.
+    coordinates: Vec<String>,
 }
 
 impl Poke {
-    /// The poke for `name` on `kernel`, or `None` when the kernel has
-    /// no input of that name.
-    pub(crate) fn resolve(kernel: &dyn Kernel, name: &str) -> Option<Self> {
-        kernel.input_port_type(name)?;
+    /// The poke for `kernel`: its coordinates, or `None` when it has
+    /// none.
+    pub(crate) fn resolve(kernel: &dyn Kernel) -> Option<Self> {
         let coordinates: Vec<String> = kernel
             .input_names()
             .into_iter()
             .take(kernel.coord_count())
             .collect();
-        Some(match coordinates.iter().position(|n| n == name) {
-            Some(position) => Poke::Coordinate {
-                position,
-                coordinates,
-            },
-            None => Poke::Input(name.to_string()),
-        })
+        (!coordinates.is_empty()).then_some(Self { coordinates })
+    }
+
+    /// Position `kernel`'s input at `pulse`, each other coordinate
+    /// keeping the value it has.
+    pub(crate) fn put(&self, kernel: &mut dyn Kernel, pulse: u64) {
+        let mut put: Vec<u64> = self
+            .coordinates
+            .iter()
+            .map(|name| {
+                kernel
+                    .input_value(name)
+                    .and_then(|v| v.try_as_u64())
+                    .unwrap_or(0)
+            })
+            .collect();
+        put[0] = pulse;
+        kernel.put_coordinates(&put);
     }
 }
 
@@ -51,29 +57,32 @@ mod tests {
     }
 
     #[test]
-    fn a_coordinate_is_poked_by_its_position() {
-        let k = kernel("input cycle: u64\ny := cycle + 1\n");
-        assert_eq!(
-            Poke::resolve(k.as_ref(), "cycle"),
-            Some(Poke::Coordinate {
-                position: 0,
-                coordinates: vec!["cycle".into()],
-            })
-        );
+    fn the_input_is_poked_whatever_its_name() {
+        for name in ["turn", "cycle", "lane"] {
+            let mut k = kernel(&format!("input {name}: u64\ny := {name} + 1\n"));
+            let poke = Poke::resolve(k.as_ref()).expect("a kernel with an input has a poke");
+            poke.put(k.as_mut(), 41);
+            assert_eq!(k.pull("y").as_u64(), 42, "{name}");
+        }
     }
 
     #[test]
-    fn an_extern_is_poked_by_name() {
-        let k = kernel("input cycle: u64\nextern gen: u64 = 0\ny := cycle + gen\n");
-        assert_eq!(
-            Poke::resolve(k.as_ref(), "gen"),
-            Some(Poke::Input("gen".into()))
-        );
+    fn an_inferred_input_is_poked_as_a_declared_one_is() {
+        let mut k = kernel("y := turn + 1\n");
+        let poke = Poke::resolve(k.as_ref()).expect("an inferred input is an input");
+        poke.put(k.as_mut(), 6);
+        assert_eq!(k.pull("y").as_u64(), 7);
     }
 
     #[test]
-    fn a_name_with_no_input_has_no_poke() {
-        let k = kernel("input cycle: u64\ny := cycle\n");
-        assert_eq!(Poke::resolve(k.as_ref(), "missing"), None);
+    fn an_extern_is_no_input_to_poke() {
+        let k = kernel("extern gen: u64 = 0\ny := gen + 1\n");
+        assert_eq!(Poke::resolve(k.as_ref()), None);
+    }
+
+    #[test]
+    fn a_kernel_with_no_input_has_no_poke() {
+        let k = kernel("y := 5.0\n");
+        assert_eq!(Poke::resolve(k.as_ref()), None);
     }
 }

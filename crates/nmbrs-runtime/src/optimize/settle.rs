@@ -186,9 +186,9 @@ impl SettleInterpreter {
 /// `read_objective_at_completion` pulls) and a fixed `stability`
 /// engine. Each cadence pulse:
 ///
-/// 1. positions the objective kernel at the pulse's ordinal on its
-///    coordinate input (typically `cycle`); a volatile objective reader
-///    re-reads the latest published window on every pull regardless;
+/// 1. positions the objective kernel's input at the pulse's ordinal,
+///    where it has one, and invalidates its outputs, so a volatile
+///    objective reader re-reads the latest published window;
 /// 2. pulls the objective wire — the fresh windowed objective value;
 /// 3. feeds it to [`SettleInterpreter`] (`stability`).
 ///
@@ -215,18 +215,17 @@ pub struct SettleEvaluator {
 
 impl SettleEvaluator {
     /// `objective` is the phase's objective kernel (node X clone);
-    /// `objective_wire` the objective output; `poke_input` the coordinate
-    /// input positioned at each pulse's ordinal (typically `cycle`);
-    /// `interp` the `stability` engine fed the objective value.
+    /// `objective_wire` the objective output; `interp` the `stability`
+    /// engine fed the objective value. Each pulse positions the kernel's
+    /// own input, found by its position and by no name.
     pub fn new(
         objective: ScopeKernel,
         objective_wire: &str,
-        poke_input: &str,
         interp: SettleInterpreter,
         timeout: Duration,
         min_viable: Duration,
     ) -> Self {
-        let poke = Poke::resolve(objective.kernel(), poke_input);
+        let poke = Poke::resolve(objective.kernel());
         Self {
             objective,
             objective_wire: objective_wire.to_string(),
@@ -249,43 +248,15 @@ impl PulseEvaluator for SettleEvaluator {
     fn evaluate(&mut self, _window: &MetricSet) -> Option<Outcome> {
         let start = *self.started.get_or_insert_with(Instant::now);
         self.pulses += 1;
-        // Position the objective kernel at this pulse, then read it; a
-        // volatile reader in its cone re-reads the latest published
-        // window on every pull.
+        // Position the objective kernel at this pulse, where it has an
+        // input, then invalidate every output so a volatile reader in its
+        // cone re-reads the latest published window
+        // (native_scope_trees.md §3, the settle pulse). A kernel with no
+        // input is only invalidated.
         if let Some(poke) = &self.poke {
-            let k = &mut self.objective;
-            match poke {
-                Poke::Coordinate {
-                    position,
-                    coordinates,
-                } => {
-                    // A coordinate is positioned with `put_coordinates`; the
-                    // pulse then invalidates every output so a volatile
-                    // reader re-reads (native_scope_trees.md §3, the settle
-                    // pulse).
-                    let mut put: Vec<u64> = coordinates
-                        .iter()
-                        .map(|name| {
-                            k.input_value(name)
-                                .and_then(|v| v.try_as_u64())
-                                .unwrap_or(0)
-                        })
-                        .collect();
-                    put[*position] = self.pulses;
-                    k.put_coordinates(&put);
-                    k.invalidate_all();
-                }
-                Poke::Input(name) => {
-                    if let Err(e) = k.set_input(name, Value::U64(self.pulses)) {
-                        crate::diag!(
-                            crate::observer::LogLevel::Warn,
-                            "settle: the objective's poke input refused pulse {}: {e}",
-                            self.pulses
-                        );
-                    }
-                }
-            }
+            poke.put(self.objective.kernel_mut(), self.pulses);
         }
+        self.objective.invalidate_all();
         let obj = objective_to_f64(&self.objective.pull(&self.objective_wire)).unwrap_or(f64::NAN);
         // SRD-89 — a NaN objective is a windowed metric reading **no data** (an
         // empty `rate(...[W])` lookback — see `nodes::no_data_value`), distinct
@@ -494,14 +465,7 @@ pub fn start_settle(
     // is the rollup window — long enough for the objective's window to clear the
     // prior coordinate before a stable verdict is honored.
     let min_viable = cadence.saturating_mul(SETTLE_HORIZON as u32);
-    let eval = SettleEvaluator::new(
-        obj_kernel,
-        objective,
-        "cycle",
-        interp,
-        SETTLE_TIMEOUT,
-        min_viable,
-    );
+    let eval = SettleEvaluator::new(obj_kernel, objective, interp, SETTLE_TIMEOUT, min_viable);
     let register = eval.register();
 
     let pse = PhaseStopEvaluator::new(Box::new(eval), stop_flag);
@@ -549,9 +513,9 @@ mod tests {
     }
 
     // A constant objective: settles regardless of the poke.
-    const STEADY_OBJ: &str = "input cycle: u64\nobj := 5.0";
-    // A ramping objective = the poke value (cycle): never settles.
-    const RAMP_OBJ: &str = "input cycle: u64\nobj := cycle";
+    const STEADY_OBJ: &str = "input turn: u64\nobj := 5.0";
+    // A ramping objective = the poke value (its input): never settles.
+    const RAMP_OBJ: &str = "input turn: u64\nobj := turn";
 
     fn window() -> MetricSet {
         MetricSet::new(Duration::from_secs(1))
@@ -587,7 +551,6 @@ mod tests {
         let mut ev = SettleEvaluator::new(
             obj_kernel(STEADY_OBJ),
             "obj",
-            "cycle",
             settle_interp(),
             Duration::from_secs(60),
             Duration::ZERO,
@@ -614,7 +577,6 @@ mod tests {
         let mut ev = SettleEvaluator::new(
             obj_kernel(RAMP_OBJ),
             "obj",
-            "cycle",
             settle_interp(),
             Duration::from_millis(40),
             Duration::ZERO,
@@ -644,7 +606,6 @@ mod tests {
         let mut ev = SettleEvaluator::new(
             obj_kernel(STEADY_OBJ),
             "obj",
-            "cycle",
             settle_interp(),
             Duration::from_secs(60),
             Duration::from_millis(60),

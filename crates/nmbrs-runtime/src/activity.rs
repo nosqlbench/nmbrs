@@ -4445,8 +4445,7 @@ async fn executor_task(
     daemon_pool: Arc<crate::daemon_pool::DaemonPool>,
     // Phase name — used to wrap the daemon body in the same
     // runtime-context guard cycle-pool fibers use, so daemon
-    // ops can read `phase()` / `cycle()` runtime-context
-    // wires.
+    // ops can read the `phase()` runtime-context wire.
     phase_name_arc: Arc<str>,
 ) {
     let stanza_positions = activity.op_sequence.stanza_length();
@@ -4809,8 +4808,8 @@ async fn executor_task(
         // here to defend against capture leakage between cycles. That
         // defence is redundant under the post-closure-binding-economy
         // architecture: every reachable wire is either a per-cycle
-        // kernel output (recomputed each cycle from inputs and the
-        // current `cycle`), a closed-loop capture (the same op that
+        // kernel output (recomputed each cycle from the kernel's
+        // inputs), a closed-loop capture (the same op that
         // reads the wire is the op that writes it; a failed write
         // short-circuits the consumer via OpResult error), a magic
         // extern (`body` / `count` / `ok`, rewritten pre-eval by
@@ -4866,11 +4865,6 @@ async fn executor_task(
             // Render the source item at the sub-run base (fiber-local, no
             // shared state). The op reads `[cycle, cycle + run_len)`.
             let item = source.render(cycle);
-            // Publish the cycle to the enclosing fiber-context
-            // scope so any Polydat node reading `cycle()` or implicitly
-            // `cycle` inside the DAG sees the same ordinal as
-            // adapter execution. No-op outside a fiber scope.
-            crate::polydat_nodes::runtime_context::set_task_cycle(cycle);
 
             let wait_start = Instant::now();
             if let Some(ref rl) = rate_limiter

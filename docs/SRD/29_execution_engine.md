@@ -138,12 +138,17 @@ in place.
 | `control_set` | `str, f64 → u64` | Non-blocking write into a named control (spawns an async `set_f64`). Returns `1` if dispatched, `0` if no session root. `Versioned<T>::origin` carries the enclosing binding name. |
 | `metric` | `str → f64` | Latest reading of a named metric series, scoped to the nearest ancestor component publishing it. Pairs with `metric_window(name, duration)` ([SRD 42](42_windowed_metrics.md)). |
 | `phase` | `→ str` | Name of the executing phase; pins against the enclosing executor (`tokio::task_local!`, so work-stealing can't leak phase identity across fibers). |
-| `cycle` | `→ u64` | Current cycle ordinal for the running fiber — sugar for reaching the cycle value without declaring it as an explicit input. |
 | `concurrency` | `→ f64` | Alias for `control("concurrency")` — the activity's live fiber count. |
 | `rate` | `→ f64` | Alias for `control("rate")` — the live rate-limiter target (ops/sec). |
 
 Writes go through `control_set` ([SRD 23](23_dynamic_controls.md)); read-side nodes are
 side-effect-free but `volatile` (value changes per cycle, so constant-folding is illegal).
+
+There is no node for the running op's ordinal (amendment 2026-12-31). A node `cycle()`
+stood in this table, as a way to reach the ordinal without an input. It is removed: an
+op's ordinal is the value of its scope's input, declared or inferred
+([SRD 10 §"Names a Scope Reads"](10_polydat_language.md)), under whatever name the
+workload gives it.
 Adding new mutable runtime state: attach it to the component it governs, decide read-only
 projection (context node) vs writable (control), and register it so authors see it by name
 in `--explain` / `dryrun=controls`. The reification framing is [SRD 10 §"GK as the unified
