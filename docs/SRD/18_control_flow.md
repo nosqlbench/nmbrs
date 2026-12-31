@@ -7,10 +7,12 @@ nestable control flow constructs at any level of the scenario tree.
 
 ## Principles
 
-1. **`cycle` is immutable.** It's the activity-assigned ordinal —
-   the identity of the work unit. Interior loops do not mutate it.
-   All ops within a cycle's stanza are part of that cycle's lineage,
-   regardless of how many loops they pass through.
+1. **A cycle's ordinal is immutable.** It is the activity-assigned
+   ordinal, the identity of the work unit, and a scope reads it as
+   the value of its input, under whatever name the workload gives
+   that input (SRD-10 §"Names a Scope Reads"). Interior loops do not
+   mutate it. All ops within a cycle's stanza are part of that
+   cycle's lineage, regardless of how many loops they pass through.
 
 2. **Loop counters are explicit.** If a loop needs an iteration
    index, it declares a named `counter` variable. This is a GK
@@ -50,14 +52,15 @@ cycle 42 → stanza ops → [do_until loop → op A, op B] → op C
 
 All of op A, op B (across loop iterations), and op C share
 cycle 42. The loop counter is a separate variable — it doesn't
-replace or shadow `cycle`.
+replace or shadow the scope's input.
 
 If an inner op needs a unique ordinal (e.g., for deterministic
 data generation within a loop), it derives it from the loop
-counter variable combined with `cycle`:
+counter variable combined with the scope's input, here one named
+`turn`:
 
 ```
-inner_id := hash(cycle + attempt * 1000000)
+inner_id := hash(turn + attempt * 1000000)
 ```
 
 This preserves determinism: same cycle + same attempt = same result.

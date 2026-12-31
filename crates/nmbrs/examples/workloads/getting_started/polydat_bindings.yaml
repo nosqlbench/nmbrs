@@ -14,8 +14,9 @@ description: |
   and humidity.
 
 bindings: |
-  // Decompose cycle into device and reading dimensions
-  // 'cycle' is automatically inferred as a coordinate input
+  // Decompose the op's ordinal into device and reading dimensions.
+  // Nothing declares 'cycle', so it is inferred as the input, as any
+  // other name read here and declared nowhere would be.
   (device, reading) := mixed_radix(cycle, 100, 0)
 
   // Device identity

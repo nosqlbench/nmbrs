@@ -213,7 +213,7 @@ precedence.
 |--------|--------|-------------|
 | `{bind:name}` | Polydat binding | Output of a Polydat kernel node |
 | `{capture:name}` | Capture context | Value captured from a prior op's result |
-| `{input:name}` | Graph input | External input value (e.g., cycle) |
+| `{input:name}` | Graph input | External input value (a scope's `input`, which takes the op's ordinal) |
 | `{param:name}` | Workload params | Workload parameter value |
 
 All four qualifiers resolve at cycle time from their respective

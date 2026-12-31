@@ -100,8 +100,8 @@ Both engines compose a prepared statement's text the same way
   remembered in marker order. A quoted placeholder (`'{id}'`) loses
   its quotes, since a marker stands for the whole literal.
 
-A coordinate (a cursor, `cycle`) is never structural, whatever value
-the kernel holds for it when the statement is built.
+A coordinate (a cursor's ordinal, a scope's input) is never structural,
+whatever value the kernel holds for it when the statement is built.
 
 ### Batch
 

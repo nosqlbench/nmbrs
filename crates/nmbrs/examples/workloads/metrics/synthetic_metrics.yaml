@@ -41,8 +41,9 @@ description: |
 phases:
   predict:
     cycles: "{cycle_count}"
-    # Phase-level bindings — `cycle` is the implicit input,
-    # everything else derives from it. Kept simple
+    # Phase-level bindings. They read `cycle`, which nothing
+    # declares, so it is the phase's inferred input (any name would
+    # be); everything else derives from it. Kept simple
     # arithmetic so the demo focuses on metric
     # declaration, not Polydat syntax.
     bindings: |

@@ -42,7 +42,7 @@ The compiler relies on this in several places:
 
 The mental model: the compiled program graph is a *value-flow
 diagram* where every node is a math function, the inputs come
-from cycle / capture / cursor / parent-scope wires, and the
+from input / capture / cursor / parent-scope wires, and the
 outputs are deterministic transforms of those inputs.
 
 ---
@@ -88,7 +88,7 @@ Polydat's structural detector classifies non-determinism by
 **absence of wire inputs**. That's a heuristic, not a proof. A
 node-function provider can write a function that *looks* pure
 to the type system (takes const-string args, no wire inputs
-that are obviously cycle-derived) but actually has hidden
+that are obviously derived from an input) but actually has hidden
 state.
 
 The canonical example:

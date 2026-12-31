@@ -178,7 +178,7 @@ phases:
     concurrency: 100
     ops:
       insert:
-        stmt: "INSERT INTO t (id, vec) VALUES ({cycle}, {base_vec})"
+        stmt: "INSERT INTO t (id, vec) VALUES ({{row}}, {base_vec})"
 
   search:
     cycles: 10000
@@ -333,7 +333,7 @@ reads, the first declared cursor: its extent still bounds the phase.
 Its source's reservation (a stanza-stride run of ordinals, shared
 across fibers) is the phase's cycle sequence: stanza and LUT
 template mapping, `cycles_total`, checkpoint progress, and the
-`cycle` coordinate the kernels are positioned at all use the
+coordinate the kernels are positioned at all use the
 driving cursor's ordinal, as they do today for the one cursor a
 phase is built with. Under partition narrowing that ordinal is
 absolute (`cursor=100..200` dispatches cycles 100–199). The other

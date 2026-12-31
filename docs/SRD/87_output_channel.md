@@ -62,7 +62,7 @@ or contends for the screen?** This SRD says yes, and names the seam.
 
 ## 2. The defect this fixes
 
-`nmbrs run op='id-{cycle}' adapter=stdout` prints **nothing** on an
+`nmbrs run op='id-{{turn}}' adapter=stdout` prints **nothing** on an
 interactive terminal (it works when piped). Root cause: the stdout
 adapter's op output is routed through `op_output()` → `log()` — the
 *diagnostic* channel — and a console-owning run raises `sink_active`

@@ -62,7 +62,7 @@ phases:
     concurrency: "{concurrency}"
     ops:
       query:
-        stmt: "SELECT value FROM t WHERE id = {cycle};"
+        stmt: "SELECT value FROM t WHERE id = {{row}};"
         result-error-rate: 0.001
         result-error-name: Timeout
         result-error-message: "synthetic read timeout (counted; under budget)"

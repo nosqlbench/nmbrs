@@ -1047,7 +1047,8 @@ proportional reprojection onto the base chunk.
 ### Modulo and other index-arithmetic compositions
 
 `mod_in` is the canonical "pick an ordinal inside a partition"
-function. Combined with `cycle` as the input, it gives the
+function. Combined with the scope's input (below, an inferred one the
+example names `cycle`), it gives the
 workload author a deterministic per-cycle ordinal selector
 that's guaranteed to stay inside the active partition:
 

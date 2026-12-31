@@ -138,7 +138,7 @@ where
 ///
 /// A scope lookup answers for a coordinate too, with the position the
 /// kernel happens to be at when the statement is built. A coordinate
-/// is the cycle's own input (a cursor, `cycle`), so it is never
+/// is the cycle's own input (a cursor's ordinal, a scope's input), so it is never
 /// structural: writing its construction-time value into the statement
 /// text would send every cycle the same row.
 pub fn structural_value(kernel: &dyn polydat::Kernel, name: &str) -> Option<polydat::ast::Value> {

@@ -16,7 +16,7 @@
 # output bit is 1:
 #   state = (state >> 1) ^ (poly * (state & 1))
 #
-# Since Polydat nodes are pure functions of cycle, we can't carry state
+# Since Polydat nodes are pure functions of their inputs, we can't carry state
 # between cycles directly. Instead, we compute N steps of the LFSR
 # starting from a seed, advancing by `cycle` steps. For small
 # periods this is fine; for large periods use pcg_seek instead.

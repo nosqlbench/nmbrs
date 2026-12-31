@@ -300,7 +300,7 @@ impl OpBuilder {
 
 /// Whether a kernel of `program` takes the scope value `name`: it has
 /// an input of that name and the input is not a coordinate. A coordinate
-/// (the `cycle` a scope carries among its values) advances with every
+/// (a scope's input, which it carries among its values) advances with every
 /// cycle through `put_coordinates` and is never written by name; the
 /// stanza reset leaves it untouched, so there is nothing to re-apply.
 fn takes_scope_value(program: &PolydatProgram, name: &str) -> bool {
@@ -705,7 +705,7 @@ impl FiberBuilder {
     ///
     /// SRD-13d Phase 9: the same coordinates are also written to
     /// every per-op-template kernel that declares them as
-    /// coords. Each kernel binds its own input slot for `cycle`
+    /// coords. Each kernel binds its own slot for each coordinate
     /// (cascaded from parent) so per-cycle propagation is a
     /// per-kernel `put_coordinates`, not a chain walk.
     pub fn put_coordinates(&mut self, coords: &[u64]) {

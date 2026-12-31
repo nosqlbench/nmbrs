@@ -129,14 +129,15 @@ CLI params ───────────────────────
 
 ## Core Invariant
 
-For a given `(cycle, template)` pair, the Polydat kernel always produces
-the same field values. This makes workloads reproducible: the same
-cycle number generates the same request payload regardless of
-concurrency, timing, or execution order.
+For a given `(ordinal, template)` pair, the Polydat kernel always produces
+the same field values, where the ordinal is the number of the cycle the
+op runs in, read through the scope's input whatever it is named. This
+makes workloads reproducible: the same ordinal generates the same
+request payload regardless of concurrency, timing, or execution order.
 
 Protocol execution (network I/O, server state) is inherently
 non-deterministic. But the input side — what we send — is fully
-deterministic from the cycle input.
+deterministic from that ordinal.
 
 ---
 

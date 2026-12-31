@@ -23,8 +23,9 @@ description: |
   100×100×100 space with derived density, label, and temperature.
 
 bindings: |
-  // Unpack cycle into three orthogonal dimensions (each 0..99)
-  // 'cycle' is automatically inferred as a coordinate input
+  // Unpack the op's ordinal into three orthogonal dimensions (each
+  // 0..99). Nothing declares 'cycle', so it is inferred as the input,
+  // as any other name read here and declared nowhere would be.
   (x, y, z) := mixed_radix(cycle, 100, 100, 0)
 
   // === Per-axis hashing for independent randomness ===

@@ -112,8 +112,8 @@ scenarios:
 # ─────────────────────────────────────────────────────────────────
 # Phases — each emits one stable `lib/<family>` prefixed line
 # (or N lines for multi-cycle scenarios). Field values are
-# either deterministic literals or computed from cycle, which
-# is u64 0 for `cycles: 1` runs.
+# either deterministic literals or computed from the declared
+# input `cycle`, which is u64 0 for `cycles: 1` runs.
 # ─────────────────────────────────────────────────────────────────
 
 phases:
@@ -229,8 +229,8 @@ phases:
         stmt: "lib/format dec={dec} hex={hex} bin={bin}"
 
   hash_phase:
-    # hash(cycle) is the canonical deterministic-randomness
-    # primitive. For cycle=0 it's a specific u64; the test
+    # hash(<input>) is the canonical deterministic-randomness
+    # primitive. For an input of 0 it's a specific u64; the test
     # asserts that two independent paths produce the same hash.
     cycles: 1
     concurrency: 1

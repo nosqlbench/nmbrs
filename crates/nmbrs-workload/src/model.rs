@@ -1798,7 +1798,7 @@ impl<'de> serde::Deserialize<'de> for Checkpoint {
 /// Nesting is supported to arbitrary depth. All nodes are
 /// evaluated dynamically at runtime — no pre-flattening.
 ///
-/// `cycle` is immutable — loop constructs declare their own
+/// A cycle's ordinal is immutable — loop constructs declare their own
 /// counter variables for iteration indices.
 ///
 /// All iteration shapes (`for_each` single-clause,
