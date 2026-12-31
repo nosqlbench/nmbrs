@@ -17,6 +17,8 @@
 #   nmbrs run workload=control_flow.yaml scenario=test_phase_for_each
 #   nmbrs run workload=control_flow.yaml scenario=test_do_until
 #   nmbrs run workload=control_flow.yaml scenario=test_do_while
+#   nmbrs run workload=control_flow.yaml scenario=test_do_until_once
+#   nmbrs run workload=control_flow.yaml scenario=test_do_while_once
 #   nmbrs run workload=control_flow.yaml scenario=test_mixed
 #
 # Default scenario runs the basic demonstrations:
@@ -69,6 +71,23 @@ scenarios:
   # is guaranteed (do-while = test after). Counter variable tracks iterations.
   test_do_while:
     - do_while: "{iteration} < 3"
+      counter: iteration
+      phases:
+        - do_step
+
+  # --- The body runs before the condition is first read ---
+  # Each condition here would end its loop at once: `attempt` starts
+  # at 0, so the first is true and the second false from the start.
+  # The body still runs one time, because the condition is read after
+  # a pass and never before the first.
+  test_do_until_once:
+    - do_until: "{attempt} >= 0"
+      counter: attempt
+      phases:
+        - do_step
+
+  test_do_while_once:
+    - do_while: "{iteration} > 100"
       counter: iteration
       phases:
         - do_step
@@ -149,7 +168,7 @@ phases:
     concurrency: 1
     ops:
       step:
-        stmt: "loop step (do_while/do_until runtime eval pending)"
+        stmt: "loop step"
 
 # ─── example-walker test directives (crates/nmbrs/tests/example_workloads_in_process.rs) ───
 #@ case for_each
@@ -167,6 +186,22 @@ phases:
 #@ case do_while
 #@   run scenario=test_do_while
 #@   expect 2 completed, 0 failed
+# One pass leaves one series of the body's cycle count: the counter is
+# a label of it.
+#@ case do_until_runs_its_body_before_its_condition_is_read
+#@   run scenario=test_do_until_once
+#@   expect 1 completed, 0 failed
+#@   metric count(cycles_total{phase="do_step"})
+#@     is 1
+#@     within 0
+#@     series one
+#@ case do_while_runs_its_body_before_its_condition_is_read
+#@   run scenario=test_do_while_once
+#@   expect 1 completed, 0 failed
+#@   metric count(cycles_total{phase="do_step"})
+#@     is 1
+#@     within 0
+#@     series one
 #@ case mixed
 #@   run scenario=test_mixed
 #@   expect 7 completed, 0 failed

@@ -3636,6 +3636,19 @@ fn fire_scope_lifecycle(
     );
 }
 
+/// Run a `do_while` loop (`invert` false) or a `do_until` loop
+/// (`invert` true): the children, then the condition, again and again
+/// until the condition ends it (SRD-18).
+///
+/// The condition is read after each pass and never before the first,
+/// so the body runs at least once. `do_while` goes on while it is
+/// true, `do_until` while it is false. A declared `counter` is 0 in
+/// the first pass and one more in each pass after; the condition read
+/// after pass `k` sees `k + 1`.
+///
+/// One kernel serves the whole loop, so a value a pass leaves in the
+/// loop's scope is there for the next pass and for the condition. The
+/// counter is a label of each pass's metrics.
 async fn run_do_loop(
     ctx: &mut ExecCtx,
     condition: &str,
@@ -3717,24 +3730,30 @@ async fn run_do_loop(
                 .map_err(|e| format!("do-loop '{condition}': {e}"))?;
         }
 
-        // Evaluate the condition against the persistent kernel.
-        let interpolated = polydat::kernel::interp::interpolate_via_kernel(condition, &loop_kernel)
-            .map_err(|e| format!("do-loop condition '{condition}': {e}"))?;
-        let cond_value = polydat::dsl::compile::eval_const_expr(&interpolated)
-            .map_err(|e| format!("do-loop condition '{condition}': {e}"))?;
-        let cond_true = match cond_value {
-            polydat::ast::Value::Bool(b) => b,
-            polydat::ast::Value::U64(n) => n != 0,
-            polydat::ast::Value::F64(n) => n != 0.0,
-            other => {
-                return Err(format!(
-                    "do-loop condition '{condition}': expected bool/u64/f64, got {other:?}",
-                ));
+        // The condition is read after a pass and never before the
+        // first, so the body runs at least once (SRD-18). After pass
+        // `k` the counter it reads is `k + 1`: the pass it decides.
+        if counter_value > 0 {
+            // Evaluate the condition against the persistent kernel.
+            let interpolated =
+                polydat::kernel::interp::interpolate_via_kernel(condition, &loop_kernel)
+                    .map_err(|e| format!("do-loop condition '{condition}': {e}"))?;
+            let cond_value = polydat::dsl::compile::eval_const_expr(&interpolated)
+                .map_err(|e| format!("do-loop condition '{condition}': {e}"))?;
+            let cond_true = match cond_value {
+                polydat::ast::Value::Bool(b) => b,
+                polydat::ast::Value::U64(n) => n != 0,
+                polydat::ast::Value::F64(n) => n != 0.0,
+                other => {
+                    return Err(format!(
+                        "do-loop condition '{condition}': expected bool/u64/f64, got {other:?}",
+                    ));
+                }
+            };
+            let should_continue = if invert { !cond_true } else { cond_true };
+            if !should_continue {
+                break;
             }
-        };
-        let should_continue = if invert { !cond_true } else { cond_true };
-        if !should_continue {
-            break;
         }
 
         // Install the persistent kernel as ctx.current_parent_kernel

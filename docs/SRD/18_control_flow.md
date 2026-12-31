@@ -559,7 +559,11 @@ The condition is a Polydat expression or a result body check:
 
 The condition is evaluated AFTER each iteration (guarantee at
 least one execution), matching do-while/do-until semantics in
-most languages.
+most languages. It is never read before the first iteration: a
+`do_until` whose condition is already true, or a `do_while` whose
+condition is already false, still runs its body once. A test that
+must come before the body is not a do-loop's: the pre-entry gate is
+`continue_if`, on a sweep (SRD-101).
 
 ### Counter variable
 
@@ -567,6 +571,13 @@ When `counter: name` is specified, the variable starts at 0 and
 increments by 1 per iteration. It's available to all children as
 a Polydat scope value via `shared` semantics — inner scopes see it,
 and it carries across iterations.
+
+The counter is incremented before the condition is read: the
+condition evaluated after iteration `k` sees `k + 1`, the iteration
+it decides. So `do_while: "{i} < 3"` runs iterations 0, 1 and 2, and
+`do_until: "{attempt} >= 3"` the same three.
+
+The counter is a label of each iteration's metrics.
 
 ---
 
