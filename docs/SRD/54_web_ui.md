@@ -22,6 +22,12 @@ are internal; consumes `nmbrs_runtime` + `nmbrs_metrics` (the read-side metric/c
   the same state source the TUI reads, not a parallel store. [SRD 81](81_event_sourced_display.md).
 - **WB3 — Mutations via confirmed-apply controls only.** State changes go through the
   dynamic-control write path, never a direct poke. [SRD 23](23_dynamic_controls.md).
+- **WB4 — A graph's input is its author's to name.** In the graph editor the Coordinates
+  node's output is the graph's declared input, under the name its `name` field holds; a new
+  node starts as `n`, and a graph keeps the name it was saved with. The translation to
+  polydat source declares whatever name the output carries and gives none a meaning, and a
+  node input that is left unconnected in a graph with no Coordinates node is refused, never
+  filled in. [SRD 10 §"Names a Scope Reads"](10_polydat_language.md#names-a-scope-reads).
 
 ## Mechanism (Pillar 3)
 Route/handler map + graph editor: `docs/SRD/notes/32_web_ui.md` (to fold here in Part 4).

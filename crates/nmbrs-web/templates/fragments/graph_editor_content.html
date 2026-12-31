@@ -222,23 +222,29 @@
 
     // ─── Special nodes ──────────────────────────────
 
-    // Coordinates node (source) — editable cycle value + plot range
+    // Coordinates node (source) — the graph's input, the value to
+    // evaluate it at, and the plot range.
     // All values are unsigned integers (step=10 for coarse drag, precision=0 for display).
     //
-    // The node's output is the graph's declared input. The translation
-    // to polydat source takes whatever name the output carries, and
-    // gives none a meaning.
-    // TODO: the output is created under the one name `cycle` and the
-    // editor offers no way to give it another, so a graph built here
-    // cannot name its input anything else. Make the name the author's
-    // to set (a text widget that renames the output slot).
+    // The node's output is the graph's declared input, under the name
+    // its author gives it in the `name` field. A new node starts as
+    // `n`, and a saved graph keeps the name it was saved with. The
+    // translation to polydat source takes whatever name the output
+    // carries, and gives none a meaning.
+    const INPUT_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+    const NEW_INPUT_NAME = "n";
+    // The position of the `name` field among the node's widgets. It is
+    // the last, so the fields before it keep the positions at which
+    // saved graphs wrote their values.
+    const INPUT_NAME_WIDGET = 4;
     function CoordinatesNode() {
-        this.addOutput("cycle", "u64");
+        this.addOutput(NEW_INPUT_NAME, "u64");
+        this.addProperty("input_name", NEW_INPUT_NAME);
         this.addProperty("cycle_value", 0);
         this.addProperty("plot_start", 0);
         this.addProperty("plot_end", 20);
         this.addProperty("plot_step", 1);
-        this.addWidget("number", "cycle", 0, function(v) {
+        this.addWidget("number", "value", 0, function(v) {
             const val = Math.max(0, Math.round(v));
             this.widgets[0].value = val;
             this.properties.cycle_value = val;
@@ -262,11 +268,38 @@
             this.properties.plot_step = val;
             triggerCompile();
         }.bind(this), { min: 1, max: 1000000, step: 1, precision: 0 });
+        this.addWidget("text", "name", NEW_INPUT_NAME, function(v) {
+            this.renameInput(v);
+        }.bind(this));
         this.title = "Coordinates";
         this.color = "#16213e";
         this.bgcolor = "#0f3460";
-        this.size = [220, 140];
+        this.size = [220, 166];
     }
+    // Give the graph's input the name `wanted`. A value that is not a
+    // name (empty, spaced, starting with a digit) is not taken, and the
+    // field goes back to the name the input has.
+    CoordinatesNode.prototype.renameInput = function(wanted) {
+        const asked = String(wanted).trim();
+        const name = INPUT_NAME.test(asked) ? asked : this.outputs[0].name;
+        this.outputs[0].name = name;
+        this.outputs[0].label = name;
+        this.properties.input_name = name;
+        if (this.widgets && this.widgets[INPUT_NAME_WIDGET]) {
+            this.widgets[INPUT_NAME_WIDGET].value = name;
+        }
+        this.setDirtyCanvas(true, true);
+        triggerCompile();
+    };
+    // A loaded graph carries its input's name on the output; the field
+    // shows that name, whether or not the graph was saved with one.
+    CoordinatesNode.prototype.onConfigure = function() {
+        const name = this.outputs && this.outputs[0] ? this.outputs[0].name : NEW_INPUT_NAME;
+        this.properties.input_name = name;
+        if (this.widgets && this.widgets[INPUT_NAME_WIDGET]) {
+            this.widgets[INPUT_NAME_WIDGET].value = name;
+        }
+    };
     CoordinatesNode.prototype.onDrawForeground = function(ctx) {
         if (!this._portValues) return;
         ctx.font = "10px monospace";
@@ -290,10 +323,11 @@
               "evaluated and drives downstream nodes. The output's name is only a\n" +
               "name: nodes read it by the wire, and no name is special.\n\n" +
               "Widgets:\n" +
-              "  cycle       — the specific cycle to evaluate (shown on ports)\n" +
+              "  value       — the specific cycle to evaluate (shown on ports)\n" +
               "  plot_start  — first cycle in the plot range\n" +
               "  plot_end    — last cycle in the plot range\n" +
-              "  plot_step   — step between plotted cycles\n\n" +
+              "  plot_step   — step between plotted cycles\n" +
+              "  name        — the input's name in the generated source\n\n" +
               "The value is an unsigned integer. A downstream node such as hash,\n" +
               "wired to the output, uses it as its entropy source. Change the\n" +
               "value to see how outputs vary across the coordinate space.",
