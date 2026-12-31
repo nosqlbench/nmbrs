@@ -283,7 +283,8 @@ impl SqliteDataSource {
             .iter()
             .filter(|m| m.label != "__name__" && m.label != "exec_id")
             .collect();
-        let label_filter = instance_label_filter_clause(&other_matchers)?;
+        // The family and the time range are bound ahead of the labels.
+        let label_filter = instance_label_filter_clause(&other_matchers, 4)?;
 
         // 3. JOIN to sample_value. Single query grouped per
         //    instance; per-instance labels are materialised

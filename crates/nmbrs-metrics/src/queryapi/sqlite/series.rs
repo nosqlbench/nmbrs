@@ -89,30 +89,49 @@ pub(super) fn materialize_instance_labels(
 
 /// Build the SQL fragment that narrows by label matchers.
 /// Returns `""` when there are no non-`__name__` matchers.
-/// Otherwise produces `AND mi.id IN (... INTERSECT ...)` —
-/// one subquery per matcher hits the
-/// `instance_label(key, value, instance_id)` covering index.
+/// Otherwise produces one `AND` term for each matcher, each a
+/// subquery that hits the `instance_label(key, value, instance_id)`
+/// covering index.
+///
+/// A label an instance does not carry reads as the empty string
+/// (SRD-40a §5.2), as [`Matcher::matches`] reads it: a matcher the
+/// empty string satisfies also admits the instances with no row for
+/// the label. So `tier=""` selects the series that lack `tier`, and
+/// `tier!="1m"` keeps them.
+///
+/// `first_param` is the number of the statement's first label
+/// parameter: each matcher binds its label and then its value, after
+/// whatever the statement binds ahead of them.
 pub(super) fn instance_label_filter_clause(
     matchers: &[&Matcher],
+    first_param: usize,
 ) -> Result<String, DataSourceError> {
     if matchers.is_empty() {
         return Ok(String::new());
     }
     let mut parts: Vec<String> = Vec::with_capacity(matchers.len());
     for (i, m) in matchers.iter().enumerate() {
-        let kparam = i * 2 + 4; // 1, 2, 3 are family_id + ts range
-        let vparam = i * 2 + 5;
+        let kparam = i * 2 + first_param;
+        let vparam = kparam + 1;
         let cmp_clause = match m.op {
             MatcherOp::Eq => format!("il.key = ?{kparam} AND il.value = ?{vparam}"),
             MatcherOp::Ne => format!("il.key = ?{kparam} AND il.value != ?{vparam}"),
             MatcherOp::EqRegex => format!("il.key = ?{kparam} AND il.value REGEXP ?{vparam}"),
             MatcherOp::NeRegex => format!("il.key = ?{kparam} AND NOT (il.value REGEXP ?{vparam})"),
         };
-        parts.push(format!(
-            "SELECT il.instance_id FROM instance_label il WHERE {cmp_clause}"
-        ));
+        let carried =
+            format!("mi.id IN (SELECT il.instance_id FROM instance_label il WHERE {cmp_clause})");
+        // What the matcher says of an instance with no such label.
+        parts.push(if m.matches(&[]) {
+            format!(
+                "({carried} OR mi.id NOT IN \
+                 (SELECT il.instance_id FROM instance_label il WHERE il.key = ?{kparam}))"
+            )
+        } else {
+            carried
+        });
     }
-    Ok(format!(" AND mi.id IN ({})", parts.join(" INTERSECT ")))
+    Ok(format!(" AND {}", parts.join(" AND ")))
 }
 
 /// Build the `Series.labels` for an instance: every label

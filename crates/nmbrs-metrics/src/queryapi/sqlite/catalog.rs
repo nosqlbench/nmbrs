@@ -159,7 +159,9 @@ impl MetricCatalog for SqliteDataSource {
         let other_matchers: Vec<&Matcher> =
             matchers.iter().filter(|m| m.label != "__name__").collect();
 
-        let label_filter = instance_label_filter_clause(&other_matchers)?;
+        // The labels are bound after the family, when there is one.
+        let label_filter =
+            instance_label_filter_clause(&other_matchers, 1 + usize::from(resolved.is_some()))?;
 
         let sql_with_family = format!(
             "SELECT mi.id FROM metric_instance mi \
@@ -242,7 +244,10 @@ impl MetricCatalog for SqliteDataSource {
         };
         let other_matchers: Vec<&Matcher> =
             matchers.iter().filter(|m| m.label != "__name__").collect();
-        let label_filter = instance_label_filter_clause(&other_matchers)?;
+        // The labels are bound after the time range, and after the
+        // family when there is one.
+        let label_filter =
+            instance_label_filter_clause(&other_matchers, 3 + usize::from(resolved.is_some()))?;
 
         let (start_ms, end_ms) = time_range.unwrap_or((i64::MIN, i64::MAX));
 

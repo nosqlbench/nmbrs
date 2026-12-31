@@ -262,6 +262,18 @@ mod inner {
             (utc, utc - self.session_epoch_utc_nanos)
         }
 
+        /// The wall-clock millisecond of `at`, on the same monotonic
+        /// anchor as [`Self::clock_now`], so a sample's time and a
+        /// scope event's time are read from one clock. `at` may be
+        /// before the anchor (a window sealed before the store opened).
+        fn wall_ms(&self, at: std::time::Instant) -> i64 {
+            let since_anchor = match at.checked_duration_since(self.anchor_instant) {
+                Some(after) => after.as_nanos() as i64,
+                None => -(self.anchor_instant.duration_since(at).as_nanos() as i64),
+            };
+            (self.anchor_utc_nanos + since_anchor) / 1_000_000
+        }
+
         pub fn in_memory() -> Result<Self, String> {
             let conn = Connection::open_in_memory()
                 .map_err(|e| format!("failed to open in-memory SQLite: {e}"))?;
@@ -1613,10 +1625,10 @@ mod inner {
         }
 
         fn insert_metric(&mut self, snapshot: &MetricSet, family: &MetricFamily, metric: &Metric) {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as i64;
+            // One instant for the whole window (SRD-40a §2.4): every
+            // row of the snapshot carries it, so the series it holds
+            // meet at it.
+            let sealed_ms = self.wall_ms(snapshot.captured_at());
             let interval_ms = snapshot.interval().as_millis() as i64;
             let name = family.name();
             // SRD-40b §1: the family's declared unit (if any)
@@ -1633,16 +1645,10 @@ mod inner {
                     let family_id = self.get_or_insert_family(name, "counter", unit);
                     let instance_id = self.upsert_instance(family_id, name, labels);
 
-                    // OpenMetrics §5.1: counter MAY carry a
-                    // `created` instant (series-start). We
-                    // approximate by treating `Instant`'s offset
-                    // from the writer's start as a relative
-                    // ms value — exposition layer translates
-                    // to absolute Unix epoch.
-                    let created_ms = c.created.map(|t| {
-                        let elapsed = t.elapsed();
-                        now_ms - elapsed.as_millis() as i64
-                    });
+                    // OpenMetrics §5.1: a counter MAY carry a
+                    // `created` instant (series-start), stored as
+                    // Unix epoch ms on the store's anchored clock.
+                    let created_ms = c.created.map(|t| self.wall_ms(t));
                     // Store the cumulative running total so metrics.db is
                     // numerically a Prometheus/VM-schematic counter series
                     // (monotonic) and MetricsQL rate() is exact over it —
@@ -1650,7 +1656,7 @@ mod inner {
                     self.conn.execute(
                         "INSERT INTO sample_value (instance_id, timestamp_ms, interval_ms, count, created_ms) \
                          VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![instance_id, now_ms, interval_ms, c.cumulative as i64, created_ms],
+                        params![instance_id, sealed_ms, interval_ms, c.cumulative as i64, created_ms],
                     ).unwrap_or_else(|e| { crate::diag::warn(&format!("warning: sqlite write failed: {e}")); 0 });
                 }
                 MetricValue::Gauge(g) => {
@@ -1669,7 +1675,7 @@ mod inner {
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                             params![
                                 instance_id,
-                                now_ms,
+                                sealed_ms,
                                 interval_ms,
                                 g.value,
                                 // A window with no observation has no
@@ -1709,14 +1715,14 @@ mod inner {
                     let p99 = r.value_at_quantile(0.99) as f64;
                     let p999 = r.value_at_quantile(0.999) as f64;
 
-                    let created_ms = h.created.map(|t| now_ms - t.elapsed().as_millis() as i64);
+                    let created_ms = h.created.map(|t| self.wall_ms(t));
                     self.conn.execute(
                         "INSERT INTO sample_value \
                          (instance_id, timestamp_ms, interval_ms, count, sum, min, max, mean, stddev, \
                           p50, p75, p90, p95, p98, p99, p999, created_ms) \
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                         params![
-                            instance_id, now_ms, interval_ms, obs, sum, min, max, mean, stddev,
+                            instance_id, sealed_ms, interval_ms, obs, sum, min, max, mean, stddev,
                             p50, p75, p90, p95, p98, p99, p999, created_ms,
                         ],
                     ).unwrap_or_else(|e| { crate::diag::warn(&format!("warning: sqlite write failed: {e}")); 0 });
@@ -1744,7 +1750,7 @@ mod inner {
                         self.conn.execute(
                             "INSERT INTO sample_value (instance_id, timestamp_ms, interval_ms, count) \
                              VALUES (?1, ?2, ?3, ?4)",
-                            params![instance_id, now_ms, interval_ms, *count as i64],
+                            params![instance_id, sealed_ms, interval_ms, *count as i64],
                         ).unwrap_or_else(|e| {
                             crate::diag::warn(&format!("warning: bucket write failed: {e}"));
                             0
@@ -1758,7 +1764,7 @@ mod inner {
                         self.conn.execute(
                             "INSERT INTO sample_value (instance_id, timestamp_ms, interval_ms, sum) \
                              VALUES (?1, ?2, ?3, ?4)",
-                            params![instance_id, now_ms, interval_ms, sum_value],
+                            params![instance_id, sealed_ms, interval_ms, sum_value],
                         ).unwrap_or_else(|e| {
                             crate::diag::warn(&format!("warning: _sum write failed: {e}"));
                             0
@@ -1770,7 +1776,7 @@ mod inner {
                     self.conn.execute(
                         "INSERT INTO sample_value (instance_id, timestamp_ms, interval_ms, count) \
                          VALUES (?1, ?2, ?3, ?4)",
-                        params![instance_id, now_ms, interval_ms, h.count as i64],
+                        params![instance_id, sealed_ms, interval_ms, h.count as i64],
                     ).unwrap_or_else(|e| {
                         crate::diag::warn(&format!("warning: _count write failed: {e}"));
                         0
@@ -1784,7 +1790,7 @@ mod inner {
                     self.conn.execute(
                         "INSERT INTO sample_value (instance_id, timestamp_ms, interval_ms, count) \
                          VALUES (?1, ?2, ?3, 1)",
-                        params![instance_id, now_ms, interval_ms],
+                        params![instance_id, sealed_ms, interval_ms],
                     ).unwrap_or_else(|e| {
                         crate::diag::warn(&format!("warning: info write failed: {e}"));
                         0
@@ -1805,7 +1811,7 @@ mod inner {
                         self.conn.execute(
                             "INSERT INTO sample_value (instance_id, timestamp_ms, interval_ms, mean) \
                              VALUES (?1, ?2, ?3, ?4)",
-                            params![instance_id, now_ms, interval_ms, v],
+                            params![instance_id, sealed_ms, interval_ms, v],
                         ).unwrap_or_else(|e| {
                             crate::diag::warn(&format!("warning: stateset write failed: {e}"));
                             0
@@ -2255,6 +2261,30 @@ mod inner {
                 out.push((name, body));
             }
             out
+        }
+
+        /// The names in `config.columns` that select no measure this
+        /// session recorded, in the order written. The summary is drawn
+        /// without them, and its caller says which they were (SRD-116
+        /// §2): a name may be for a measure another adapter records, or
+        /// it may be misspelt, and only the reader can tell. Empty when
+        /// the session has no rows, since then nothing is drawn at all.
+        pub fn unselected_columns(&self, config: &ReportConfig) -> Vec<String> {
+            let rows = self.query_all_activities(config.exec_id_filter);
+            if rows.is_empty() {
+                return Vec::new();
+            }
+            config
+                .columns
+                .iter()
+                .filter(|pattern| {
+                    !rows
+                        .iter()
+                        .flat_map(|row| row.gauges.iter())
+                        .any(|(name, _)| name.contains(pattern.as_str()))
+                })
+                .cloned()
+                .collect()
         }
 
         /// Build the headers + grid (data rows + aggregates) for

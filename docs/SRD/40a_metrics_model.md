@@ -119,6 +119,29 @@ The text-format conversion (seconds with decimal) only
 matters at exposition time and isn't part of the
 canonical model.
 
+**A window's samples are at one instant** (amended 2026-12-30).
+Every sample a reporting window writes to the store carries the
+same `timestamp_ms`: the instant the window was sealed
+(`MetricSet::captured_at`), placed on the store's monotonic anchor
+(SRD-93 M2). So every series the window recorded has a sample at
+that instant and at no other, and two of them read by one
+expression meet there: `a / b`, `a and on (phase) b` and `sum(a)
+by (phase)` are computed over the samples of one window, with no
+rollup needed to bring them together.
+
+The time is the window's, not the row's. A window delivered late
+to the store is stamped with when it was sealed, not with when it
+was written. A window sealed by a lifecycle boundary (a phase
+closing) holds only the closing component's series, and they
+share its instant among themselves.
+
+Through 0.16.0 the store read the clock for each row as it wrote
+it, so the rows of one window were a few milliseconds apart and
+two series met only where two of those readings happened to
+agree. A session recorded that way keeps its times; an expression
+over it that is to bring two measures together is written with
+rollups (SRD-116 §12).
+
 ### 2.5 Strings (OpenMetrics §4.2.3)
 
 Strings MUST be valid UTF-8 and MAY be zero-length. NULL
@@ -268,8 +291,17 @@ The resolution algorithm (see
 1. Find the `__name__` matcher; resolve to `family_id`
    (Eq required by current sqlite impl; regex on
    `__name__` is a future extension).
-2. Apply other matchers as INTERSECT against
-   `label_set_entry` rows — every constraint must match.
+2. Apply the other matchers against the instance's label
+   rows — every constraint must match. A label an instance
+   does not carry reads as the empty string, in this tier as
+   in the in-memory one (`Matcher::matches`): a matcher the
+   empty string satisfies admits the instances that lack the
+   label. `tier=""` selects the series with no `tier`,
+   `tier!="1m"` keeps them, `tier!=""` and `tier="1m"` leave
+   them out. (Until 2026-12-30 this tier left an instance
+   that lacks the label out of every matcher, so the same
+   selector read differently from a session's database than
+   from its live store or a report's reference series.)
 3. Join onto `sample_value` for the time window.
 
 ### 5.3 Catalog enumeration shape
