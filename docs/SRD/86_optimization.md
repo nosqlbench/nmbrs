@@ -458,6 +458,21 @@ Mixed = **partition within one node** (or node nesting): coordinate/fixture axes
 iterate at their boundary (rerun), control axes servo interior — see the hybrid
 note below.
 
+**One phase per coordinate: a coordinate proposed again is answered from the
+record** (ruling of 2026-12-31). A phase runs once for each name and coordinate
+path within an execution ([SRD-18b](18b_scenario_tree_and_scheduler.md) §"Scope
+coordinates"), and what it records is kept under that identity. A search can
+propose one coordinate more than once: the numeric methods propose points that
+snap onto the grid, and several land on one cell. The phase-rerun strategy runs
+the phase the first time a coordinate is proposed and keeps the objective it
+measured. When the coordinate is proposed again the phase is not run: the
+source is handed the value measured the first time, and the log says so. A
+proposal answered this way still counts against `max_evals`, so a search that
+keeps asking for one point ends. The search's closing line gives the proposals
+and, where any were answered from the record, how many. The in-phase daemon
+runs one phase whatever settings it visits, and the hybrid grid's cells are
+distinct, so neither repeats an identity.
+
 **Status — `Coordinate`, `Control`, and mixed (`hybrid`) are wired; `Fixture`
 shares the Coordinate path.** Every axis is a `Coordinate` (stepped through by
 re-running the phase) by **default**; servoing is an **explicit, validated

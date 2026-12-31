@@ -2947,6 +2947,14 @@ fn dispatch_optimization<'a>(
         let mut best_value = f64::NEG_INFINITY;
         let mut best_coord: Option<crate::optimize::Coord> = None;
         let mut evals = 0usize;
+        // One phase per coordinate (SRD-86 §4): the objective each
+        // coordinate measured, under the label its phase ran under. A
+        // coordinate proposed again is answered from here and its phase
+        // is not run again, since the run would be recorded under the
+        // identity the first one has.
+        let mut measured: std::collections::HashMap<String, f64> =
+            std::collections::HashMap::new();
+        let mut answered = 0usize;
 
         let mut batch = source_next(&mut src, &[]);
         'outer: while let Some(coords) = batch.take() {
@@ -2962,15 +2970,35 @@ fn dispatch_optimization<'a>(
                         method = block.method, key = coord_key(&coord));
                     continue;
                 };
-                run_one_eval(ctx, &step, phase_name, depth, &phase_meta).await?;
+                // A proposal counts against the budget whether its phase
+                // runs or it is answered from the record, so a search
+                // that keeps asking for one point ends.
                 evals += 1;
-                let value = ctx.optimize_objective_value.ok_or_else(|| {
-                    format!(
-                        "phase '{phase_name}': optimize objective '{}' produced no value — it must \
-                         be a numeric wire fully qualified on the phase node",
-                        block.objective
-                    )
-                })?;
+                let identity = canonical_phase_label(&step.coord_path);
+                let value = match measured.get(&identity) {
+                    Some(&value) => {
+                        answered += 1;
+                        crate::diag!(crate::observer::LogLevel::Info,
+                            "optimizer '{method}' on '{phase_name}': coordinate [{key}] was \
+                             evaluated before; its measured {objective}={value} is the answer and \
+                             the phase is not run again",
+                            method = block.method, key = coord_key(&coord),
+                            objective = block.objective);
+                        value
+                    }
+                    None => {
+                        run_one_eval(ctx, &step, phase_name, depth, &phase_meta).await?;
+                        let value = ctx.optimize_objective_value.ok_or_else(|| {
+                            format!(
+                                "phase '{phase_name}': optimize objective '{}' produced no value \
+                                 — it must be a numeric wire fully qualified on the phase node",
+                                block.objective
+                            )
+                        })?;
+                        measured.insert(identity, value);
+                        value
+                    }
+                };
                 if value > best_value {
                     best_value = value;
                     best_coord = Some(coord.clone());
@@ -2985,9 +3013,14 @@ fn dispatch_optimization<'a>(
             .as_ref()
             .map(|c| c.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", "))
             .unwrap_or_else(|| "<none>".into());
+        let from_record = if answered > 0 {
+            format!(", {answered} of them answered from the record")
+        } else {
+            String::new()
+        };
         crate::diag!(crate::observer::LogLevel::Info,
             "optimizer '{method}' on '{phase_name}': best [{best_disp}] → {objective}={best_value} \
-             after {evals} evals",
+             after {evals} evals{from_record}",
             method = block.method, objective = block.objective);
         Ok(())
         }.await;
@@ -3321,12 +3354,16 @@ fn run_hybrid_search<'a>(
 /// Push the per-evaluation scene node (mirrors `dispatch_comprehension`'s
 /// per-iter Phase node) and run the iteration inline (sequential).
 ///
-/// TODO(SRD-18b §"Scope coordinates", open): an evaluation's identity is
-/// the phase's name and the coordinate evaluated. A search that
-/// evaluates one coordinate again runs the phase again under that
-/// identity, and the later evaluation's outcome row replaces the
-/// earlier one's. The plan holds the search as one node, so the plan
-/// pass does not see it.
+/// An evaluation's identity is the phase's name and the coordinate
+/// evaluated, so the caller runs each coordinate once: a coordinate
+/// its search proposes again is answered from the value this measured
+/// (SRD-86 §4).
+///
+/// TODO(SRD-100): the evaluations of one search share one node of the
+/// plan tree. The node is found again by the phase's name under the
+/// search's parent, where a comprehension gives each iteration a scope
+/// node of its own, so the closing count of phases is the plan's one
+/// node and not the coordinates that ran.
 async fn run_one_eval(
     ctx: &mut ExecCtx,
     step: &IterationStep,

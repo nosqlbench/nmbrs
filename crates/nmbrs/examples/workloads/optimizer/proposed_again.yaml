@@ -1,0 +1,52 @@
+#!/usr/bin/env nmbrs
+# Copyright 2024-2026 Jonathan Shook
+# SPDX-License-Identifier: Apache-2.0
+#
+# proposed_again.yaml — one phase per coordinate (SRD-86 §4)
+#
+# A numeric method does not walk the grid: it proposes points, and each
+# point is snapped to the nearest value the axis has. On a coarse grid
+# several proposals land on one value. `nelder_mead` here closes in on
+# `ef=3` and proposes it more than once.
+#
+# The phase runs once for each coordinate. What it records is kept
+# under the phase's name and the coordinate, so a second run would be
+# recorded over the first. A coordinate proposed again is answered
+# from the record instead: the search is handed the objective measured
+# the first time, the log says so, and the proposal still counts
+# against `max_evals`.
+#
+# Runs standalone:
+#   nmbrs run workload=crates/nmbrs/examples/workloads/optimizer/proposed_again.yaml
+#
+# The objective is maximized (score = 0) at ef=3. The output has one
+# `probe` line for each value the search reached, however many times it
+# asked for it.
+
+description: |
+  SRD-86: a numeric search over a coarse grid proposes one coordinate more
+  than once. The phase runs once for it, and the later proposals are
+  answered from the objective it measured.
+
+phases:
+  search:
+    cycles: 1
+    for_each: "ef in 1.0,2.0,3.0,4.0,5.0"
+    optimize:
+      method: nelder_mead
+      objective: score
+      max_evals: 14
+    # A synthetic objective, a parabola peaked at ef=3, so the run is
+    # the same every time and needs no backend.
+    bindings: |
+      score := 0 - (ef - 3) * (ef - 3)
+    ops:
+      probe:
+        adapter: stdout
+        stmt: "probe ef={ef}"
+
+# ─── example-walker test directives (crates/nmbrs/tests/example_workloads_in_process.rs) ───
+#@ expect probe ef=3\.0
+#@ expect coordinate \[3\] was evaluated before
+#@ expect best \[3\]
+#@ expect answered from the record

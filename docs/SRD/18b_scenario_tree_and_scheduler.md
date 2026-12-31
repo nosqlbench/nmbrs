@@ -298,11 +298,12 @@ Two iterations beside each other are each given a variable of their
 own (`sweep in "low", n in 1..=3` and `sweep in "high", n in 3..=5`).
 The example `iteration/repeated_values.yaml` runs all four forms.
 
-Open: an `optimize:` search runs its phase once for each coordinate it
-evaluates ([SRD-86](86_optimization.md)), and a search that evaluates
-one coordinate again runs the phase again under that coordinate. The
-plan holds the search as one node, so this is not refused, and the
-later evaluation's outcome row replaces the earlier one's.
+An `optimize:` search runs its phase once for each coordinate it
+evaluates ([SRD-86](86_optimization.md) §4). The plan holds the search
+as one node, so the plan pass does not see its coordinates; the search
+keeps the rule itself. A coordinate it proposes again is not run again:
+the search is handed the objective measured the first time (ruling of
+2026-12-31).
 
 ### Classification rule
 

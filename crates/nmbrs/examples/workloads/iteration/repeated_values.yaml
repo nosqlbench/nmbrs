@@ -1,4 +1,7 @@
 #!/usr/bin/env nmbrs
+# Copyright 2024-2026 Jonathan Shook
+# SPDX-License-Identifier: Apache-2.0
+#
 # repeated_values.yaml — an iteration is told apart by the values it
 # binds (SRD-18b §"Scope coordinates").
 #
