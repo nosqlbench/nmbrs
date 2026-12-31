@@ -1,5 +1,12 @@
 # Resumable-workload test fixture — design memo
 
+> **Superseded in part (2026-12-31).** This record treats the name `cycle` as an
+> input the system supplies. That treatment no longer holds: no name is an input
+> by default, a scope's input is declared or inferred from the names its polydat
+> source reads, and `cycle` is handled as any other name is. The rule is in
+> [SRD-10 §"Names a Scope Reads"](../10_polydat_language.md#names-a-scope-reads). The text below is
+> kept as it was written and is not a guide to current behaviour on this point.
+
 Status: draft for review. No code yet — waiting on inline responses
 to the OQs at the bottom (and any other notes you add anywhere
 in this doc).
